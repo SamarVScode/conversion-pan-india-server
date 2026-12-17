@@ -18,6 +18,7 @@ from generators.conversion_report_generator import (
     _clean_pct_val,
     build_agent_view,
     build_dc_view,
+    build_dexter_view,
     extract_report_date_from_agent_view,
     generate_conversion_report,
 )
@@ -266,3 +267,51 @@ def test_upload_size_limit_and_queue_capacity_guards(monkeypatch):
         with jobs_mod._jobs_lock:
             jobs_mod.active_jobs.pop("busy_1", None)
         client.post("/clear-cache", headers=headers)
+
+
+def test_dexter_view_present_preserves_headers_and_rows(tmp_path):
+    sheets = _build_full_synthetic_sheets()
+    dexter_rows = [
+        ["DC", "L4D", "#Stores", "OFP", "Picked-up", "OFD", "Success_Del", "Productivity", "Succ_del%"],
+        ["ABP", 13, 12, 2, 0, 544, 442, "45.50", "81.3%"],
+        ["car-khr", 19, 17, 134, 102, 680, 576, "47.88", 0.847],
+        ["CAR_KHR", 15, 13, 189, 134, 759, 680, "72.92", 90],
+    ]
+    sheets["E2E_Dexter"] = dexter_rows
+
+    xlsx_path = _write_workbook(tmp_path / "with_dexter.xlsx", sheets)
+    out_d1 = tmp_path / "out_with_dexter.xlsx"
+    generate_conversion_report(xlsx_path, out_d1, sub_type="d-1")
+
+    wb = openpyxl.load_workbook(out_d1)
+    assert wb.sheetnames == ["D-1 DC_View", "D-1 Agent_View", "D-1 Dexter_View"]
+
+    ws_dexter = wb["D-1 Dexter_View"]
+    actual_headers = [c.value for c in ws_dexter[1]]
+    assert actual_headers == dexter_rows[0]
+    assert ws_dexter.max_row == len(dexter_rows)
+
+    actual_rows = [
+        [ws_dexter.cell(row=r, column=c).value for c in range(1, len(dexter_rows[0]) + 1)]
+        for r in range(2, ws_dexter.max_row + 1)
+    ]
+    assert actual_rows == [
+        ["ABP", 13, 12, 2, 0, 544, 442, "45.50", pytest.approx(0.813)],
+        ["car-khr", 19, 17, 134, 102, 680, 576, "47.88", pytest.approx(0.847)],
+        ["CAR_KHR", 15, 13, 189, 134, 759, 680, "72.92", pytest.approx(0.90)],
+    ]
+    assert ws_dexter.cell(row=2, column=9).number_format == "0.0%"
+    wb.close()
+
+
+def test_dexter_view_absent_skips_tab_without_fallback(tmp_path):
+    xlsx_path = _write_workbook(tmp_path / "without_dexter.xlsx", _build_full_synthetic_sheets())
+
+    assert build_dexter_view(xlsx_path) is None
+
+    out_d1 = tmp_path / "out_without_dexter.xlsx"
+    generate_conversion_report(xlsx_path, out_d1, sub_type="d-1")
+
+    wb = openpyxl.load_workbook(out_d1)
+    assert wb.sheetnames == ["D-1 DC_View", "D-1 Agent_View"]
+    wb.close()

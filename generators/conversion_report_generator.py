@@ -23,7 +23,7 @@ if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
 from config.dc_config import normalize_dc_code
-from core.stream_engine import open_stream_reader
+from core.stream_engine import get_sheet_names, open_stream_reader
 
 PCT_COLS_DC = ["Succ_pickup%", "Succ_del%", "COD_Succ_del%", "PP_Succ_del%"]
 
@@ -264,6 +264,28 @@ def build_agent_view(input_file: Path) -> pd.DataFrame:
     return df
 
 
+def build_dexter_view(input_file: Path) -> Optional[pd.DataFrame]:
+    """Build Dexter_View DataFrame from 'E2E_Dexter' if present, preserving headers and rows verbatim."""
+    matched_sheet = None
+    for name in get_sheet_names(input_file):
+        if str(name).strip().lower().replace(" ", "_").replace("-", "_") == "e2e_dexter":
+            matched_sheet = name
+            break
+
+    if not matched_sheet:
+        return None
+
+    with open_stream_reader(input_file, sheet_name=matched_sheet) as (headers, row_iter):
+        df = _rows_to_dataframe(headers, row_iter)
+
+    pct_lookup = {col.lower() for col in PCT_COLS_DC}
+    for col in df.columns:
+        if str(col).strip().lower() in pct_lookup:
+            df[col] = df[col].apply(_clean_pct_val)
+
+    return df
+
+
 def _pct_fill_font(value: float, thresholds: Tuple[float, float]):
     lo, mid = thresholds
     if value < lo:
@@ -331,6 +353,7 @@ def generate_conversion_report(input_file: Path, output_file: Path, sub_type: st
 
     df_dc = build_dc_view(input_file)
     df_agent = build_agent_view(input_file)
+    df_dexter = build_dexter_view(input_file)
 
     wb = Workbook()
 
@@ -370,6 +393,21 @@ def generate_conversion_report(input_file: Path, output_file: Path, sub_type: st
             agent_pct_cols[letter] = thresholds
 
     style_sheet(ws_agent, agent_pct_cols)
+
+    # 3. Dexter View tab (optional)
+    if df_dexter is not None:
+        ws_dexter = wb.create_sheet(title=f"{prefix} Dexter_View")
+        ws_dexter.append(list(df_dexter.columns))
+        for row in df_dexter.itertuples(index=False):
+            ws_dexter.append(list(row))
+
+        dexter_pct_cols: Dict[str, Tuple[float, float]] = {}
+        for col in PCT_COLS_DC:
+            letter = _col_letter_by_name(ws_dexter, col)
+            if letter:
+                dexter_pct_cols[letter] = (0.85, 0.90)
+
+        style_sheet(ws_dexter, pct_cols=dexter_pct_cols)
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_file)
