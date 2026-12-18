@@ -600,6 +600,13 @@ async def get_e2e_dexter_category_3(
     )
 
 
+def _clean_route_filters(raw_filters: Dict[str, Optional[str]]) -> Optional[Dict[str, str]]:
+    clean = {
+        k: v for k, v in raw_filters.items() if v is not None and str(v).strip() != ""
+    }
+    return clean or None
+
+
 @router.get("/e2e-task/raw-search")
 async def search_e2e_raw_data(
     start_date: Optional[str] = Query(None),
@@ -612,7 +619,11 @@ async def search_e2e_raw_data(
     leg_flag: Optional[str] = Query(None),
     region: Optional[str] = Query(None),
     city: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    cts_cohort: Optional[str] = Query(None),
     status_status: Optional[str] = Query(None),
+    exclude_delayed: bool = Query(True),
     limit: int = Query(200, ge=1, le=5000),
     offset: int = Query(0, ge=0),
     x_api_key: Optional[str] = Depends(verify_api_key),
@@ -620,26 +631,29 @@ async def search_e2e_raw_data(
     store = _get_configured_supabase_store()
     eff_start = start_date or date
     eff_end = end_date or date
-    raw_filters = {
-        "source_dc": source_dc,
-        "dexter": dexter,
-        "category_3": category_3,
-        "leg_flag": leg_flag,
-        "region": region,
-        "city": city,
-        "status_status": status_status,
-    }
-    clean_filters = {
-        k: v for k, v in raw_filters.items() if v is not None and str(v).strip() != ""
-    }
+    clean_filters = _clean_route_filters(
+        {
+            "source_dc": source_dc,
+            "dexter": dexter,
+            "category_3": category_3,
+            "leg_flag": leg_flag,
+            "region": region,
+            "city": city,
+            "al": al,
+            "cl": cl,
+            "cts_cohort": cts_cohort,
+            "status_status": status_status,
+        }
+    )
     rows = _run_supabase(
         store.query_raw_search,
         start_date=eff_start,
         end_date=eff_end,
         tracking_no=tracking_no,
-        filters=clean_filters or None,
+        filters=clean_filters,
         limit=limit,
         offset=offset,
+        exclude_delayed=exclude_delayed,
     )
     return {"success": True, "count": len(rows), "rows": rows}
 
@@ -713,28 +727,92 @@ async def get_e2e_escalation_summary(
     dexter: Optional[str] = Query(None),
     data_status: Optional[str] = Query(None),
     category_3: Optional[str] = Query(None),
+    leg: Optional[str] = Query(None),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    raw_filters = {
-        "region": region,
-        "city": city,
-        "al": al,
-        "cl": cl,
-        "source_dc": source_dc,
-        "dexter": dexter,
-        "data_status": data_status,
-        "category_3": category_3,
-    }
-    clean_filters = {
-        k: v for k, v in raw_filters.items() if v is not None and str(v).strip() != ""
-    }
+    clean_filters = _clean_route_filters(
+        {
+            "region": region,
+            "city": city,
+            "al": al,
+            "cl": cl,
+            "source_dc": source_dc,
+            "dexter": dexter,
+            "data_status": data_status,
+            "category_3": category_3,
+            "leg": leg,
+        }
+    )
     return _run_supabase(
         store.get_escalation_summary,
         start_date=start_date,
         end_date=end_date,
-        filters=clean_filters or None,
+        filters=clean_filters,
     )
+
+
+@router.get("/e2e-task/escalation-matrix")
+async def get_e2e_escalation_matrix(
+    dimension: str = Query("region"),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    city: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    data_status: Optional[str] = Query(None),
+    category_3: Optional[str] = Query(None),
+    leg: Optional[str] = Query(None),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    clean_filters = _clean_route_filters(
+        {
+            "region": region,
+            "city": city,
+            "al": al,
+            "cl": cl,
+            "source_dc": source_dc,
+            "dexter": dexter,
+            "data_status": data_status,
+            "category_3": category_3,
+            "leg": leg,
+        }
+    )
+    try:
+        return _run_supabase(
+            store.get_escalation_matrix,
+            dimension=dimension,
+            start_date=start_date,
+            end_date=end_date,
+            filters=clean_filters,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/e2e-task/escalation-hub-detail")
+async def get_e2e_escalation_hub_detail(
+    dexter: str = Query(...),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    raw_limit: int = Query(150, ge=1, le=1000),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    try:
+        return _run_supabase(
+            store.get_escalation_hub_detail,
+            dexter=dexter,
+            start_date=start_date,
+            end_date=end_date,
+            raw_limit=raw_limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.get("/l4d/mapping")

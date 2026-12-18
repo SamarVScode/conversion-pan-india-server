@@ -1145,6 +1145,7 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
     assert dc_by_name["UNM"]["al"] == "Unassigned" and dc_by_name["UNM"]["cl"] == "Unassigned"
     assert sum_all["by_category_3"][0] == {
         "category_3": "FWD_Alpha",
+        "leg": "FORWARD",
         "task_count": 4,
         "share_pct": 80.0,
         "dexter_count": 3,
@@ -1446,6 +1447,8 @@ def test_supabase_request_exception_and_routes_return_502_and_health(monkeypatch
         "/e2e-task/raw-search",
         "/e2e-task/filters",
         "/e2e-task/escalation-summary",
+        "/e2e-task/escalation-matrix",
+        "/e2e-task/escalation-hub-detail?dexter=GRM-BDS",
         "/l4d/mapping",
         "/l4d/fake-audit",
         "/l4d-baseline-from-db",
@@ -1562,5 +1565,268 @@ def test_sync_mapping_xlsx_script(tmp_path, monkeypatch, capsys):
     delete_calls = [c for c in calls if c[0] == "DELETE" and c[1].endswith("/rest/v1/dc_mapping")]
     assert len(delete_calls) == 1
     assert delete_calls[0][2] == [("dc_code", "in.(STALE-1)")]
+
+
+def test_escalation_intelligence_canonicalization_exclusion_trends_matrix_and_hub_detail(
+    monkeypatch,
+):
+    from core.supabase_store import _resolve_category3_leg
+
+    # 1. Helper & backward-compatible filter parsing checks
+    assert SupabaseStore._parse_filter_values("eq.Foo") == {"Foo"}
+    assert SupabaseStore._parse_filter_values("in.(A,B)") == {"A", "B"}
+    assert _resolve_category3_leg("Disputing Pick Up Attempt") == "REVERSE"
+    assert _resolve_category3_leg("Picked Up Not Delivered To WH") == "REVERSE"
+    assert _resolve_category3_leg("delayed more than 3 business days") == "REVERSE"
+    assert _resolve_category3_leg("Disputing Pick Up Attempt-RFR") == "REVERSE"
+    assert _resolve_category3_leg("Promise Date Crossed Reached DC") == "DELAYED_DELIVERY"
+    assert _resolve_category3_leg("DELAYED_DELIVERY") == "DELAYED_DELIVERY"
+    assert _resolve_category3_leg("Prepaid Order/Tips/OCTRAI/Change not Ret") == "FORWARD"
+
+    dc_mapping_data = [
+        {"dc_code": "GRM-BDS", "source_dc": "GUR", "mensa_al": "Abdul Kuthush", "mensa_cl": "CL_North", "zone": "North"},
+        {"dc_code": "GRM-DLF", "source_dc": "GUR", "mensa_al": "Abdul kuthush", "mensa_cl": "cl_north", "zone": "North"},
+        {"dc_code": "BLR-DEX", "source_dc": "BLR", "mensa_al": "Abdul kuthush", "mensa_cl": "CL_South", "zone": "South"},
+    ]
+    # Dates span 2 ISO weeks: 2026-12-07 (Mon, W50) & 2026-12-14 (Mon, W51)
+    task_1k_data = [
+        {"report_date": "2026-12-07", "source_dc": "GUR", "ofd": 1000, "forward_task": 4, "ofp": 200, "reverse_task": 2},
+        {"report_date": "2026-12-14", "source_dc": "GUR", "ofd": 3000, "forward_task": 6, "ofp": 300, "reverse_task": 0},
+        {"report_date": "2026-12-14", "source_dc": "BLR", "ofd": 1000, "forward_task": 2, "ofp": 500, "reverse_task": 5},
+    ]
+    dexter_1k_data = [
+        {"report_date": "2026-12-07", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "ofd": 600, "forward_task": 3, "ofp": 100, "reverse_task": 1, "data_status": "OK"},
+        {"report_date": "2026-12-07", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-DLF", "ofd": 400, "forward_task": 1, "ofp": 100, "reverse_task": 1, "data_status": "OK"},
+        {"report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "ofd": 3000, "forward_task": 6, "ofp": 300, "reverse_task": 0, "data_status": "OK"},
+        {"report_date": "2026-12-14", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "BLR-DEX", "ofd": 1000, "forward_task": 2, "ofp": 500, "reverse_task": 5, "data_status": "OK"},
+    ]
+    cat3_data = [
+        {"report_date": "2026-12-07", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret", "task_count": 3},
+        {"report_date": "2026-12-07", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-DLF", "category_3": "prepaid order/tips/octrai/change not ret", "task_count": 1},
+        {"report_date": "2026-12-07", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Disputing Pick Up Attempt", "task_count": 2},
+        # Delayed delivery rows -> MUST be strictly excluded everywhere
+        {"report_date": "2026-12-07", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Promise Date Crossed Reached DC", "task_count": 99},
+        {"report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Delayed Delivery", "task_count": 50},
+        {"report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "prepaid order/tips/octrai/change not ret", "task_count": 6},
+        {"report_date": "2026-12-14", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "BLR-DEX", "category_3": "Picked Up Not Delivered To WH", "task_count": 5},
+    ]
+    raw_data = [
+        {"id": 101, "report_date": "2026-12-14", "region": "North", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret", "leg_flag": "FORWARD", "cts_cohort": "D0", "final_tracking_no": "TRK-101"},
+        {"id": 102, "report_date": "2026-12-14", "region": "North", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Promise Date Crossed Reached DC", "leg_flag": "DELAYED_DELIVERY", "cts_cohort": "D1", "final_tracking_no": "TRK-102"},
+        {"id": 103, "report_date": "2026-12-14", "region": "South", "source_dc": "BLR", "dexter": "BLR-DEX", "category_3": "Picked Up Not Delivered To WH", "leg_flag": "REVERSE", "cts_cohort": "D0", "final_tracking_no": "TRK-103"},
+    ]
+
+    def _filter_rows(rows: List[Dict[str, Any]], params: List[Tuple[str, str]]) -> List[Dict[str, Any]]:
+        out = list(rows)
+        for k, v in params:
+            if k in ("select", "order", "limit", "offset"):
+                continue
+            if k == "report_date" and v.startswith("gte."):
+                out = [r for r in out if r["report_date"] >= v[4:]]
+            elif k == "report_date" and v.startswith("lte."):
+                out = [r for r in out if r["report_date"] <= v[4:]]
+            elif v.startswith("eq."):
+                out = [r for r in out if str(r.get(k) or "") == v[3:]]
+            elif v.startswith("neq."):
+                out = [r for r in out if str(r.get(k) or "") != v[4:]]
+            elif v.startswith("in.(") and v.endswith(")"):
+                items = set(v[4:-1].split(","))
+                out = [r for r in out if str(r.get(k) or "") in items]
+        return out
+
+    raw_calls: List[List[Tuple[str, str]]] = []
+
+    def fake_session_request(self, method, url, params=None, json=None, headers=None, timeout=None):
+        if method == "GET" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResponse(200, list(dc_mapping_data))
+        if method == "GET" and url.endswith("/rest/v1/e2e_task_per_1k"):
+            return _FakeResponse(200, _filter_rows(task_1k_data, params or []))
+        if method == "GET" and url.endswith("/rest/v1/e2e_dexter_task_per_1k"):
+            return _FakeResponse(200, _filter_rows(dexter_1k_data, params or []))
+        if method == "GET" and url.endswith("/rest/v1/e2e_dexter_category_3"):
+            return _FakeResponse(200, _filter_rows(cat3_data, params or []))
+        if method == "GET" and url.endswith("/rest/v1/e2e_raw_data"):
+            raw_calls.append(list(params or []))
+            return _FakeResponse(200, _filter_rows(raw_data, params or []))
+        return _FakeResponse(200, [])
+
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+    monkeypatch.setattr(requests.Session, "request", fake_session_request)
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+
+    # 2. Filters: canonicalized AL/CL, case-insensitive deduplicated categories, delayed excluded
+    flt = store.get_e2e_filters(start_date="2026-12-07", end_date="2026-12-14")
+    assert flt["als"] == ["Abdul Kuthush"]
+    assert flt["cls"] == ["CL_North", "CL_South"]
+    assert flt["categories"] == [
+        "Disputing Pick Up Attempt",
+        "Picked Up Not Delivered To WH",
+        "Prepaid Order/Tips/OCTRAI/Change not Ret",
+    ]
+
+    # 3. Summary: weighted weekly/monthly trends, by_cl, by_al, top_category_3, cat3 exclusion
+    res = store.get_escalation_summary(start_date="2026-12-07", end_date="2026-12-14")
+    assert res["success"] is True
+    assert res["summary"]["total_cat3_tasks"] == 17  # 3 + 1 + 2 + 6 + 5 (excludes 99 + 50 delayed)
+
+    assert len(res["by_category_3"]) == 3
+    assert res["by_category_3"][0] == {
+        "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret",
+        "leg": "FORWARD",
+        "task_count": 10,
+        "share_pct": 58.82,
+        "dexter_count": 2,
+    }
+    assert {c["category_3"]: c["leg"] for c in res["by_category_3"]} == {
+        "Prepaid Order/Tips/OCTRAI/Change not Ret": "FORWARD",
+        "Picked Up Not Delivered To WH": "REVERSE",
+        "Disputing Pick Up Attempt": "REVERSE",
+    }
+
+    assert len(res["weekly_trend"]) == 2
+    w50, w51 = res["weekly_trend"]
+    assert w50["week_key"] == "2026-W50"
+    assert w50["ofd"] == 1000 and w50["forward_task"] == 4
+    assert w50["fwd_task_per_1k"] == 4.0
+    assert w51["week_key"] == "2026-W51"
+    assert w51["ofd"] == 4000 and w51["forward_task"] == 8
+    # Exact weighted sum: (6 + 2) / (3000 + 1000) * 1000 = 2.0 (NOT average of 2.0 and 2.0 / unwt)
+    assert w51["fwd_task_per_1k"] == 2.0
+    assert w51["ofp"] == 800 and w51["reverse_task"] == 5
+    assert w51["rev_task_per_1k"] == 6.25
+
+    assert len(res["monthly_trend"]) == 1
+    m = res["monthly_trend"][0]
+    assert m["month_key"] == "2026-12"
+    assert m["month_label"] == "Dec 2026"
+    assert m["unique_source_dcs"] == 2
+    assert m["unique_dexters"] == 3
+    assert m["fwd_task_per_1k"] == 2.4  # 12 / 5000 * 1000
+
+    assert len(res["by_al"]) == 1
+    assert res["by_al"][0]["al"] == "Abdul Kuthush"
+    assert res["by_al"][0]["regions"] == ["North", "South"]
+    assert res["by_al"][0]["dexter_count"] == 3
+    assert res["by_al"][0]["top_category_3"] == "Prepaid Order/Tips/OCTRAI/Change not Ret"
+    assert res["by_al"][0]["top_category_count"] == 10
+
+    cl_map = {r["cl"]: r for r in res["by_cl"]}
+    assert cl_map["CL_North"]["al_count"] == 1
+    assert cl_map["CL_North"]["top_category_3"] == "Prepaid Order/Tips/OCTRAI/Change not Ret"
+    assert cl_map["CL_South"]["top_category_3"] == "Picked Up Not Delivered To WH"
+
+    dc_map = {r["source_dc"]: r for r in res["by_source_dc"]}
+    assert dc_map["GUR"]["dexter_count"] == 2
+    assert dc_map["GUR"]["top_category_3"] == "Prepaid Order/Tips/OCTRAI/Change not Ret"
+    assert len(res["region_daily_trend"]) == 3
+    assert len(res["cat3_daily_trend"]) == 2
+    assert "Promise Date Crossed Reached DC" not in str(res["cat3_daily_trend"])
+
+    # 4. Case-insensitive AL & Category 3 + leg filtering
+    res_rev = store.get_escalation_summary(
+        start_date="2026-12-07",
+        end_date="2026-12-14",
+        filters={"al": "abdul kuthush", "leg": "REVERSE"},
+    )
+    assert res_rev["summary"]["total_forward_task"] == 0
+    assert res_rev["summary"]["total_reverse_task"] == 7
+    assert res_rev["summary"]["total_tasks"] == 7
+    assert res_rev["summary"]["total_cat3_tasks"] == 7
+    assert all(c["leg"] == "REVERSE" for c in res_rev["by_category_3"])
+
+    res_cat_ci = store.get_escalation_summary(
+        start_date="2026-12-07",
+        end_date="2026-12-14",
+        filters={"category_3": "prepaid order/tips/octrai/change not ret"},
+    )
+    assert res_cat_ci["summary"]["total_cat3_tasks"] == 10
+
+    # 5. Matrix across dimensions & FastAPI routes
+    mat_al = store.get_escalation_matrix(
+        dimension="al", start_date="2026-12-07", end_date="2026-12-14"
+    )
+    assert mat_al["success"] is True
+    assert mat_al["grand_total"] == 17
+    assert mat_al["rows"][0]["entity"] == "Abdul Kuthush"
+    assert "Promise Date Crossed Reached DC" not in mat_al["columns"]
+
+    hub = store.get_escalation_hub_detail(
+        "GRM-BDS", start_date="2026-12-07", end_date="2026-12-14", raw_limit=50
+    )
+    assert hub["success"] is True
+    assert hub["hub"]["al"] == "Abdul Kuthush"
+    assert hub["hub"]["cl"] == "CL_North"
+    assert hub["summary"]["total_ofd"] == 3600
+    assert hub["summary"]["total_cat3_tasks"] == 11
+    assert hub["raw_count"] == 1
+    assert hub["raw_rows"][0]["final_tracking_no"] == "TRK-101"
+    assert dict(raw_calls[-1])["leg_flag"] == "neq.DELAYED_DELIVERY"
+    assert dict(raw_calls[-1])["order"] == "report_date.desc,id.desc"
+    assert dict(raw_calls[-1])["limit"] == "50"
+
+    # 6. Raw search with al/cl, cts_cohort, exclude_delayed
+    raw_excl = store.query_raw_search(
+        start_date="2026-12-14",
+        end_date="2026-12-14",
+        filters={"al": "abdul kuthush", "cts_cohort": "D0"},
+    )
+    assert [r["final_tracking_no"] for r in raw_excl] == ["TRK-101", "TRK-103"]
+    assert raw_excl[0]["al"] == "Abdul Kuthush"
+
+    raw_incl = store.query_raw_search(
+        start_date="2026-12-14",
+        end_date="2026-12-14",
+        filters={"cl": "cl_north"},
+        exclude_delayed=False,
+    )
+    assert {r["final_tracking_no"] for r in raw_incl} == {"TRK-101", "TRK-102"}
+
+    # 7. FastAPI TestClient routes
+    app = create_app()
+    client = TestClient(app)
+    headers = {"X-API-KEY": REQUIRED_API_KEY}
+
+    assert client.get("/e2e-task/escalation-matrix").status_code == 403
+    assert client.get("/e2e-task/escalation-hub-detail?dexter=GRM-BDS").status_code == 403
+
+    r_sum_fwd = client.get(
+        "/e2e-task/escalation-summary?start_date=2026-12-07&end_date=2026-12-14&leg=FORWARD",
+        headers=headers,
+    )
+    assert r_sum_fwd.status_code == 200
+    assert r_sum_fwd.json()["summary"]["total_forward_task"] == 12
+    assert r_sum_fwd.json()["summary"]["total_reverse_task"] == 0
+
+    r_mat = client.get(
+        "/e2e-task/escalation-matrix?dimension=dexter&start_date=2026-12-07&end_date=2026-12-14&leg=REVERSE",
+        headers=headers,
+    )
+    assert r_mat.status_code == 200
+    assert r_mat.json()["grand_total"] == 7
+    assert client.get("/e2e-task/escalation-matrix?dimension=invalid", headers=headers).status_code == 400
+
+    r_hub = client.get(
+        "/e2e-task/escalation-hub-detail?dexter=GRM-BDS&start_date=2026-12-07&end_date=2026-12-14&raw_limit=25",
+        headers=headers,
+    )
+    assert r_hub.status_code == 200
+    assert r_hub.json()["raw_count"] == 1
+    assert client.get("/e2e-task/escalation-hub-detail", headers=headers).status_code == 422
+    assert client.get("/e2e-task/escalation-hub-detail?dexter=%20", headers=headers).status_code == 400
+
+    r_raw = client.get(
+        "/e2e-task/raw-search?start_date=2026-12-14&end_date=2026-12-14&al=abdul%20kuthush&cts_cohort=D0&exclude_delayed=true",
+        headers=headers,
+    )
+    assert r_raw.status_code == 200
+    assert r_raw.json()["count"] == 2
+
+    # Unconfigured -> 503 on new routes
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "")
+    assert client.get("/e2e-task/escalation-matrix", headers=headers).status_code == 503
+    assert client.get("/e2e-task/escalation-hub-detail?dexter=GRM-BDS", headers=headers).status_code == 503
 
 

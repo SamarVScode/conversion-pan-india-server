@@ -9,6 +9,7 @@ import gc
 import logging
 import math
 import re
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
@@ -106,6 +107,63 @@ _POSTGREST_OPS = (
 )
 
 _PAGE_SIZE = 1000
+
+_DELAYED_CATEGORY_KEYS: Set[str] = {
+    "promise date crossed reached dc",
+    "promise date crossed not reached dc",
+    "delayed_delivery",
+    "delayed delivery",
+}
+
+_REVERSE_CATEGORY_KEYS: Set[str] = {
+    "disputing pick up attempt",
+    "delayed more than 3 business days",
+    "picked up not delivered to wh",
+    "disputing pick up attempt-rfr",
+}
+
+
+def _is_delayed_category3(cat3: Any) -> bool:
+    s = (_to_clean_str(cat3) or "").casefold()
+    return bool(s) and s in _DELAYED_CATEGORY_KEYS
+
+
+def _resolve_category3_leg(cat3: Any) -> str:
+    """Classify a `category_3` label into `DELAYED_DELIVERY`, `REVERSE`, or `FORWARD`."""
+    s = (_to_clean_str(cat3) or "").casefold()
+    if s in _DELAYED_CATEGORY_KEYS:
+        return "DELAYED_DELIVERY"
+    if s in _REVERSE_CATEGORY_KEYS:
+        return "REVERSE"
+    return "FORWARD"
+
+
+def _canonical_rank(label: str, weight: int) -> Tuple[int, int, int, int, int, str]:
+    words = re.findall(r"[A-Za-z]+", label)
+    has_upper = int(any(c.isupper() for c in label))
+    has_lower = int(any(c.islower() for c in label))
+    mixed_multi = int(has_upper and has_lower and len(words) > 1)
+    cap_words = sum(1 for w in words if w[0].isupper())
+    all_words_cap = int(bool(words) and cap_words == len(words))
+    return (has_upper, mixed_multi, cap_words, weight, all_words_cap, label)
+
+
+def _build_case_canonical_map(
+    weighted_values: Iterable[Tuple[Any, int]],
+) -> Dict[str, str]:
+    """Map casefolded non-empty strings to their preferred canonical display spelling."""
+    grouped: Dict[str, Counter] = {}
+    for raw_val, weight in weighted_values:
+        clean = _to_clean_str(raw_val)
+        if not clean:
+            continue
+        cf = clean.casefold()
+        bucket = grouped.setdefault(cf, Counter())
+        bucket[clean] += max(1, int(weight))
+    return {
+        cf: max(counts.keys(), key=lambda s: _canonical_rank(s, counts[s]))
+        for cf, counts in grouped.items()
+    }
 
 
 def normalize_iso_date(val: Any) -> Optional[str]:
@@ -1114,11 +1172,31 @@ class SupabaseStore:
         filters: Optional[Dict[str, Any]] = None,
         limit: int = 200,
         offset: int = 0,
+        exclude_delayed: bool = True,
     ) -> List[Dict[str, Any]]:
         """Search `e2e_raw_data` by tracking number (final/fwd/rev) and optional metadata filters."""
         if not self.is_configured():
             return []
-        params = self._build_query_params(start_date=start_date, end_date=end_date, filters=filters)
+
+        clean_filters = self._clean_filters_dict(filters)
+        al_allowed_cf = self._parse_filter_values_cf(clean_filters.pop("al", None))
+        cl_allowed_cf = self._parse_filter_values_cf(clean_filters.pop("cl", None))
+
+        if exclude_delayed:
+            cat_vals = self._parse_filter_values_cf(clean_filters.get("category_3"))
+            if cat_vals and all(c in _DELAYED_CATEGORY_KEYS for c in cat_vals):
+                return []
+            leg_vals = self._parse_filter_values_cf(clean_filters.get("leg_flag"))
+            if leg_vals and leg_vals == {"delayed_delivery"}:
+                return []
+
+        db_filters = dict(clean_filters)
+        if exclude_delayed and "leg_flag" not in db_filters:
+            db_filters["leg_flag"] = "neq.DELAYED_DELIVERY"
+
+        params = self._build_query_params(
+            start_date=start_date, end_date=end_date, filters=db_filters or None
+        )
         if tracking_no:
             clean_trk = re.sub(r"[,()]", "", str(tracking_no).strip())
             if clean_trk:
@@ -1130,13 +1208,43 @@ class SupabaseStore:
                         f"rev_tracking_no.ilike.*{clean_trk}*)",
                     )
                 )
-        return self._paginated_get(
+
+        needs_al_cl_filter = al_allowed_cf is not None or cl_allowed_cf is not None
+        fetch_limit = max(limit + offset, 5000) if needs_al_cl_filter else limit
+        fetch_offset = 0 if needs_al_cl_filter else offset
+
+        rows = self._paginated_get(
             "e2e_raw_data",
             params=params,
             order="report_date.desc,id.desc",
-            limit=limit,
-            offset=offset,
+            limit=fetch_limit,
+            offset=fetch_offset,
         )
+
+        if exclude_delayed:
+            rows = [
+                r
+                for r in rows
+                if (_to_clean_str(r.get("leg_flag")) or "").upper() != "DELAYED_DELIVERY"
+                and not _is_delayed_category3(r.get("category_3"))
+            ]
+
+        if needs_al_cl_filter:
+            by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
+            rows = self._enrich_al_cl_rows(rows, by_dexter, by_source_dc)
+            if al_allowed_cf is not None:
+                rows = [
+                    r for r in rows
+                    if (_to_clean_str(r.get("al")) or "").casefold() in al_allowed_cf
+                ]
+            if cl_allowed_cf is not None:
+                rows = [
+                    r for r in rows
+                    if (_to_clean_str(r.get("cl")) or "").casefold() in cl_allowed_cf
+                ]
+            return rows[offset : offset + limit]
+
+        return rows
 
     def get_l4d_baseline_from_db(self, days: int = 15) -> Dict[str, Any]:
         """
@@ -1726,12 +1834,35 @@ class SupabaseStore:
     ) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, Tuple[str, str]]]:
         """Build lowercased `dexter -> (mensa_al, mensa_cl)` and `source_dc -> (mensa_al, mensa_cl)` lookups."""
         mapping_rows = self.get_dc_mapping()
+        al_canon = _build_case_canonical_map(
+            (v, 1)
+            for m in mapping_rows
+            for v in (_to_clean_str(m.get("mensa_al")),)
+            if v and v.casefold() != "unassigned"
+        )
+        cl_canon = _build_case_canonical_map(
+            (v, 1)
+            for m in mapping_rows
+            for v in (_to_clean_str(m.get("mensa_cl")),)
+            if v and v.casefold() != "unassigned"
+        )
+
         by_dexter: Dict[str, Tuple[str, str]] = {}
         by_source_dc: Dict[str, Tuple[str, str]] = {}
 
         for m in mapping_rows:
-            al = _to_clean_str(m.get("mensa_al")) or "Unassigned"
-            cl = _to_clean_str(m.get("mensa_cl")) or "Unassigned"
+            raw_al = _to_clean_str(m.get("mensa_al"))
+            al = (
+                "Unassigned"
+                if (not raw_al or raw_al.casefold() == "unassigned")
+                else al_canon.get(raw_al.casefold(), raw_al)
+            )
+            raw_cl = _to_clean_str(m.get("mensa_cl"))
+            cl = (
+                "Unassigned"
+                if (not raw_cl or raw_cl.casefold() == "unassigned")
+                else cl_canon.get(raw_cl.casefold(), raw_cl)
+            )
             pair = (al, cl)
 
             dex_key = (_to_clean_str(m.get("dc_code")) or "").lower()
@@ -1798,11 +1929,406 @@ class SupabaseStore:
         if not s:
             return None
         if s.startswith("eq."):
-            return {s[3:]}
+            val = s[3:].strip()
+            return {val} if val else None
         if s.startswith("in.(") and s.endswith(")"):
             vals = {item.strip() for item in s[4:-1].split(",") if item.strip()}
             return vals or None
         return {s}
+
+    @classmethod
+    def _parse_filter_values_cf(cls, filter_val: Any) -> Optional[Set[str]]:
+        vals = cls._parse_filter_values(filter_val)
+        return {v.casefold() for v in vals} if vals is not None else None
+
+    @staticmethod
+    def _clean_filters_dict(filters: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        clean_filters: Dict[str, Any] = {}
+        for k, v in (filters or {}).items():
+            if v is None:
+                continue
+            if isinstance(v, (list, tuple, set)):
+                cleaned = [str(item).strip() for item in v if item is not None and str(item).strip()]
+                if cleaned:
+                    clean_filters[k] = cleaned
+            else:
+                s = str(v).strip()
+                if s:
+                    clean_filters[k] = s
+        return clean_filters
+
+    @staticmethod
+    def _rate_1k(tasks: int, vol: int) -> float:
+        return round((tasks / vol) * 1000.0, 2) if vol > 0 else 0.0
+
+    @staticmethod
+    def _leg_task_counts(r: Dict[str, Any], leg_filter: Optional[str]) -> Tuple[int, int, int, int]:
+        ofd = _to_clean_int(r.get("ofd")) or 0
+        fwd = _to_clean_int(r.get("forward_task")) or 0
+        ofp = _to_clean_int(r.get("ofp")) or 0
+        rev = _to_clean_int(r.get("reverse_task")) or 0
+        if leg_filter == "FORWARD":
+            rev = 0
+        elif leg_filter == "REVERSE":
+            fwd = 0
+        return ofd, fwd, ofp, rev
+
+    @staticmethod
+    def _empty_escalation_summary_kpis() -> Dict[str, Any]:
+        return {
+            "total_ofd": 0,
+            "total_forward_task": 0,
+            "fwd_task_per_1k": 0.0,
+            "total_ofp": 0,
+            "total_reverse_task": 0,
+            "rev_task_per_1k": 0.0,
+            "total_tasks": 0,
+            "total_cat3_tasks": 0,
+            "unique_source_dcs": 0,
+            "unique_dexters": 0,
+            "dates_count": 0,
+            "start_date": None,
+            "end_date": None,
+        }
+
+    def _prepare_cat3_rows(
+        self,
+        raw_cat3_rows: List[Dict[str, Any]],
+        by_dexter: Dict[str, Tuple[str, str]],
+        by_source_dc: Dict[str, Tuple[str, str]],
+        clean_filters: Dict[str, Any],
+        leg_filter: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        """Exclude delayed categories, canonicalize display casing, enrich AL/CL, and filter."""
+        non_delayed = [
+            r for r in raw_cat3_rows if not _is_delayed_category3(r.get("category_3"))
+        ]
+        cat3_canon = _build_case_canonical_map(
+            (r.get("category_3"), _to_clean_int(r.get("task_count")) or 1)
+            for r in non_delayed
+        )
+
+        prepared: List[Dict[str, Any]] = []
+        for r in self._enrich_al_cl_rows(non_delayed, by_dexter, by_source_dc):
+            raw_cat = _to_clean_str(r.get("category_3"))
+            if not raw_cat:
+                continue
+            canon_cat = cat3_canon.get(raw_cat.casefold(), raw_cat)
+            leg = _resolve_category3_leg(canon_cat)
+            if leg == "DELAYED_DELIVERY":
+                continue
+            prepared.append({**r, "category_3": canon_cat, "_leg": leg})
+
+        for key in ("al", "cl", "category_3"):
+            allowed_cf = self._parse_filter_values_cf(clean_filters.get(key))
+            if allowed_cf is not None:
+                prepared = [
+                    r for r in prepared
+                    if (_to_clean_str(r.get(key)) or "").casefold() in allowed_cf
+                ]
+
+        if leg_filter in ("FORWARD", "REVERSE"):
+            prepared = [r for r in prepared if r.get("_leg") == leg_filter]
+
+        return prepared
+
+    @staticmethod
+    def _top_category_for(counter: Optional[Counter]) -> Tuple[Optional[str], int]:
+        if not counter:
+            return (None, 0)
+        cat, cnt = min(counter.items(), key=lambda kv: (-kv[1], kv[0]))
+        return (cat, cnt) if cnt > 0 else (None, 0)
+
+    @staticmethod
+    def _build_cat_counters(
+        cat3_rows: List[Dict[str, Any]],
+        key_fn,
+    ) -> Dict[str, Counter]:
+        counters: Dict[str, Counter] = {}
+        for r in cat3_rows:
+            cat3 = _to_clean_str(r.get("category_3"))
+            cnt = _to_clean_int(r.get("task_count")) or 0
+            if not cat3 or cnt <= 0:
+                continue
+            bucket_key = key_fn(r)
+            if not bucket_key:
+                continue
+            counters.setdefault(bucket_key, Counter())[cat3] += cnt
+        return counters
+
+    @classmethod
+    def _build_kpi_summary(
+        cls,
+        kpi_source_rows: List[Dict[str, Any]],
+        dexter_rows: List[Dict[str, Any]],
+        cat3_rows: List[Dict[str, Any]],
+        leg_filter: Optional[str],
+    ) -> Dict[str, Any]:
+        total_ofd = 0
+        total_fwd = 0
+        total_ofp = 0
+        total_rev = 0
+        dates_seen: Set[str] = set()
+        dcs_seen: Set[str] = set()
+
+        for r in kpi_source_rows:
+            ofd, fwd, ofp, rev = cls._leg_task_counts(r, leg_filter)
+            total_ofd += ofd
+            total_fwd += fwd
+            total_ofp += ofp
+            total_rev += rev
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if d_iso:
+                dates_seen.add(d_iso)
+            src_dc = _to_clean_str(r.get("source_dc"))
+            if src_dc:
+                dcs_seen.add(src_dc)
+
+        dexters_seen = {
+            _to_clean_str(r.get("dexter"))
+            for r in dexter_rows
+            if _to_clean_str(r.get("dexter"))
+        }
+        total_cat3_tasks = 0
+        for r in cat3_rows:
+            total_cat3_tasks += _to_clean_int(r.get("task_count")) or 0
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if d_iso:
+                dates_seen.add(d_iso)
+
+        sorted_dates = sorted(dates_seen)
+        return {
+            "total_ofd": total_ofd,
+            "total_forward_task": total_fwd,
+            "fwd_task_per_1k": cls._rate_1k(total_fwd, total_ofd),
+            "total_ofp": total_ofp,
+            "total_reverse_task": total_rev,
+            "rev_task_per_1k": cls._rate_1k(total_rev, total_ofp),
+            "total_tasks": total_fwd + total_rev,
+            "total_cat3_tasks": total_cat3_tasks,
+            "unique_source_dcs": len(dcs_seen),
+            "unique_dexters": len(dexters_seen),
+            "dates_count": len(sorted_dates),
+            "start_date": sorted_dates[0] if sorted_dates else None,
+            "end_date": sorted_dates[-1] if sorted_dates else None,
+        }
+
+    @classmethod
+    def _build_by_category_3(
+        cls,
+        cat3_rows: List[Dict[str, Any]],
+        total_cat3_tasks: int,
+    ) -> List[Dict[str, Any]]:
+        cat_buckets: Dict[str, Dict[str, Any]] = {}
+        for r in cat3_rows:
+            cat3 = _to_clean_str(r.get("category_3"))
+            if not cat3:
+                continue
+            b = cat_buckets.setdefault(
+                cat3,
+                {
+                    "category_3": cat3,
+                    "leg": r.get("_leg") or _resolve_category3_leg(cat3),
+                    "task_count": 0,
+                    "_dexters": set(),
+                },
+            )
+            b["task_count"] += _to_clean_int(r.get("task_count")) or 0
+            if _to_clean_str(r.get("dexter")):
+                b["_dexters"].add(_to_clean_str(r.get("dexter")))
+
+        by_category_3 = []
+        for b in cat_buckets.values():
+            share = (
+                round((b["task_count"] / total_cat3_tasks) * 100.0, 2)
+                if total_cat3_tasks > 0
+                else 0.0
+            )
+            by_category_3.append(
+                {
+                    "category_3": b["category_3"],
+                    "leg": b["leg"],
+                    "task_count": b["task_count"],
+                    "share_pct": share,
+                    "dexter_count": len(b["_dexters"]),
+                }
+            )
+        by_category_3.sort(key=lambda x: (-x["task_count"], x["category_3"]))
+        return by_category_3
+
+    @classmethod
+    def _build_daily_trend(
+        cls,
+        kpi_source_rows: List[Dict[str, Any]],
+        cat3_rows: List[Dict[str, Any]],
+        leg_filter: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        daily_buckets: Dict[str, Dict[str, Any]] = {}
+
+        def _ensure_day(d_iso: str) -> Dict[str, Any]:
+            return daily_buckets.setdefault(
+                d_iso,
+                {
+                    "report_date": d_iso,
+                    "ofd": 0,
+                    "forward_task": 0,
+                    "ofp": 0,
+                    "reverse_task": 0,
+                    "cat3_tasks": 0,
+                },
+            )
+
+        for r in kpi_source_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if not d_iso:
+                continue
+            ofd, fwd, ofp, rev = cls._leg_task_counts(r, leg_filter)
+            b = _ensure_day(d_iso)
+            b["ofd"] += ofd
+            b["forward_task"] += fwd
+            b["ofp"] += ofp
+            b["reverse_task"] += rev
+
+        for r in cat3_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if not d_iso:
+                continue
+            _ensure_day(d_iso)["cat3_tasks"] += _to_clean_int(r.get("task_count")) or 0
+
+        daily_trend = []
+        for d_iso in sorted(daily_buckets.keys()):
+            b = daily_buckets[d_iso]
+            daily_trend.append(
+                {
+                    **b,
+                    "fwd_task_per_1k": cls._rate_1k(b["forward_task"], b["ofd"]),
+                    "rev_task_per_1k": cls._rate_1k(b["reverse_task"], b["ofp"]),
+                    "total_tasks": b["forward_task"] + b["reverse_task"],
+                }
+            )
+        return daily_trend
+
+    @classmethod
+    def _build_weekly_trend(cls, daily_trend: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        weekly_buckets: Dict[str, Dict[str, Any]] = {}
+        for day_row in daily_trend:
+            d_iso = day_row["report_date"]
+            d_obj = date.fromisoformat(d_iso)
+            monday = d_obj - timedelta(days=d_obj.weekday())
+            sunday = monday + timedelta(days=6)
+            iso_year, iso_week, _ = d_obj.isocalendar()
+            week_key = f"{iso_year}-W{iso_week:02d}"
+            if monday.month == sunday.month:
+                span = f"{monday.strftime('%b %d')}–{sunday.strftime('%d')}"
+            else:
+                span = f"{monday.strftime('%b %d')}–{sunday.strftime('%b %d')}"
+            week_label = f"W{iso_week:02d} ({span})"
+
+            b = weekly_buckets.setdefault(
+                week_key,
+                {
+                    "week_key": week_key,
+                    "week_label": week_label,
+                    "start_date": d_iso,
+                    "end_date": d_iso,
+                    "days_count": 0,
+                    "ofd": 0,
+                    "forward_task": 0,
+                    "ofp": 0,
+                    "reverse_task": 0,
+                    "cat3_tasks": 0,
+                },
+            )
+            if d_iso < b["start_date"]:
+                b["start_date"] = d_iso
+            if d_iso > b["end_date"]:
+                b["end_date"] = d_iso
+            b["days_count"] += 1
+            b["ofd"] += day_row["ofd"]
+            b["forward_task"] += day_row["forward_task"]
+            b["ofp"] += day_row["ofp"]
+            b["reverse_task"] += day_row["reverse_task"]
+            b["cat3_tasks"] += day_row["cat3_tasks"]
+
+        weekly_trend = []
+        for wk in sorted(weekly_buckets.keys()):
+            b = weekly_buckets[wk]
+            weekly_trend.append(
+                {
+                    **b,
+                    "fwd_task_per_1k": cls._rate_1k(b["forward_task"], b["ofd"]),
+                    "rev_task_per_1k": cls._rate_1k(b["reverse_task"], b["ofp"]),
+                    "total_tasks": b["forward_task"] + b["reverse_task"],
+                }
+            )
+        return weekly_trend
+
+    @classmethod
+    def _build_monthly_trend(
+        cls,
+        daily_trend: List[Dict[str, Any]],
+        kpi_source_rows: List[Dict[str, Any]],
+        dexter_rows: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        dcs_by_month: Dict[str, Set[str]] = {}
+        for r in kpi_source_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            src_dc = _to_clean_str(r.get("source_dc"))
+            if d_iso and src_dc:
+                dcs_by_month.setdefault(d_iso[:7], set()).add(src_dc)
+
+        dex_by_month: Dict[str, Set[str]] = {}
+        for r in dexter_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            dex = _to_clean_str(r.get("dexter"))
+            if d_iso and dex:
+                dex_by_month.setdefault(d_iso[:7], set()).add(dex)
+
+        monthly_buckets: Dict[str, Dict[str, Any]] = {}
+        for day_row in daily_trend:
+            d_iso = day_row["report_date"]
+            mk = d_iso[:7]
+            d_obj = date.fromisoformat(d_iso)
+            b = monthly_buckets.setdefault(
+                mk,
+                {
+                    "month_key": mk,
+                    "month_label": d_obj.strftime("%b %Y"),
+                    "start_date": d_iso,
+                    "end_date": d_iso,
+                    "days_count": 0,
+                    "ofd": 0,
+                    "forward_task": 0,
+                    "ofp": 0,
+                    "reverse_task": 0,
+                    "cat3_tasks": 0,
+                },
+            )
+            if d_iso < b["start_date"]:
+                b["start_date"] = d_iso
+            if d_iso > b["end_date"]:
+                b["end_date"] = d_iso
+            b["days_count"] += 1
+            b["ofd"] += day_row["ofd"]
+            b["forward_task"] += day_row["forward_task"]
+            b["ofp"] += day_row["ofp"]
+            b["reverse_task"] += day_row["reverse_task"]
+            b["cat3_tasks"] += day_row["cat3_tasks"]
+
+        monthly_trend = []
+        for mk in sorted(monthly_buckets.keys()):
+            b = monthly_buckets[mk]
+            monthly_trend.append(
+                {
+                    **b,
+                    "fwd_task_per_1k": cls._rate_1k(b["forward_task"], b["ofd"]),
+                    "rev_task_per_1k": cls._rate_1k(b["reverse_task"], b["ofp"]),
+                    "total_tasks": b["forward_task"] + b["reverse_task"],
+                    "unique_source_dcs": len(dcs_by_month.get(mk, set())),
+                    "unique_dexters": len(dex_by_month.get(mk, set())),
+                }
+            )
+        return monthly_trend
 
     def get_e2e_filters(
         self,
@@ -1812,7 +2338,9 @@ class SupabaseStore:
         """
         Return sorted unique filter options (`regions`, `als`, `cls`, `source_dcs`,
         `dexters`, `categories`, `data_statuses`) across `e2e_dexter_task_per_1k`
-        and `e2e_dexter_category_3` (with `al` / `cl` resolved from `dc_mapping`).
+        and `e2e_dexter_category_3` (with `al` / `cl` resolved from `dc_mapping`,
+        excluding `DELAYED_DELIVERY` categories and deduplicating `category_3`
+        case-insensitively).
         """
         empty: Dict[str, List[str]] = {
             "regions": [],
@@ -1852,7 +2380,22 @@ class SupabaseStore:
 
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
         dexter_rows = self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc)
-        cat3_rows = self._enrich_al_cl_rows(cat3_rows, by_dexter, by_source_dc)
+        non_delayed_cat3 = [
+            r for r in cat3_rows if not _is_delayed_category3(r.get("category_3"))
+        ]
+        cat3_canon = _build_case_canonical_map(
+            (r.get("category_3"), 1) for r in non_delayed_cat3
+        )
+        cat3_rows = [
+            {
+                **r,
+                "category_3": cat3_canon.get(
+                    (_to_clean_str(r.get("category_3")) or "").casefold(),
+                    _to_clean_str(r.get("category_3")) or "",
+                ),
+            }
+            for r in self._enrich_al_cl_rows(non_delayed_cat3, by_dexter, by_source_dc)
+        ]
 
         sets: Dict[str, Set[str]] = {k: set() for k in empty}
 
@@ -1897,50 +2440,34 @@ class SupabaseStore:
         """
         Aggregate `e2e_task_per_1k`, `e2e_dexter_task_per_1k`, and
         `e2e_dexter_category_3` over the requested date range and filters into
-        `summary` KPIs, `by_region`, `by_source_dc`, `by_dexter`,
-        `by_category_3`, and `daily_trend`.
+        `summary`, `by_region`, `by_cl`, `by_al`, `by_source_dc`, `by_dexter`,
+        `by_category_3`, `daily_trend`, `weekly_trend`, `monthly_trend`,
+        `region_daily_trend`, and `cat3_daily_trend` (strictly excluding `DELAYED_DELIVERY`).
         """
-        empty_summary = {
-            "total_ofd": 0,
-            "total_forward_task": 0,
-            "fwd_task_per_1k": 0.0,
-            "total_ofp": 0,
-            "total_reverse_task": 0,
-            "rev_task_per_1k": 0.0,
-            "total_tasks": 0,
-            "total_cat3_tasks": 0,
-            "unique_source_dcs": 0,
-            "unique_dexters": 0,
-            "dates_count": 0,
-            "start_date": None,
-            "end_date": None,
-        }
+        empty_summary = self._empty_escalation_summary_kpis()
         if not self.is_configured():
             return {
                 "success": False,
                 "summary": empty_summary,
                 "by_region": [],
+                "by_cl": [],
+                "by_al": [],
                 "by_source_dc": [],
                 "by_dexter": [],
                 "by_category_3": [],
                 "daily_trend": [],
+                "weekly_trend": [],
+                "monthly_trend": [],
+                "region_daily_trend": [],
+                "cat3_daily_trend": [],
             }
 
-        clean_filters: Dict[str, Any] = {}
-        for k, v in (filters or {}).items():
-            if v is None:
-                continue
-            if isinstance(v, (list, tuple, set)):
-                cleaned = [str(item).strip() for item in v if item is not None and str(item).strip()]
-                if cleaned:
-                    clean_filters[k] = cleaned
-            else:
-                s = str(v).strip()
-                if s:
-                    clean_filters[k] = s
+        clean_filters = self._clean_filters_dict(filters)
+        leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
+        leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
 
         dexter_filter_keys = ("region", "city", "source_dc", "dexter", "data_status")
-        cat3_filter_keys = ("region", "city", "source_dc", "dexter", "category_3")
+        cat3_filter_keys = ("region", "city", "source_dc", "dexter")
         dexter_filters = {k: clean_filters[k] for k in dexter_filter_keys if k in clean_filters}
         cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
         task1k_filters = {"source_dc": clean_filters["source_dc"]} if "source_dc" in clean_filters else None
@@ -1954,7 +2481,7 @@ class SupabaseStore:
             limit=100000,
             offset=0,
         )
-        cat3_rows = self._paginated_get(
+        raw_cat3_rows = self._paginated_get(
             "e2e_dexter_category_3",
             params=self._build_query_params(
                 start_date=start_date, end_date=end_date, filters=cat3_filters or None
@@ -1964,16 +2491,20 @@ class SupabaseStore:
             offset=0,
         )
 
-        # Enrich al/cl from dc_mapping and apply al/cl filters in memory
+        # Enrich al/cl from dc_mapping and apply al/cl/category_3/leg filters in memory
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
         dexter_rows = self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc)
-        cat3_rows = self._enrich_al_cl_rows(cat3_rows, by_dexter, by_source_dc)
-
         for key in ("al", "cl"):
-            allowed = self._parse_filter_values(clean_filters.get(key))
-            if allowed is not None:
-                dexter_rows = [r for r in dexter_rows if (_to_clean_str(r.get(key)) or "") in allowed]
-                cat3_rows = [r for r in cat3_rows if (_to_clean_str(r.get(key)) or "") in allowed]
+            allowed_cf = self._parse_filter_values_cf(clean_filters.get(key))
+            if allowed_cf is not None:
+                dexter_rows = [
+                    r for r in dexter_rows
+                    if (_to_clean_str(r.get(key)) or "").casefold() in allowed_cf
+                ]
+
+        cat3_rows = self._prepare_cat3_rows(
+            raw_cat3_rows, by_dexter, by_source_dc, clean_filters, leg_filter
+        )
 
         # Cross-filter dexter_rows <-> cat3_rows when category_3 or data_status is applied
         if "category_3" in clean_filters:
@@ -2015,14 +2546,12 @@ class SupabaseStore:
                 offset=0,
             )
 
-        def _rate_1k(tasks: int, vol: int) -> float:
-            return round((tasks / vol) * 1000.0, 2) if vol > 0 else 0.0
-
         use_task_1k = (not has_sub_dc_filter) and len(task_1k_rows) > 0
         kpi_source_rows = task_1k_rows if use_task_1k else dexter_rows
 
-        # Metadata lookup per source_dc from dexter_rows/cat3_rows for enrichment
+        # Metadata lookup and dexter count per source_dc from dexter_rows/cat3_rows
         dc_meta: Dict[str, Dict[str, str]] = {}
+        dc_dexters: Dict[str, Set[str]] = {}
         for r in dexter_rows or cat3_rows:
             src_dc = _to_clean_str(r.get("source_dc"))
             if not src_dc:
@@ -2031,61 +2560,38 @@ class SupabaseStore:
             for fld in ("region", "al", "cl"):
                 if not entry[fld]:
                     entry[fld] = _to_clean_str(r.get(fld)) or ""
+        for r in dexter_rows:
+            src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
+            dex = _to_clean_str(r.get("dexter"))
+            if dex:
+                dc_dexters.setdefault(src_dc, set()).add(dex)
+
+        # Category 3 counters by dimension
+        reg_cats = self._build_cat_counters(cat3_rows, lambda r: _to_clean_str(r.get("region")) or "Unassigned")
+        cl_cats = self._build_cat_counters(cat3_rows, lambda r: _to_clean_str(r.get("cl")) or "Unassigned")
+        al_cats = self._build_cat_counters(cat3_rows, lambda r: _to_clean_str(r.get("al")) or "Unassigned")
+        dc_cats = self._build_cat_counters(cat3_rows, lambda r: _to_clean_str(r.get("source_dc")) or "Unassigned")
+        dex_cats = self._build_cat_counters(cat3_rows, lambda r: _to_clean_str(r.get("dexter")) or "")
 
         # 1. Summary KPIs
-        total_ofd = 0
-        total_fwd = 0
-        total_ofp = 0
-        total_rev = 0
-        dates_seen: Set[str] = set()
-        dcs_seen: Set[str] = set()
+        summary = self._build_kpi_summary(kpi_source_rows, dexter_rows, cat3_rows, leg_filter)
 
-        for r in kpi_source_rows:
-            total_ofd += _to_clean_int(r.get("ofd")) or 0
-            total_fwd += _to_clean_int(r.get("forward_task")) or 0
-            total_ofp += _to_clean_int(r.get("ofp")) or 0
-            total_rev += _to_clean_int(r.get("reverse_task")) or 0
-            d_iso = normalize_iso_date(r.get("report_date"))
-            if d_iso:
-                dates_seen.add(d_iso)
-            src_dc = _to_clean_str(r.get("source_dc"))
-            if src_dc:
-                dcs_seen.add(src_dc)
-
-        dexters_seen = {
-            _to_clean_str(r.get("dexter"))
-            for r in dexter_rows
-            if _to_clean_str(r.get("dexter"))
-        }
-        total_cat3_tasks = 0
-        for r in cat3_rows:
-            total_cat3_tasks += _to_clean_int(r.get("task_count")) or 0
-            d_iso = normalize_iso_date(r.get("report_date"))
-            if d_iso:
-                dates_seen.add(d_iso)
-
-        sorted_dates = sorted(dates_seen)
-        summary = {
-            "total_ofd": total_ofd,
-            "total_forward_task": total_fwd,
-            "fwd_task_per_1k": _rate_1k(total_fwd, total_ofd),
-            "total_ofp": total_ofp,
-            "total_reverse_task": total_rev,
-            "rev_task_per_1k": _rate_1k(total_rev, total_ofp),
-            "total_tasks": total_fwd + total_rev,
-            "total_cat3_tasks": total_cat3_tasks,
-            "unique_source_dcs": len(dcs_seen),
-            "unique_dexters": len(dexters_seen),
-            "dates_count": len(sorted_dates),
-            "start_date": sorted_dates[0] if sorted_dates else None,
-            "end_date": sorted_dates[-1] if sorted_dates else None,
-        }
-
-        # 2. by_region (from dexter_rows)
+        # 2. by_region, by_cl, by_al (from dexter_rows)
         reg_buckets: Dict[str, Dict[str, Any]] = {}
+        cl_buckets: Dict[str, Dict[str, Any]] = {}
+        al_buckets: Dict[str, Dict[str, Any]] = {}
+        reg_daily_buckets: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
         for r in dexter_rows:
+            ofd, fwd, ofp, rev = self._leg_task_counts(r, leg_filter)
             reg = _to_clean_str(r.get("region")) or "Unassigned"
-            b = reg_buckets.setdefault(
+            al = _to_clean_str(r.get("al")) or "Unassigned"
+            cl = _to_clean_str(r.get("cl")) or "Unassigned"
+            dex = _to_clean_str(r.get("dexter"))
+            src_dc = _to_clean_str(r.get("source_dc"))
+            d_iso = normalize_iso_date(r.get("report_date"))
+
+            rb = reg_buckets.setdefault(
                 reg,
                 {
                     "region": reg,
@@ -2097,33 +2603,167 @@ class SupabaseStore:
                     "_dcs": set(),
                 },
             )
-            b["ofd"] += _to_clean_int(r.get("ofd")) or 0
-            b["forward_task"] += _to_clean_int(r.get("forward_task")) or 0
-            b["ofp"] += _to_clean_int(r.get("ofp")) or 0
-            b["reverse_task"] += _to_clean_int(r.get("reverse_task")) or 0
-            if _to_clean_str(r.get("dexter")):
-                b["_dexters"].add(_to_clean_str(r.get("dexter")))
-            if _to_clean_str(r.get("source_dc")):
-                b["_dcs"].add(_to_clean_str(r.get("source_dc")))
+            rb["ofd"] += ofd
+            rb["forward_task"] += fwd
+            rb["ofp"] += ofp
+            rb["reverse_task"] += rev
+            if dex:
+                rb["_dexters"].add(dex)
+            if src_dc:
+                rb["_dcs"].add(src_dc)
+
+            cb = cl_buckets.setdefault(
+                cl,
+                {
+                    "cl": cl,
+                    "ofd": 0,
+                    "forward_task": 0,
+                    "ofp": 0,
+                    "reverse_task": 0,
+                    "_regions": set(),
+                    "_als": set(),
+                    "_dcs": set(),
+                    "_dexters": set(),
+                },
+            )
+            cb["ofd"] += ofd
+            cb["forward_task"] += fwd
+            cb["ofp"] += ofp
+            cb["reverse_task"] += rev
+            if reg and reg != "Unassigned":
+                cb["_regions"].add(reg)
+            if al and al.casefold() != "unassigned":
+                cb["_als"].add(al)
+            if src_dc:
+                cb["_dcs"].add(src_dc)
+            if dex:
+                cb["_dexters"].add(dex)
+
+            ab = al_buckets.setdefault(
+                al,
+                {
+                    "al": al,
+                    "cl": cl,
+                    "ofd": 0,
+                    "forward_task": 0,
+                    "ofp": 0,
+                    "reverse_task": 0,
+                    "_regions": set(),
+                    "_dcs": set(),
+                    "_dexters": set(),
+                },
+            )
+            if ab["cl"] == "Unassigned" and cl != "Unassigned":
+                ab["cl"] = cl
+            ab["ofd"] += ofd
+            ab["forward_task"] += fwd
+            ab["ofp"] += ofp
+            ab["reverse_task"] += rev
+            if reg and reg != "Unassigned":
+                ab["_regions"].add(reg)
+            if src_dc:
+                ab["_dcs"].add(src_dc)
+            if dex:
+                ab["_dexters"].add(dex)
+
+            if d_iso:
+                rdb = reg_daily_buckets.setdefault(
+                    (d_iso, reg),
+                    {
+                        "report_date": d_iso,
+                        "region": reg,
+                        "ofd": 0,
+                        "forward_task": 0,
+                        "ofp": 0,
+                        "reverse_task": 0,
+                    },
+                )
+                rdb["ofd"] += ofd
+                rdb["forward_task"] += fwd
+                rdb["ofp"] += ofp
+                rdb["reverse_task"] += rev
 
         by_region = []
         for b in reg_buckets.values():
             tot = b["forward_task"] + b["reverse_task"]
+            top_cat, top_cnt = self._top_category_for(reg_cats.get(b["region"]))
             by_region.append(
                 {
                     "region": b["region"],
                     "ofd": b["ofd"],
                     "forward_task": b["forward_task"],
-                    "fwd_task_per_1k": _rate_1k(b["forward_task"], b["ofd"]),
+                    "fwd_task_per_1k": self._rate_1k(b["forward_task"], b["ofd"]),
                     "ofp": b["ofp"],
                     "reverse_task": b["reverse_task"],
-                    "rev_task_per_1k": _rate_1k(b["reverse_task"], b["ofp"]),
+                    "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
                     "total_tasks": tot,
                     "dexter_count": len(b["_dexters"]),
                     "source_dc_count": len(b["_dcs"]),
+                    "top_category_3": top_cat,
+                    "top_category_count": top_cnt,
                 }
             )
         by_region.sort(key=lambda x: (-x["total_tasks"], x["region"]))
+
+        by_cl = []
+        for b in cl_buckets.values():
+            tot = b["forward_task"] + b["reverse_task"]
+            top_cat, top_cnt = self._top_category_for(cl_cats.get(b["cl"]))
+            by_cl.append(
+                {
+                    "cl": b["cl"],
+                    "regions": sorted(b["_regions"]),
+                    "al_count": len(b["_als"]),
+                    "source_dc_count": len(b["_dcs"]),
+                    "dexter_count": len(b["_dexters"]),
+                    "ofd": b["ofd"],
+                    "forward_task": b["forward_task"],
+                    "fwd_task_per_1k": self._rate_1k(b["forward_task"], b["ofd"]),
+                    "ofp": b["ofp"],
+                    "reverse_task": b["reverse_task"],
+                    "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
+                    "total_tasks": tot,
+                    "top_category_3": top_cat,
+                    "top_category_count": top_cnt,
+                }
+            )
+        by_cl.sort(key=lambda x: (-x["total_tasks"], x["cl"]))
+
+        by_al = []
+        for b in al_buckets.values():
+            tot = b["forward_task"] + b["reverse_task"]
+            top_cat, top_cnt = self._top_category_for(al_cats.get(b["al"]))
+            by_al.append(
+                {
+                    "al": b["al"],
+                    "cl": b["cl"],
+                    "regions": sorted(b["_regions"]),
+                    "source_dc_count": len(b["_dcs"]),
+                    "dexter_count": len(b["_dexters"]),
+                    "ofd": b["ofd"],
+                    "forward_task": b["forward_task"],
+                    "fwd_task_per_1k": self._rate_1k(b["forward_task"], b["ofd"]),
+                    "ofp": b["ofp"],
+                    "reverse_task": b["reverse_task"],
+                    "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
+                    "total_tasks": tot,
+                    "top_category_3": top_cat,
+                    "top_category_count": top_cnt,
+                }
+            )
+        by_al.sort(key=lambda x: (-x["total_tasks"], x["al"]))
+
+        region_daily_trend = []
+        for key_dt_reg in sorted(reg_daily_buckets.keys()):
+            b = reg_daily_buckets[key_dt_reg]
+            region_daily_trend.append(
+                {
+                    **b,
+                    "fwd_task_per_1k": self._rate_1k(b["forward_task"], b["ofd"]),
+                    "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
+                    "total_tasks": b["forward_task"] + b["reverse_task"],
+                }
+            )
 
         # 3. by_source_dc
         dc_buckets: Dict[str, Dict[str, Any]] = {}
@@ -2131,6 +2771,7 @@ class SupabaseStore:
             src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
             meta = dc_meta.get(src_dc, {})
             mapped_al, mapped_cl = self._resolve_al_cl(None, src_dc, by_dexter, by_source_dc)
+            ofd, fwd, ofp, rev = self._leg_task_counts(r, leg_filter)
             b = dc_buckets.setdefault(
                 src_dc,
                 {
@@ -2144,20 +2785,24 @@ class SupabaseStore:
                     "reverse_task": 0,
                 },
             )
-            b["ofd"] += _to_clean_int(r.get("ofd")) or 0
-            b["forward_task"] += _to_clean_int(r.get("forward_task")) or 0
-            b["ofp"] += _to_clean_int(r.get("ofp")) or 0
-            b["reverse_task"] += _to_clean_int(r.get("reverse_task")) or 0
+            b["ofd"] += ofd
+            b["forward_task"] += fwd
+            b["ofp"] += ofp
+            b["reverse_task"] += rev
 
         by_source_dc = []
         for b in dc_buckets.values():
             tot = b["forward_task"] + b["reverse_task"]
+            top_cat, top_cnt = self._top_category_for(dc_cats.get(b["source_dc"]))
             by_source_dc.append(
                 {
                     **b,
-                    "fwd_task_per_1k": _rate_1k(b["forward_task"], b["ofd"]),
-                    "rev_task_per_1k": _rate_1k(b["reverse_task"], b["ofp"]),
+                    "fwd_task_per_1k": self._rate_1k(b["forward_task"], b["ofd"]),
+                    "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
                     "total_tasks": tot,
+                    "dexter_count": len(dc_dexters.get(b["source_dc"], set())),
+                    "top_category_3": top_cat,
+                    "top_category_count": top_cnt,
                 }
             )
         by_source_dc.sort(key=lambda x: (-x["total_tasks"], x["source_dc"]))
@@ -2168,6 +2813,7 @@ class SupabaseStore:
             dex = _to_clean_str(r.get("dexter"))
             if not dex:
                 continue
+            ofd, fwd, ofp, rev = self._leg_task_counts(r, leg_filter)
             b = dex_buckets.setdefault(
                 dex,
                 {
@@ -2187,108 +2833,355 @@ class SupabaseStore:
             for fld in ("source_dc", "region", "city", "al", "cl", "data_status"):
                 if not b[fld] and _to_clean_str(r.get(fld)):
                     b[fld] = _to_clean_str(r.get(fld)) or ""
-            b["ofd"] += _to_clean_int(r.get("ofd")) or 0
-            b["forward_task"] += _to_clean_int(r.get("forward_task")) or 0
-            b["ofp"] += _to_clean_int(r.get("ofp")) or 0
-            b["reverse_task"] += _to_clean_int(r.get("reverse_task")) or 0
+            b["ofd"] += ofd
+            b["forward_task"] += fwd
+            b["ofp"] += ofp
+            b["reverse_task"] += rev
 
         by_dexter = []
         for b in dex_buckets.values():
             tot = b["forward_task"] + b["reverse_task"]
+            top_cat, top_cnt = self._top_category_for(dex_cats.get(b["dexter"]))
             by_dexter.append(
                 {
                     **b,
-                    "fwd_task_per_1k": _rate_1k(b["forward_task"], b["ofd"]),
-                    "rev_task_per_1k": _rate_1k(b["reverse_task"], b["ofp"]),
+                    "fwd_task_per_1k": self._rate_1k(b["forward_task"], b["ofd"]),
+                    "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
                     "total_tasks": tot,
+                    "top_category_3": top_cat,
+                    "top_category_count": top_cnt,
                 }
             )
         by_dexter.sort(key=lambda x: (-x["total_tasks"], x["dexter"]))
 
-        # 5. by_category_3
-        cat_buckets: Dict[str, Dict[str, Any]] = {}
+        # 5. by_category_3, daily_trend, weekly_trend, monthly_trend, cat3_daily_trend
+        by_category_3 = self._build_by_category_3(cat3_rows, summary["total_cat3_tasks"])
+        daily_trend = self._build_daily_trend(kpi_source_rows, cat3_rows, leg_filter)
+        weekly_trend = self._build_weekly_trend(daily_trend)
+        monthly_trend = self._build_monthly_trend(daily_trend, kpi_source_rows, dexter_rows)
+
+        top_cat_names = [c["category_3"] for c in by_category_3[:15]]
+        top_cat_set = set(top_cat_names)
+        cat_by_day: Dict[str, Counter] = {}
         for r in cat3_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
             cat3 = _to_clean_str(r.get("category_3"))
-            if not cat3:
-                continue
-            b = cat_buckets.setdefault(
-                cat3,
-                {"category_3": cat3, "task_count": 0, "_dexters": set()},
-            )
-            b["task_count"] += _to_clean_int(r.get("task_count")) or 0
-            if _to_clean_str(r.get("dexter")):
-                b["_dexters"].add(_to_clean_str(r.get("dexter")))
+            cnt = _to_clean_int(r.get("task_count")) or 0
+            if d_iso and cat3 in top_cat_set and cnt > 0:
+                cat_by_day.setdefault(d_iso, Counter())[cat3] += cnt
 
-        by_category_3 = []
-        for b in cat_buckets.values():
-            share = round((b["task_count"] / total_cat3_tasks) * 100.0, 2) if total_cat3_tasks > 0 else 0.0
-            by_category_3.append(
-                {
-                    "category_3": b["category_3"],
-                    "task_count": b["task_count"],
-                    "share_pct": share,
-                    "dexter_count": len(b["_dexters"]),
-                }
-            )
-        by_category_3.sort(key=lambda x: (-x["task_count"], x["category_3"]))
-
-        # 6. daily_trend
-        daily_buckets: Dict[str, Dict[str, Any]] = {}
-        for r in kpi_source_rows:
-            d_iso = normalize_iso_date(r.get("report_date"))
-            if not d_iso:
-                continue
-            b = daily_buckets.setdefault(
-                d_iso,
-                {
-                    "report_date": d_iso,
-                    "ofd": 0,
-                    "forward_task": 0,
-                    "ofp": 0,
-                    "reverse_task": 0,
-                    "cat3_tasks": 0,
-                },
-            )
-            b["ofd"] += _to_clean_int(r.get("ofd")) or 0
-            b["forward_task"] += _to_clean_int(r.get("forward_task")) or 0
-            b["ofp"] += _to_clean_int(r.get("ofp")) or 0
-            b["reverse_task"] += _to_clean_int(r.get("reverse_task")) or 0
-
-        for r in cat3_rows:
-            d_iso = normalize_iso_date(r.get("report_date"))
-            if not d_iso:
-                continue
-            b = daily_buckets.setdefault(
-                d_iso,
-                {
-                    "report_date": d_iso,
-                    "ofd": 0,
-                    "forward_task": 0,
-                    "ofp": 0,
-                    "reverse_task": 0,
-                    "cat3_tasks": 0,
-                },
-            )
-            b["cat3_tasks"] += _to_clean_int(r.get("task_count")) or 0
-
-        daily_trend = []
-        for d_iso in sorted(daily_buckets.keys()):
-            b = daily_buckets[d_iso]
-            daily_trend.append(
-                {
-                    **b,
-                    "fwd_task_per_1k": _rate_1k(b["forward_task"], b["ofd"]),
-                    "rev_task_per_1k": _rate_1k(b["reverse_task"], b["ofp"]),
-                    "total_tasks": b["forward_task"] + b["reverse_task"],
-                }
-            )
+        cat3_daily_trend = []
+        for day_row in daily_trend:
+            d_iso = day_row["report_date"]
+            day_cnts = cat_by_day.get(d_iso, Counter())
+            ordered_counts = {
+                cat: day_cnts[cat] for cat in top_cat_names if day_cnts.get(cat, 0) > 0
+            }
+            cat3_daily_trend.append({"report_date": d_iso, "counts": ordered_counts})
 
         return {
             "success": True,
             "summary": summary,
             "by_region": by_region,
+            "by_cl": by_cl,
+            "by_al": by_al,
             "by_source_dc": by_source_dc,
             "by_dexter": by_dexter,
             "by_category_3": by_category_3,
             "daily_trend": daily_trend,
+            "weekly_trend": weekly_trend,
+            "monthly_trend": monthly_trend,
+            "region_daily_trend": region_daily_trend,
+            "cat3_daily_trend": cat3_daily_trend,
+        }
+
+    def get_escalation_matrix(
+        self,
+        dimension: str = "region",
+        start_date: Any = None,
+        end_date: Any = None,
+        filters: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Build a Category 3 x Entity matrix from `e2e_dexter_category_3`
+        for `dimension` in `{"region", "cl", "al", "source_dc", "dexter"}`,
+        strictly excluding `DELAYED_DELIVERY`.
+        """
+        valid_dims = ("region", "cl", "al", "source_dc", "dexter")
+        dim = (dimension or "region").strip().lower()
+        if dim not in valid_dims:
+            raise ValueError(
+                f"Unsupported matrix dimension {dimension!r}; expected one of {valid_dims}"
+            )
+
+        if not self.is_configured():
+            return {
+                "success": False,
+                "dimension": dim,
+                "columns": [],
+                "rows": [],
+                "col_totals": {},
+                "grand_total": 0,
+            }
+
+        clean_filters = self._clean_filters_dict(filters)
+        leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
+        leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
+
+        cat3_filter_keys = ("region", "city", "source_dc", "dexter")
+        cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
+
+        raw_cat3_rows = self._paginated_get(
+            "e2e_dexter_category_3",
+            params=self._build_query_params(
+                start_date=start_date, end_date=end_date, filters=cat3_filters or None
+            ),
+            order="report_date.asc,dexter.asc",
+            limit=100000,
+            offset=0,
+        )
+
+        by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
+        cat3_rows = self._prepare_cat3_rows(
+            raw_cat3_rows, by_dexter, by_source_dc, clean_filters, leg_filter
+        )
+
+        if "data_status" in clean_filters:
+            dex_filter_keys = ("region", "city", "source_dc", "dexter", "data_status")
+            dexter_filters = {k: clean_filters[k] for k in dex_filter_keys if k in clean_filters}
+            dexter_rows = self._paginated_get(
+                "e2e_dexter_task_per_1k",
+                params=self._build_query_params(
+                    start_date=start_date, end_date=end_date, filters=dexter_filters or None
+                ),
+                limit=100000,
+                offset=0,
+            )
+            dexter_rows = self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc)
+            for key in ("al", "cl"):
+                allowed_cf = self._parse_filter_values_cf(clean_filters.get(key))
+                if allowed_cf is not None:
+                    dexter_rows = [
+                        r for r in dexter_rows
+                        if (_to_clean_str(r.get(key)) or "").casefold() in allowed_cf
+                    ]
+            dex_pairs = {
+                (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
+                for r in dexter_rows
+            }
+            cat3_rows = [
+                r
+                for r in cat3_rows
+                if (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
+                in dex_pairs
+            ]
+
+        col_totals_ctr: Counter = Counter()
+        entity_buckets: Dict[str, Dict[str, Any]] = {}
+
+        for r in cat3_rows:
+            cat3 = _to_clean_str(r.get("category_3"))
+            cnt = _to_clean_int(r.get("task_count")) or 0
+            if not cat3 or cnt <= 0:
+                continue
+
+            reg = _to_clean_str(r.get("region")) or "Unassigned"
+            cl = _to_clean_str(r.get("cl")) or "Unassigned"
+            al = _to_clean_str(r.get("al")) or "Unassigned"
+            src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
+            dex = _to_clean_str(r.get("dexter")) or "Unassigned"
+            city = _to_clean_str(r.get("city")) or ""
+
+            if dim == "region":
+                entity = reg
+            elif dim == "cl":
+                entity = cl
+            elif dim == "al":
+                entity = al
+            elif dim == "source_dc":
+                entity = src_dc
+            else:
+                entity = dex
+
+            eb = entity_buckets.setdefault(
+                entity,
+                {
+                    "entity": entity,
+                    "counts": Counter(),
+                    "total": 0,
+                    "_regions": set(),
+                    "_cl": cl,
+                    "_al": al,
+                    "_source_dc": src_dc,
+                    "_region": reg,
+                    "_city": city,
+                },
+            )
+            if reg and reg != "Unassigned":
+                eb["_regions"].add(reg)
+            if eb["_cl"] == "Unassigned" and cl != "Unassigned":
+                eb["_cl"] = cl
+            if eb["_al"] == "Unassigned" and al != "Unassigned":
+                eb["_al"] = al
+            if eb["_region"] == "Unassigned" and reg != "Unassigned":
+                eb["_region"] = reg
+            if not eb["_city"] and city:
+                eb["_city"] = city
+
+            eb["counts"][cat3] += cnt
+            eb["total"] += cnt
+            col_totals_ctr[cat3] += cnt
+
+        columns = [
+            cat for cat, _ in sorted(col_totals_ctr.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        col_totals = {cat: col_totals_ctr[cat] for cat in columns}
+        grand_total = sum(col_totals.values())
+
+        rows: List[Dict[str, Any]] = []
+        for eb in entity_buckets.values():
+            if dim == "region":
+                meta: Dict[str, Any] = {}
+            elif dim == "cl":
+                meta = {"regions": sorted(eb["_regions"])}
+            elif dim == "al":
+                meta = {"cl": eb["_cl"], "regions": sorted(eb["_regions"])}
+            elif dim == "source_dc":
+                meta = {"region": eb["_region"], "al": eb["_al"], "cl": eb["_cl"]}
+            else:
+                meta = {
+                    "source_dc": eb["_source_dc"],
+                    "region": eb["_region"],
+                    "city": eb["_city"],
+                    "al": eb["_al"],
+                    "cl": eb["_cl"],
+                }
+
+            counts_ordered = {
+                cat: eb["counts"][cat] for cat in columns if eb["counts"].get(cat, 0) > 0
+            }
+            rows.append(
+                {
+                    "entity": eb["entity"],
+                    "meta": meta,
+                    "counts": counts_ordered,
+                    "total": eb["total"],
+                }
+            )
+        rows.sort(key=lambda x: (-x["total"], x["entity"]))
+
+        return {
+            "success": True,
+            "dimension": dim,
+            "columns": columns,
+            "rows": rows,
+            "col_totals": col_totals,
+            "grand_total": grand_total,
+        }
+
+    def get_escalation_hub_detail(
+        self,
+        dexter: str,
+        start_date: Any = None,
+        end_date: Any = None,
+        raw_limit: int = 150,
+    ) -> Dict[str, Any]:
+        """
+        Fetch hub-level KPIs, daily/weekly trends, non-delayed Category 3 breakdown,
+        and recent non-delayed raw tickets for a single `dexter` hub.
+        """
+        dexter_clean = _to_clean_str(dexter)
+        if not dexter_clean:
+            raise ValueError("dexter is required")
+
+        empty_summary = self._empty_escalation_summary_kpis()
+        if not self.is_configured():
+            return {
+                "success": False,
+                "dexter": dexter_clean,
+                "hub": {"dexter": dexter_clean},
+                "summary": empty_summary,
+                "daily_trend": [],
+                "weekly_trend": [],
+                "by_category_3": [],
+                "raw_rows": [],
+                "raw_count": 0,
+            }
+
+        eq_filter = {"dexter": f"eq.{dexter_clean}"}
+        dexter_rows = self._paginated_get(
+            "e2e_dexter_task_per_1k",
+            params=self._build_query_params(
+                start_date=start_date, end_date=end_date, filters=eq_filter
+            ),
+            order="report_date.asc",
+            limit=100000,
+            offset=0,
+        )
+        raw_cat3_rows = self._paginated_get(
+            "e2e_dexter_category_3",
+            params=self._build_query_params(
+                start_date=start_date, end_date=end_date, filters=eq_filter
+            ),
+            order="report_date.asc",
+            limit=100000,
+            offset=0,
+        )
+        raw_rows = self._paginated_get(
+            "e2e_raw_data",
+            params=self._build_query_params(
+                start_date=start_date,
+                end_date=end_date,
+                filters={"dexter": f"eq.{dexter_clean}", "leg_flag": "neq.DELAYED_DELIVERY"},
+            ),
+            order="report_date.desc,id.desc",
+            limit=raw_limit,
+            offset=0,
+        )
+
+        by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
+        dexter_rows = self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc)
+        cat3_rows = self._prepare_cat3_rows(
+            raw_cat3_rows, by_dexter, by_source_dc, {}, None
+        )
+        raw_rows = [
+            r
+            for r in self._enrich_al_cl_rows(raw_rows, by_dexter, by_source_dc)
+            if (_to_clean_str(r.get("leg_flag")) or "").upper() != "DELAYED_DELIVERY"
+            and not _is_delayed_category3(r.get("category_3"))
+        ]
+
+        first_row = (
+            dexter_rows[0]
+            if dexter_rows
+            else (cat3_rows[0] if cat3_rows else (raw_rows[0] if raw_rows else {}))
+        )
+        mapped_al, mapped_cl = self._resolve_al_cl(
+            dexter_clean, first_row.get("source_dc"), by_dexter, by_source_dc
+        )
+        hub_meta = {
+            "dexter": dexter_clean,
+            "source_dc": _to_clean_str(first_row.get("source_dc")) or "",
+            "region": _to_clean_str(first_row.get("region")) or "",
+            "city": _to_clean_str(first_row.get("city")) or "",
+            "al": _to_clean_str(first_row.get("al")) or mapped_al,
+            "cl": _to_clean_str(first_row.get("cl")) or mapped_cl,
+            "data_status": _to_clean_str(first_row.get("data_status")) or "",
+        }
+
+        summary = self._build_kpi_summary(dexter_rows, dexter_rows, cat3_rows, None)
+        daily_trend = self._build_daily_trend(dexter_rows, cat3_rows, None)
+        weekly_trend = self._build_weekly_trend(daily_trend)
+        by_category_3 = self._build_by_category_3(cat3_rows, summary["total_cat3_tasks"])
+
+        return {
+            "success": True,
+            "dexter": dexter_clean,
+            "hub": hub_meta,
+            "summary": summary,
+            "daily_trend": daily_trend,
+            "weekly_trend": weekly_trend,
+            "by_category_3": by_category_3,
+            "raw_rows": raw_rows,
+            "raw_count": len(raw_rows),
         }
