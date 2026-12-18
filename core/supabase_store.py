@@ -24,6 +24,7 @@ from config.settings import (
     SUPABASE_BATCH_SIZE,
     SUPABASE_SERVICE_ROLE_KEY,
     SUPABASE_URL,
+    normalize_supabase_key,
     normalize_supabase_url,
     sanitize_env_value,
 )
@@ -313,7 +314,7 @@ class SupabaseStore:
             service_role_key if service_role_key is not None else SUPABASE_SERVICE_ROLE_KEY
         )
         self.url = normalize_supabase_url(raw_url)
-        self.service_role_key = sanitize_env_value(raw_key)
+        self.service_role_key = normalize_supabase_key(raw_key)
         self.batch_size = max(1, int(batch_size if batch_size is not None else SUPABASE_BATCH_SIZE))
         self.timeout = timeout
 

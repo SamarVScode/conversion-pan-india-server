@@ -1,4 +1,5 @@
 import os
+import re
 import tempfile
 import logging
 from pathlib import Path
@@ -6,21 +7,38 @@ from pathlib import Path
 
 from typing import Optional
 
+_QUOTE_CHARS = "'\"\u201c\u201d\u2018\u2019"
+_INVISIBLE_CHARS_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad]")
+_WHITESPACE_CTRL_RE = re.compile(r"[\s\x00-\x1f\x7f]+")
+_NON_PRINTABLE_ASCII_RE = re.compile(r"[^\x21-\x7e]")
+
 
 def sanitize_env_value(value: Optional[str]) -> str:
-    """Strip whitespace and surrounding single/double quotes from an environment value."""
-    cleaned = str(value or "").strip()
-    while cleaned and (cleaned[0] in ('"', "'") or cleaned[-1] in ('"', "'")):
-        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
-            cleaned = cleaned[1:-1].strip()
-        else:
-            cleaned = cleaned.strip("'\"").strip()
+    """Strip whitespace, invisible zero-width characters, and surrounding straight/curly quotes."""
+    cleaned = _INVISIBLE_CHARS_RE.sub("", str(value or "")).strip()
+    while cleaned and (cleaned[0] in _QUOTE_CHARS or cleaned[-1] in _QUOTE_CHARS):
+        cleaned = cleaned.strip(_QUOTE_CHARS).strip()
+    return cleaned
+
+
+def normalize_supabase_key(value: Optional[str]) -> str:
+    """Normalize SUPABASE_SERVICE_ROLE_KEY for safe HTTP headers."""
+    cleaned = sanitize_env_value(value)
+    cleaned = re.sub(
+        r"^[\s\x00-\x1f\x7f]*bearer[\s\x00-\x1f\x7f]+",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = _WHITESPACE_CTRL_RE.sub("", cleaned)
+    cleaned = _NON_PRINTABLE_ASCII_RE.sub("", cleaned)
     return cleaned
 
 
 def normalize_supabase_url(value: Optional[str]) -> str:
-    """Normalize SUPABASE_URL by stripping whitespace, quotes, trailing '/', and '/rest/v1'."""
-    cleaned = sanitize_env_value(value).rstrip("/")
+    """Normalize SUPABASE_URL by stripping whitespace, control chars, quotes, trailing '/', and '/rest/v1'."""
+    cleaned = sanitize_env_value(value)
+    cleaned = _WHITESPACE_CTRL_RE.sub("", cleaned).rstrip("/")
     if cleaned.lower().endswith("/rest/v1"):
         cleaned = cleaned[:-len("/rest/v1")].rstrip("/")
     return cleaned
@@ -41,6 +59,8 @@ def _load_dotenv(env_path: Path) -> None:
         value = sanitize_env_value(value)
         if key == "SUPABASE_URL":
             value = normalize_supabase_url(value)
+        elif key == "SUPABASE_SERVICE_ROLE_KEY":
+            value = normalize_supabase_key(value)
         if key:
             os.environ.setdefault(key, value)
 
@@ -80,7 +100,7 @@ log.info(f"MAX_CONCURRENT_JOBS: {MAX_CONCURRENT_JOBS}, MAX_QUEUED_JOBS: {MAX_QUE
 
 # Supabase PostgREST Configuration
 SUPABASE_URL = normalize_supabase_url(os.getenv("SUPABASE_URL", ""))
-SUPABASE_SERVICE_ROLE_KEY = sanitize_env_value(os.getenv("SUPABASE_SERVICE_ROLE_KEY", ""))
+SUPABASE_SERVICE_ROLE_KEY = normalize_supabase_key(os.getenv("SUPABASE_SERVICE_ROLE_KEY", ""))
 RAW_RETENTION_DAYS = int(os.getenv("RAW_RETENTION_DAYS", "10"))
 SUMMARY_RETENTION_DAYS = int(os.getenv("SUMMARY_RETENTION_DAYS", "60"))
 AGENT_RETENTION_DAYS = int(os.getenv("AGENT_RETENTION_DAYS", "60"))

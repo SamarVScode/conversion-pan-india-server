@@ -1287,6 +1287,37 @@ def test_env_sanitization_quotes_and_rest_v1_stripping(tmp_path, monkeypatch):
     assert s2.service_role_key == "sb_secret_abc123"
     assert "Authorization" not in s2._session.headers
 
+    # Embedded \r\n, spaces, "Bearer " prefix, curly quotes, and zero-width chars (\u200b / \ufeff)
+    s3 = SupabaseStore(
+        url=" \u200b\u201chttps://demo3.supa\r\n base.co/rest/v1/\u201d\ufeff ",
+        service_role_key=" \ufeff\u201cBearer  eyJhbGciOiJIUzI1NiJ9.\r\n\u200bpayload sig\u201d ",
+    )
+    assert s3.url == "https://demo3.supabase.co"
+    assert s3.service_role_key == "eyJhbGciOiJIUzI1NiJ9.payloadsig"
+    assert s3._session.headers["apikey"] == "eyJhbGciOiJIUzI1NiJ9.payloadsig"
+    assert s3._session.headers["Authorization"] == "Bearer eyJhbGciOiJIUzI1NiJ9.payloadsig"
+    prepared = requests.Request(
+        "GET",
+        s3._rest_url("/rest/v1/e2e_ingest_runs"),
+        headers=s3._session.headers,
+    ).prepare()
+    assert prepared.headers["apikey"] == "eyJhbGciOiJIUzI1NiJ9.payloadsig"
+    assert prepared.headers["Authorization"] == "Bearer eyJhbGciOiJIUzI1NiJ9.payloadsig"
+
+    s4 = SupabaseStore(
+        url="\u2018https://demo4.supabase.co/rest/v1/\u2019",
+        service_role_key="\u2018bearer sb_secret_\r\n\u200bxyz 789\u2019",
+    )
+    assert s4.url == "https://demo4.supabase.co"
+    assert s4.service_role_key == "sb_secret_xyz789"
+    assert "Authorization" not in s4._session.headers
+    prepared4 = requests.Request(
+        "GET",
+        s4._rest_url("/rest/v1/e2e_ingest_runs"),
+        headers=s4._session.headers,
+    ).prepare()
+    assert prepared4.headers["apikey"] == "sb_secret_xyz789"
+
     # 2. settings._load_dotenv strips quotes/whitespace and /rest/v1 cleanly
     env_file = tmp_path / ".env"
     env_file.write_text(
