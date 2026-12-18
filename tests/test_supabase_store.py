@@ -1264,3 +1264,130 @@ def test_l4d_agent_cache_refresh_and_get(monkeypatch):
     rpc_calls = [j for _, u, _, j in calls if u.endswith("/rest/v1/rpc/get_l4d_baseline")]
     assert rpc_calls == [{"p_days": 7}]
     assert all(r["window_days"] == 7 for r in cache_state["rows"])
+
+
+def test_env_sanitization_quotes_and_rest_v1_stripping(tmp_path, monkeypatch):
+    # 1. SupabaseStore.__init__ strips whitespace, surrounding quotes, trailing '/' and '/rest/v1'
+    s1 = SupabaseStore(
+        url='  "https://demo.supabase.co/rest/v1/"  ',
+        service_role_key="  'secret-role-key'  ",
+    )
+    assert s1.url == "https://demo.supabase.co"
+    assert s1.supabase_url == "https://demo.supabase.co"
+    assert s1.service_role_key == "secret-role-key"
+    assert s1._rest_url("/rest/v1/e2e_ingest_runs") == "https://demo.supabase.co/rest/v1/e2e_ingest_runs"
+    assert s1._session.headers["apikey"] == "secret-role-key"
+    assert s1._session.headers["Authorization"] == "Bearer secret-role-key"
+
+    s2 = SupabaseStore(
+        url="'https://demo2.supabase.co/rest/v1'",
+        service_role_key='"sb_secret_abc123"',
+    )
+    assert s2.url == "https://demo2.supabase.co"
+    assert s2.service_role_key == "sb_secret_abc123"
+    assert "Authorization" not in s2._session.headers
+
+    # 2. settings._load_dotenv strips quotes/whitespace and /rest/v1 cleanly
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                'SUPABASE_URL = "https://envhost.supabase.co/rest/v1/"',
+                "SUPABASE_SERVICE_ROLE_KEY = 'env-secret-key'",
+                'OTHER_QUOTED="hello world"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("OTHER_QUOTED", raising=False)
+    settings._load_dotenv(env_file)
+    import os
+
+    assert os.environ["SUPABASE_URL"] == "https://envhost.supabase.co"
+    assert os.environ["SUPABASE_SERVICE_ROLE_KEY"] == "env-secret-key"
+    assert os.environ["OTHER_QUOTED"] == "hello world"
+
+
+def test_supabase_request_exception_and_routes_return_502_and_health(monkeypatch):
+    app = create_app()
+    client = TestClient(app)
+    headers = {"X-API-KEY": REQUIRED_API_KEY}
+
+    # 1. /health when Supabase is unconfigured (default via conftest)
+    r_health_off = client.get("/health", headers=headers)
+    assert r_health_off.status_code == 200
+    body_off = r_health_off.json()
+    assert body_off["supabase_configured"] is False
+    assert body_off["supabase_host"] is None
+
+    # 2. /health when Supabase is configured (never exposes keys!)
+    monkeypatch.setattr(
+        "core.supabase_store.SUPABASE_URL",
+        '"https://demo.supabase.co/rest/v1/"',
+    )
+    monkeypatch.setattr(
+        "core.supabase_store.SUPABASE_SERVICE_ROLE_KEY",
+        "'super-secret-service-key'",
+    )
+    r_health_on = client.get("/health", headers=headers)
+    assert r_health_on.status_code == 200
+    body_on = r_health_on.json()
+    assert body_on["supabase_configured"] is True
+    assert body_on["supabase_host"] == "demo.supabase.co"
+    assert "super-secret-service-key" not in r_health_on.text
+
+    # 3. SupabaseStore._request wraps requests.RequestException into sanitized RuntimeError
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="super-secret-key")
+
+    def boom_request(method, url, params=None, json=None, headers=None, timeout=None):
+        raise requests.ConnectionError("dial tcp https://demo.supabase.co/rest/v1/secret: failed")
+
+    monkeypatch.setattr(store._session, "request", boom_request)
+    with pytest.raises(RuntimeError) as exc_info:
+        store.list_ingested_dates()
+    msg = str(exc_info.value)
+    assert msg == "Supabase query e2e_ingest_runs network/request error: ConnectionError"
+    assert "https://demo.supabase.co" not in msg
+    assert "super-secret-key" not in msg
+
+    # 4. ALL Supabase routes return 502 JSON {"detail": ...} on requests.RequestException / RuntimeError
+    def boom_session_request(self, method, url, params=None, json=None, headers=None, timeout=None):
+        raise requests.Timeout("timed out connecting to https://demo.supabase.co")
+
+    monkeypatch.setattr(requests.Session, "request", boom_session_request)
+
+    get_routes = [
+        "/e2e-task/dates",
+        "/e2e-task/dc-view",
+        "/e2e-task/dexter-view",
+        "/e2e-task/task-per-1k",
+        "/e2e-task/dexter-task-per-1k",
+        "/e2e-task/dexter-category-3",
+        "/e2e-task/raw-search",
+        "/e2e-task/filters",
+        "/e2e-task/escalation-summary",
+        "/l4d/mapping",
+        "/l4d/fake-audit",
+        "/l4d-baseline-from-db",
+    ]
+    post_routes = [
+        ("/e2e-task/recover", {"report_date": "2026-12-16", "tables": {"dc_view": []}}),
+        ("/e2e-task/gsheet-url", {"report_date": "2026-12-16", "gsheet_url": "https://example.com"}),
+        ("/l4d/mapping/sync", {"rows": [{"dc_code": "A", "source_dc": "A"}], "replace_all": False}),
+        ("/l4d/fake-audit", {"snapshot_date": "2026-12-16", "agents": []}),
+        ("/l4d/cache/refresh", None),
+        ("/l4d/dashboard/compute", {"days": 15}),
+    ]
+
+    for ep in get_routes:
+        resp = client.get(ep, headers=headers)
+        assert resp.status_code == 502, (ep, resp.status_code, resp.text)
+        data = resp.json()
+        assert "detail" in data and "Timeout" in data["detail"]
+
+    for ep, payload in post_routes:
+        resp = client.post(ep, headers=headers, json=payload)
+        assert resp.status_code == 502, (ep, resp.status_code, resp.text)
+        data = resp.json()
+        assert "detail" in data and "Timeout" in data["detail"]
+

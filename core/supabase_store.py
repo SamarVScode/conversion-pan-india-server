@@ -24,6 +24,8 @@ from config.settings import (
     SUPABASE_BATCH_SIZE,
     SUPABASE_SERVICE_ROLE_KEY,
     SUPABASE_URL,
+    normalize_supabase_url,
+    sanitize_env_value,
 )
 
 log = logging.getLogger("conversion_report_server.supabase_store")
@@ -306,10 +308,12 @@ class SupabaseStore:
         batch_size: Optional[int] = None,
         timeout: int = 30,
     ) -> None:
-        self.url = (url if url is not None else SUPABASE_URL).strip().rstrip("/")
-        self.service_role_key = (
+        raw_url = url if url is not None else SUPABASE_URL
+        raw_key = (
             service_role_key if service_role_key is not None else SUPABASE_SERVICE_ROLE_KEY
-        ).strip()
+        )
+        self.url = normalize_supabase_url(raw_url)
+        self.service_role_key = sanitize_env_value(raw_key)
         self.batch_size = max(1, int(batch_size if batch_size is not None else SUPABASE_BATCH_SIZE))
         self.timeout = timeout
 
@@ -326,6 +330,10 @@ class SupabaseStore:
             if not self.service_role_key.startswith("sb_secret_"):
                 headers["Authorization"] = f"Bearer {self.service_role_key}"
             self._session.headers.update(headers)
+
+    @property
+    def supabase_url(self) -> str:
+        return self.url
 
     def is_configured(self) -> bool:
         """Return True only when both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are non-empty."""
@@ -355,14 +363,19 @@ class SupabaseStore:
     ) -> requests.Response:
         self._require_configured()
         headers = dict(extra_headers) if extra_headers else None
-        resp = self._session.request(
-            method=method,
-            url=self._rest_url(path),
-            params=params,
-            json=json_body,
-            headers=headers,
-            timeout=self.timeout,
-        )
+        try:
+            resp = self._session.request(
+                method=method,
+                url=self._rest_url(path),
+                params=params,
+                json=json_body,
+                headers=headers,
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise RuntimeError(
+                f"Supabase {context} network/request error: {type(exc).__name__}"
+            ) from exc
         if not resp.ok:
             raise RuntimeError(
                 f"Supabase {context} failed ({resp.status_code}): {resp.text[:500]}"

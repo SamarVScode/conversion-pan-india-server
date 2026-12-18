@@ -3,6 +3,7 @@ import logging
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, Query, File, Form, UploadFile, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -78,6 +79,15 @@ def _get_configured_supabase_store() -> SupabaseStore:
     return store
 
 
+def _run_supabase(fn, *args, **kwargs):
+    """Execute a Supabase call and map upstream RuntimeError to HTTP 502."""
+    try:
+        return fn(*args, **kwargs)
+    except RuntimeError as exc:
+        log.warning(f"Supabase upstream error: {exc}")
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
 def _query_supabase_table(
     table_key: str,
     *,
@@ -95,7 +105,8 @@ def _query_supabase_table(
     clean_filters = {
         k: v for k, v in (filters or {}).items() if v is not None and str(v).strip() != ""
     }
-    rows = store.query_rows(
+    rows = _run_supabase(
+        store.query_rows,
         table_key,
         start_date=eff_start,
         end_date=eff_end,
@@ -179,11 +190,15 @@ async def root():
 @router.get("/health")
 async def health(x_api_key: Optional[str] = Depends(verify_api_key)):
     active_count = sum(1 for j in active_jobs.values() if j.get("status") == "processing")
+    store = SupabaseStore()
+    configured = store.is_configured()
     return {
         "status": "ok",
         "active_jobs": active_count,
         "total_tracked_jobs": len(active_jobs),
         "cache_dir": str(CACHE_DIR),
+        "supabase_configured": configured,
+        "supabase_host": urlparse(store.supabase_url).netloc if configured else None,
     }
 
 
@@ -433,7 +448,7 @@ async def get_l4d_baseline_from_db_route(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    return store.get_l4d_baseline_from_db(days=days)
+    return _run_supabase(store.get_l4d_baseline_from_db, days=days)
 
 
 @router.get("/e2e-task/dates")
@@ -442,7 +457,7 @@ async def get_e2e_task_dates(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    dates = store.list_ingested_dates(limit=limit)
+    dates = _run_supabase(store.list_ingested_dates, limit=limit)
     return {"success": True, "count": len(dates), "dates": dates}
 
 
@@ -617,7 +632,8 @@ async def search_e2e_raw_data(
     clean_filters = {
         k: v for k, v in raw_filters.items() if v is not None and str(v).strip() != ""
     }
-    rows = store.query_raw_search(
+    rows = _run_supabase(
+        store.query_raw_search,
         start_date=eff_start,
         end_date=eff_end,
         tracking_no=tracking_no,
@@ -644,7 +660,8 @@ async def recover_e2e_task_date(
 ):
     store = _get_configured_supabase_store()
     try:
-        return store.recover_date_payload(
+        return _run_supabase(
+            store.recover_date_payload,
             payload.report_date,
             payload.tables,
             gsheet_url=payload.gsheet_url,
@@ -660,7 +677,11 @@ async def update_e2e_gsheet_url(
 ):
     store = _get_configured_supabase_store()
     try:
-        return store.update_ingest_gsheet_url(payload.report_date, payload.gsheet_url)
+        return _run_supabase(
+            store.update_ingest_gsheet_url,
+            payload.report_date,
+            payload.gsheet_url,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -672,7 +693,11 @@ async def get_e2e_task_filters(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    filters_data = store.get_e2e_filters(start_date=start_date, end_date=end_date)
+    filters_data = _run_supabase(
+        store.get_e2e_filters,
+        start_date=start_date,
+        end_date=end_date,
+    )
     return {"success": True, **filters_data}
 
 
@@ -704,7 +729,8 @@ async def get_e2e_escalation_summary(
     clean_filters = {
         k: v for k, v in raw_filters.items() if v is not None and str(v).strip() != ""
     }
-    return store.get_escalation_summary(
+    return _run_supabase(
+        store.get_escalation_summary,
         start_date=start_date,
         end_date=end_date,
         filters=clean_filters or None,
@@ -716,7 +742,7 @@ async def get_l4d_mapping(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    rows = store.get_dc_mapping()
+    rows = _run_supabase(store.get_dc_mapping)
     mapping_list, _, _ = build_mapping_index(rows)
     return {"success": True, "count": len(rows), "mapping": mapping_list, "rows": rows}
 
@@ -727,7 +753,7 @@ async def sync_l4d_mapping(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    res = store.sync_dc_mapping(payload.rows, replace_all=payload.replace_all)
+    res = _run_supabase(store.sync_dc_mapping, payload.rows, replace_all=payload.replace_all)
     return {"success": True, **res}
 
 
@@ -738,7 +764,7 @@ async def get_l4d_fake_audit(
 ):
     store = _get_configured_supabase_store()
     try:
-        return store.get_fake_activations_audit(snapshot_date_iso=snapshot_date)
+        return _run_supabase(store.get_fake_activations_audit, snapshot_date_iso=snapshot_date)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -750,7 +776,8 @@ async def save_l4d_fake_audit(
 ):
     store = _get_configured_supabase_store()
     try:
-        saved = store.save_fake_activations_audit(
+        saved = _run_supabase(
+            store.save_fake_activations_audit,
             payload.snapshot_date,
             payload.agents,
             saved_at=payload.saved_at,
@@ -771,7 +798,7 @@ async def refresh_l4d_cache(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    res = store.refresh_l4d_agent_cache(days=days)
+    res = _run_supabase(store.refresh_l4d_agent_cache, days=days)
     return {k: v for k, v in res.items() if k != "rows"}
 
 
@@ -781,13 +808,17 @@ async def compute_l4d_dashboard_route(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    return compute_l4d_dashboard(
+    res = _run_supabase(
+        compute_l4d_dashboard,
         same_day_rows=payload.same_day_rows,
         same_day_report=payload.same_day_meta,
         days=payload.days,
         store=store,
         force_refresh=payload.force_refresh,
     )
+    if not res.get("success") and res.get("error"):
+        raise HTTPException(status_code=502, detail=res["error"])
+    return res
 
 
 @router.get("/l4d/session/{session_id}/agents")

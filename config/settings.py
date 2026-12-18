@@ -4,6 +4,28 @@ import logging
 from pathlib import Path
 
 
+from typing import Optional
+
+
+def sanitize_env_value(value: Optional[str]) -> str:
+    """Strip whitespace and surrounding single/double quotes from an environment value."""
+    cleaned = str(value or "").strip()
+    while cleaned and (cleaned[0] in ('"', "'") or cleaned[-1] in ('"', "'")):
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+            cleaned = cleaned[1:-1].strip()
+        else:
+            cleaned = cleaned.strip("'\"").strip()
+    return cleaned
+
+
+def normalize_supabase_url(value: Optional[str]) -> str:
+    """Normalize SUPABASE_URL by stripping whitespace, quotes, trailing '/', and '/rest/v1'."""
+    cleaned = sanitize_env_value(value).rstrip("/")
+    if cleaned.lower().endswith("/rest/v1"):
+        cleaned = cleaned[:-len("/rest/v1")].rstrip("/")
+    return cleaned
+
+
 def _load_dotenv(env_path: Path) -> None:
     """Load key=value pairs from .env into os.environ without overriding existing vars."""
     if not env_path.is_file():
@@ -16,9 +38,9 @@ def _load_dotenv(env_path: Path) -> None:
             line = line[len("export "):].strip()
         key, value = line.split("=", 1)
         key = key.strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-            value = value[1:-1]
+        value = sanitize_env_value(value)
+        if key == "SUPABASE_URL":
+            value = normalize_supabase_url(value)
         if key:
             os.environ.setdefault(key, value)
 
@@ -57,8 +79,8 @@ log.info(f"CACHE_DIR: {CACHE_DIR}")
 log.info(f"MAX_CONCURRENT_JOBS: {MAX_CONCURRENT_JOBS}, MAX_QUEUED_JOBS: {MAX_QUEUED_JOBS}, MAX_UPLOAD_MB: {MAX_UPLOAD_MB}")
 
 # Supabase PostgREST Configuration
-SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
-SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+SUPABASE_URL = normalize_supabase_url(os.getenv("SUPABASE_URL", ""))
+SUPABASE_SERVICE_ROLE_KEY = sanitize_env_value(os.getenv("SUPABASE_SERVICE_ROLE_KEY", ""))
 RAW_RETENTION_DAYS = int(os.getenv("RAW_RETENTION_DAYS", "10"))
 SUMMARY_RETENTION_DAYS = int(os.getenv("SUMMARY_RETENTION_DAYS", "60"))
 AGENT_RETENTION_DAYS = int(os.getenv("AGENT_RETENTION_DAYS", "60"))
