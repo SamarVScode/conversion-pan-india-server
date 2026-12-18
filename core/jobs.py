@@ -755,7 +755,7 @@ def background_e2e_task_job(
 
         store = SupabaseStore()
         table_sink = None
-        dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, str, str, str]]] = None
+        dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None
         supabase_counts: Dict[str, int] = {}
         supabase_errors: List[str] = []
         should_persist_supabase = False
@@ -786,8 +786,6 @@ def background_e2e_task_job(
                             str(r["source_dc"]).strip(): (
                                 str(r.get("region") or ""),
                                 str(r.get("city") or ""),
-                                str(r.get("al") or ""),
-                                str(r.get("cl") or ""),
                             )
                             for r in hier_rows
                             if r.get("source_dc")

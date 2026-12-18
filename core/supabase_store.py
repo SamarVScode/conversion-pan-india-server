@@ -681,8 +681,6 @@ class SupabaseStore:
         cmap = _build_col_index_map(df.columns)
         idx_reg = _find_col_idx(cmap, "Region", "region")
         idx_city = _find_col_idx(cmap, "City", "city")
-        idx_al = _find_col_idx(cmap, "AL", "al")
-        idx_cl = _find_col_idx(cmap, "CL", "cl")
         idx_src_dc = _find_col_idx(cmap, "Source_DC", "source_dc")
         idx_dex = _find_col_idx(cmap, "Dexter", "dexter")
         idx_ofd = _find_col_idx(cmap, "OFD", "ofd")
@@ -702,8 +700,6 @@ class SupabaseStore:
                 "report_date": iso_date,
                 "region": _to_clean_str(_row_val(row, idx_reg)),
                 "city": _to_clean_str(_row_val(row, idx_city)),
-                "al": _to_clean_str(_row_val(row, idx_al)),
-                "cl": _to_clean_str(_row_val(row, idx_cl)),
                 "source_dc": _to_clean_str(_row_val(row, idx_src_dc)),
                 "dexter": dexter,
                 "ofd": _to_clean_int(_row_val(row, idx_ofd)),
@@ -720,8 +716,6 @@ class SupabaseStore:
         cmap = _build_col_index_map(df.columns)
         idx_reg = _find_col_idx(cmap, "Region", "region")
         idx_city = _find_col_idx(cmap, "City", "city")
-        idx_al = _find_col_idx(cmap, "AL", "al")
-        idx_cl = _find_col_idx(cmap, "CL", "cl")
         idx_src_dc = _find_col_idx(cmap, "Source_DC", "source_dc")
         idx_dex = _find_col_idx(cmap, "Dexter", "dexter")
         idx_cat3 = _find_col_idx(cmap, "category_3")
@@ -745,8 +739,6 @@ class SupabaseStore:
                         "report_date": iso_date,
                         "region": _to_clean_str(_row_val(row, idx_reg)),
                         "city": _to_clean_str(_row_val(row, idx_city)),
-                        "al": _to_clean_str(_row_val(row, idx_al)),
-                        "cl": _to_clean_str(_row_val(row, idx_cl)),
                         "source_dc": _to_clean_str(_row_val(row, idx_src_dc)),
                         "dexter": dexter,
                         "category_3": cat3,
@@ -771,8 +763,6 @@ class SupabaseStore:
                 continue
             reg_v = _to_clean_str(_row_val(row, idx_reg))
             city_v = _to_clean_str(_row_val(row, idx_city))
-            al_v = _to_clean_str(_row_val(row, idx_al))
-            cl_v = _to_clean_str(_row_val(row, idx_cl))
             src_v = _to_clean_str(_row_val(row, idx_src_dc))
 
             for c_idx, cat_name in cat_cols:
@@ -787,8 +777,6 @@ class SupabaseStore:
                         "report_date": iso_date,
                         "region": reg_v,
                         "city": city_v,
-                        "al": al_v,
-                        "cl": cl_v,
                         "source_dc": src_v,
                         "dexter": dexter,
                         "category_3": cat_name,
@@ -1162,14 +1150,31 @@ class SupabaseStore:
         target_days = max(1, int(days or 15))
 
         try:
-            resp = self._request(
-                "POST",
-                "/rest/v1/rpc/get_l4d_baseline",
-                json_body={"p_days": target_days},
-                context="rpc get_l4d_baseline",
-            )
-            rpc_rows = resp.json()
-            if isinstance(rpc_rows, list):
+            rpc_rows: List[Dict[str, Any]] = []
+            offset = 0
+            rpc_valid = True
+            while True:
+                resp = self._request(
+                    "POST",
+                    "/rest/v1/rpc/get_l4d_baseline",
+                    params={"limit": str(_PAGE_SIZE), "offset": str(offset)},
+                    json_body={"p_days": target_days},
+                    extra_headers={
+                        "Range-Unit": "items",
+                        "Range": f"{offset}-{offset + _PAGE_SIZE - 1}",
+                    },
+                    context="rpc get_l4d_baseline",
+                )
+                chunk = resp.json()
+                if not isinstance(chunk, list):
+                    rpc_valid = False
+                    break
+                rpc_rows.extend(chunk)
+                if len(chunk) < _PAGE_SIZE:
+                    break
+                offset += len(chunk)
+
+            if rpc_valid:
                 rows: List[List[str]] = []
                 dates_processed: Set[str] = set()
                 for item in rpc_rows:
@@ -1716,6 +1721,89 @@ class SupabaseStore:
             "rows": rows,
         }
 
+    def _load_dc_mapping_al_cl(
+        self,
+    ) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, Tuple[str, str]]]:
+        """Build lowercased `dexter -> (mensa_al, mensa_cl)` and `source_dc -> (mensa_al, mensa_cl)` lookups."""
+        mapping_rows = self.get_dc_mapping()
+        by_dexter: Dict[str, Tuple[str, str]] = {}
+        by_source_dc: Dict[str, Tuple[str, str]] = {}
+
+        for m in mapping_rows:
+            al = _to_clean_str(m.get("mensa_al")) or "Unassigned"
+            cl = _to_clean_str(m.get("mensa_cl")) or "Unassigned"
+            pair = (al, cl)
+
+            dex_key = (_to_clean_str(m.get("dc_code")) or "").lower()
+            if dex_key:
+                by_dexter[dex_key] = pair
+
+            raw_src = _to_clean_str(m.get("source_dc")) or ""
+            if raw_src:
+                for src_key in {raw_src.lower(), normalize_dc_code(raw_src).lower()}:
+                    if not src_key:
+                        continue
+                    existing = by_source_dc.get(src_key)
+                    if existing is None or (
+                        existing == ("Unassigned", "Unassigned")
+                        and pair != ("Unassigned", "Unassigned")
+                    ):
+                        by_source_dc[src_key] = pair
+
+        return by_dexter, by_source_dc
+
+    @staticmethod
+    def _resolve_al_cl(
+        dexter: Any,
+        source_dc: Any,
+        by_dexter: Dict[str, Tuple[str, str]],
+        by_source_dc: Dict[str, Tuple[str, str]],
+    ) -> Tuple[str, str]:
+        dex_key = (_to_clean_str(dexter) or "").lower()
+        if dex_key and dex_key in by_dexter:
+            return by_dexter[dex_key]
+        raw_src = _to_clean_str(source_dc) or ""
+        if raw_src:
+            src_key = raw_src.lower()
+            if src_key in by_source_dc:
+                return by_source_dc[src_key]
+            norm_key = normalize_dc_code(raw_src).lower()
+            if norm_key and norm_key in by_source_dc:
+                return by_source_dc[norm_key]
+        return ("Unassigned", "Unassigned")
+
+    @classmethod
+    def _enrich_al_cl_rows(
+        cls,
+        rows: List[Dict[str, Any]],
+        by_dexter: Dict[str, Tuple[str, str]],
+        by_source_dc: Dict[str, Tuple[str, str]],
+    ) -> List[Dict[str, Any]]:
+        enriched: List[Dict[str, Any]] = []
+        for r in rows:
+            al, cl = cls._resolve_al_cl(
+                r.get("dexter"), r.get("source_dc"), by_dexter, by_source_dc
+            )
+            enriched.append({**r, "al": al, "cl": cl})
+        return enriched
+
+    @staticmethod
+    def _parse_filter_values(filter_val: Any) -> Optional[Set[str]]:
+        if filter_val is None:
+            return None
+        if isinstance(filter_val, (list, tuple, set)):
+            vals = {str(v).strip() for v in filter_val if v is not None and str(v).strip()}
+            return vals or None
+        s = str(filter_val).strip()
+        if not s:
+            return None
+        if s.startswith("eq."):
+            return {s[3:]}
+        if s.startswith("in.(") and s.endswith(")"):
+            vals = {item.strip() for item in s[4:-1].split(",") if item.strip()}
+            return vals or None
+        return {s}
+
     def get_e2e_filters(
         self,
         start_date: Any = None,
@@ -1724,7 +1812,7 @@ class SupabaseStore:
         """
         Return sorted unique filter options (`regions`, `als`, `cls`, `source_dcs`,
         `dexters`, `categories`, `data_statuses`) across `e2e_dexter_task_per_1k`
-        and `e2e_dexter_category_3`.
+        and `e2e_dexter_category_3` (with `al` / `cl` resolved from `dc_mapping`).
         """
         empty: Dict[str, List[str]] = {
             "regions": [],
@@ -1751,16 +1839,20 @@ class SupabaseStore:
 
         dexter_rows = self._paginated_get(
             "e2e_dexter_task_per_1k",
-            params=_date_params("region,al,cl,source_dc,dexter,data_status"),
+            params=_date_params("region,source_dc,dexter,data_status"),
             limit=100000,
             offset=0,
         )
         cat3_rows = self._paginated_get(
             "e2e_dexter_category_3",
-            params=_date_params("region,al,cl,source_dc,dexter,category_3"),
+            params=_date_params("region,source_dc,dexter,category_3"),
             limit=100000,
             offset=0,
         )
+
+        by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
+        dexter_rows = self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc)
+        cat3_rows = self._enrich_al_cl_rows(cat3_rows, by_dexter, by_source_dc)
 
         sets: Dict[str, Set[str]] = {k: set() for k in empty}
 
@@ -1847,8 +1939,8 @@ class SupabaseStore:
                 if s:
                     clean_filters[k] = s
 
-        dexter_filter_keys = ("region", "city", "al", "cl", "source_dc", "dexter", "data_status")
-        cat3_filter_keys = ("region", "city", "al", "cl", "source_dc", "dexter", "category_3")
+        dexter_filter_keys = ("region", "city", "source_dc", "dexter", "data_status")
+        cat3_filter_keys = ("region", "city", "source_dc", "dexter", "category_3")
         dexter_filters = {k: clean_filters[k] for k in dexter_filter_keys if k in clean_filters}
         cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
         task1k_filters = {"source_dc": clean_filters["source_dc"]} if "source_dc" in clean_filters else None
@@ -1871,6 +1963,17 @@ class SupabaseStore:
             limit=100000,
             offset=0,
         )
+
+        # Enrich al/cl from dc_mapping and apply al/cl filters in memory
+        by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
+        dexter_rows = self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc)
+        cat3_rows = self._enrich_al_cl_rows(cat3_rows, by_dexter, by_source_dc)
+
+        for key in ("al", "cl"):
+            allowed = self._parse_filter_values(clean_filters.get(key))
+            if allowed is not None:
+                dexter_rows = [r for r in dexter_rows if (_to_clean_str(r.get(key)) or "") in allowed]
+                cat3_rows = [r for r in cat3_rows if (_to_clean_str(r.get(key)) or "") in allowed]
 
         # Cross-filter dexter_rows <-> cat3_rows when category_3 or data_status is applied
         if "category_3" in clean_filters:
@@ -2027,13 +2130,14 @@ class SupabaseStore:
         for r in kpi_source_rows:
             src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
             meta = dc_meta.get(src_dc, {})
+            mapped_al, mapped_cl = self._resolve_al_cl(None, src_dc, by_dexter, by_source_dc)
             b = dc_buckets.setdefault(
                 src_dc,
                 {
                     "source_dc": src_dc,
                     "region": _to_clean_str(r.get("region")) or meta.get("region") or "",
-                    "al": _to_clean_str(r.get("al")) or meta.get("al") or "",
-                    "cl": _to_clean_str(r.get("cl")) or meta.get("cl") or "",
+                    "al": _to_clean_str(r.get("al")) or meta.get("al") or mapped_al,
+                    "cl": _to_clean_str(r.get("cl")) or meta.get("cl") or mapped_cl,
                     "ofd": 0,
                     "forward_task": 0,
                     "ofp": 0,

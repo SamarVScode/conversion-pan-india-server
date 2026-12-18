@@ -229,7 +229,10 @@ def test_dexter_task_per_1k_full_outer_join_statuses_and_canonical_dc(tmp_path):
     dexter_df = pd.DataFrame(rows[1:], columns=rows[0])
 
     df_out = build_dexter_task_per_1k(raw_df, dexter_df, "16-12-2026")
+    assert len(DEXTER_TASK_PER_1K_COLUMNS) == 12
     assert list(df_out.columns) == DEXTER_TASK_PER_1K_COLUMNS
+    assert "AL" not in df_out.columns
+    assert "CL" not in df_out.columns
 
     by_dex = df_out.set_index("Dexter").to_dict(orient="index")
     assert set(by_dex.keys()) == {"GRM-BDS", "GUR", "GUI-DEX", "JPN-DEX", "CAR-ZERO"}
@@ -298,7 +301,7 @@ def test_dexter_category_3_canonical_grouping_leg_order_and_grand_total(tmp_path
 
     df_cat3 = build_dexter_category_3(raw_df, dexter_df, "16-12-2026")
     expected_cols = [
-        "Date", "Region", "City", "AL", "CL", "Source_DC", "Dexter",
+        "Date", "Region", "City", "Source_DC", "Dexter",
         "FWD_Alpha", "FWD_Beta", "REV_Zeta", "DEL_Omega", "Grand Total",
     ]
     assert list(df_cat3.columns) == expected_cols
@@ -362,10 +365,12 @@ def test_dexter_category_3_case_insensitive_merging():
     df_cat3 = build_dexter_category_3(raw_df, dexter_df, "16-12-2026")
     # 'not ret' appears twice vs 'not Ret' once -> most frequent casing wins;
     # all three rows collapse into 1 canonical category_3 column.
+    assert "AL" not in df_cat3.columns
+    assert "CL" not in df_cat3.columns
     cat_cols = [
         c
         for c in df_cat3.columns
-        if c not in {"Date", "Region", "City", "AL", "CL", "Source_DC", "Dexter", "Grand Total"}
+        if c not in {"Date", "Region", "City", "Source_DC", "Dexter", "Grand Total"}
     ]
     assert len(cat_cols) == 1
     canonical_col = cat_cols[0]

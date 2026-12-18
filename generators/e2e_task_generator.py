@@ -74,8 +74,6 @@ DEXTER_TASK_PER_1K_COLUMNS: List[str] = [
     "Date",
     "Region",
     "City",
-    "AL",
-    "CL",
     "Source_DC",
     "Dexter",
     "OFD",
@@ -365,11 +363,11 @@ def _to_clean_int_or_float(val: float) -> Any:
 def _prepare_dexter_context(
     raw_df: Optional[pd.DataFrame],
     dexter_df: Optional[pd.DataFrame],
-    dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, str, str, str]]] = None,
+    dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None,
 ):
     """
     Build shared lookups from raw_df and dexter_df:
-    - hierarchy_by_dc: Source_DC -> (Region, City, AL, CL) from first non-empty row per Source_DC
+    - hierarchy_by_dc: Source_DC -> (Region, City) from first non-empty row per Source_DC
     - dexter_info: dexter_key -> {display, source_dc, ofd, ofp}
     - raw_source_counts: dexter_key -> Counter of non-empty raw Source_DC
     - raw_display: dexter_key -> first seen trimmed Dexter label in raw_df
@@ -382,12 +380,10 @@ def _prepare_dexter_context(
         src_vals = raw_df["Source_DC"].tolist() if "Source_DC" in raw_df.columns else [None] * len(raw_df)
         reg_vals = raw_df["Region"].tolist() if "Region" in raw_df.columns else [None] * len(raw_df)
         city_vals = raw_df["City"].tolist() if "City" in raw_df.columns else [None] * len(raw_df)
-        al_vals = raw_df["AL"].tolist() if "AL" in raw_df.columns else [None] * len(raw_df)
-        cl_vals = raw_df["CL"].tolist() if "CL" in raw_df.columns else [None] * len(raw_df)
         dex_vals = raw_df["Dexter"].tolist() if "Dexter" in raw_df.columns else [None] * len(raw_df)
 
-        for src_v, reg_v, city_v, al_v, cl_v, dex_v in zip(
-            src_vals, reg_vals, city_vals, al_vals, cl_vals, dex_vals
+        for src_v, reg_v, city_v, dex_v in zip(
+            src_vals, reg_vals, city_vals, dex_vals
         ):
             src_str = _clean_str(src_v)
             if src_str:
@@ -398,8 +394,6 @@ def _prepare_dexter_context(
                     fields = (
                         _clean_str(reg_v),
                         _clean_str(city_v),
-                        _clean_str(al_v),
-                        _clean_str(cl_v),
                     )
                     if existing is None:
                         if any(fields):
@@ -452,21 +446,21 @@ def _prepare_dexter_context(
                     dexter_info[dex_key]["ofd"] += ofd_num
                     dexter_info[dex_key]["ofp"] += ofp_num
 
-    fallback_by_dc: Dict[str, Tuple[str, str, str, str]] = {}
+    fallback_by_dc: Dict[str, Tuple[str, str]] = {}
     if dc_hierarchy_fallback:
         for raw_k, vals in dc_hierarchy_fallback.items():
             k_str = _clean_str(raw_k)
             if not k_str or not vals:
                 continue
-            cleaned_vals = tuple(_clean_str(v) for v in vals[:4])
-            if len(cleaned_vals) < 4:
-                cleaned_vals = cleaned_vals + ("",) * (4 - len(cleaned_vals))
+            cleaned_vals = tuple(_clean_str(v) for v in vals[:2])
+            if len(cleaned_vals) < 2:
+                cleaned_vals = cleaned_vals + ("",) * (2 - len(cleaned_vals))
             if any(cleaned_vals):
                 for key in {k_str.upper(), normalize_dc_code(k_str)}:
                     if key and key not in fallback_by_dc:
                         fallback_by_dc[key] = cleaned_vals
 
-    def resolve_meta(dex_key: str) -> Tuple[str, str, str, str, str, str]:
+    def resolve_meta(dex_key: str) -> Tuple[str, str, str, str]:
         info = dexter_info.get(dex_key)
         display_name = (info["display"] if info else "") or raw_display.get(dex_key, dex_key)
         canonical_src = info["source_dc"] if info else ""
@@ -489,8 +483,8 @@ def _prepare_dexter_context(
             elif fb is not None:
                 hier = [h_val or fb_val for h_val, fb_val in zip(hier, fb)]
 
-        region, city, al, cl = tuple(hier) if hier else ("", "", "", "")
-        return region, city, al, cl, canonical_src, display_name
+        region, city = tuple(hier) if hier else ("", "")
+        return region, city, canonical_src, display_name
 
     return dexter_info, raw_display, resolve_meta
 
@@ -499,7 +493,7 @@ def build_dexter_task_per_1k(
     raw_df: Optional[pd.DataFrame],
     dexter_df: Optional[pd.DataFrame],
     report_date: Optional[str],
-    dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, str, str, str]]] = None,
+    dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None,
 ) -> pd.DataFrame:
     """
     Build the dexter_task_per_1k summary DataFrame combining raw task counts
@@ -533,7 +527,7 @@ def build_dexter_task_per_1k(
     records: List[Dict[str, Any]] = []
 
     for dex_key in all_dexters:
-        region, city, al, cl, source_dc, dex_display = resolve_meta(dex_key)
+        region, city, source_dc, dex_display = resolve_meta(dex_key)
         info = dexter_info.get(dex_key)
         in_dexter_df = info is not None
         ofd_raw = info["ofd"] if info else 0.0
@@ -561,8 +555,6 @@ def build_dexter_task_per_1k(
                 "Date": date_str,
                 "Region": region,
                 "City": city,
-                "AL": al,
-                "CL": cl,
                 "Source_DC": source_dc,
                 "Dexter": dex_display,
                 "OFD": _to_clean_int_or_float(ofd_raw),
@@ -591,14 +583,14 @@ def build_dexter_category_3(
     raw_df: Optional[pd.DataFrame],
     dexter_df: Optional[pd.DataFrame],
     report_date: Optional[str],
-    dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, str, str, str]]] = None,
+    dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None,
 ) -> pd.DataFrame:
     """
     Build the dexter_category_3 pivot table across all raw_df rows, ordering
     category_3 columns by leg_flag (FORWARD, REVERSE, DELAYED_DELIVERY, then
     alphabetically) plus 'Grand Total'.
     """
-    base_cols = ["Date", "Region", "City", "AL", "CL", "Source_DC", "Dexter"]
+    base_cols = ["Date", "Region", "City", "Source_DC", "Dexter"]
     _, raw_display, resolve_meta = _prepare_dexter_context(
         raw_df, dexter_df, dc_hierarchy_fallback=dc_hierarchy_fallback
     )
@@ -653,13 +645,11 @@ def build_dexter_category_3(
 
     records: List[Dict[str, Any]] = []
     for dex_key in raw_display.keys():
-        region, city, al, cl, source_dc, dex_display = resolve_meta(dex_key)
+        region, city, source_dc, dex_display = resolve_meta(dex_key)
         row_dict: Dict[str, Any] = {
             "Date": date_str,
             "Region": region,
             "City": city,
-            "AL": al,
-            "CL": cl,
             "Source_DC": source_dc,
             "Dexter": dex_display,
         }
@@ -827,7 +817,7 @@ def generate_e2e_task_report(
     conversion_file: Optional[Path] = None,
     sub_type: str = "d-1",
     table_sink: Optional[Callable[[str, pd.DataFrame], None]] = None,
-    dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, str, str, str]]] = None,
+    dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None,
 ) -> Path:
     """
     Generate the E2E Task Report workbook.

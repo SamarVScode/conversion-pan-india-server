@@ -210,21 +210,21 @@ def test_persist_all_tables_batching_dedup_unpivot_and_hierarchy(monkeypatch):
     )
     assert store.persist_table("task_per_1k", df_1k, "16-12-2026") == 1
 
-    # 5. dexter_task_per_1k
+    # 5. dexter_task_per_1k (12-col table, no AL/CL)
     df_dex_1k = pd.DataFrame(
-        [{"Date": "16-12-2026", "Region": "North", "City": "Gurgaon", "AL": "AL_N", "CL": "CL_N", "Source_DC": "GUR", "Dexter": "GRM-BDS", "OFD": 500, "Forward_Task": 2, "Fwd_Task_per_1k": 4.0, "OFP": 200, "Reverse_Task": 1, "Rev_Task_per_1k": 5.0, "Data_Status": "OK"}]
+        [{"Date": "16-12-2026", "Region": "North", "City": "Gurgaon", "Source_DC": "GUR", "Dexter": "GRM-BDS", "OFD": 500, "Forward_Task": 2, "Fwd_Task_per_1k": 4.0, "OFP": 200, "Reverse_Task": 1, "Rev_Task_per_1k": 5.0, "Data_Status": "OK"}]
     )
     assert store.persist_table("dexter_task_per_1k", df_dex_1k, "16-12-2026") == 1
+    assert "al" not in calls[-1][3][0]
+    assert "cl" not in calls[-1][3][0]
 
-    # 6. dexter_category_3 -> unpivoted to non-zero long rows
+    # 6. dexter_category_3 -> unpivoted to non-zero long rows (no AL/CL)
     df_cat3 = pd.DataFrame(
         [
             {
                 "Date": "16-12-2026",
                 "Region": "North",
                 "City": "Gurgaon",
-                "AL": "AL_N",
-                "CL": "CL_N",
                 "Source_DC": "GUR",
                 "Dexter": "GRM-BDS",
                 "FWD_Alpha": 2,
@@ -236,6 +236,8 @@ def test_persist_all_tables_batching_dedup_unpivot_and_hierarchy(monkeypatch):
     )
     assert store.persist_table("dexter_category_3", df_cat3, "16-12-2026") == 2
     cat3_rows = calls[-1][3]
+    assert "al" not in cat3_rows[0]
+    assert "cl" not in cat3_rows[0]
     assert {(r["category_3"], r["task_count"]) for r in cat3_rows} == {
         ("FWD_Alpha", 2),
         ("REV_Zeta", 1),
@@ -487,16 +489,18 @@ def test_dc_hierarchy_fallback_and_table_sink(tmp_path):
     df_1k = build_dexter_task_per_1k(
         raw_df, dexter_df, "16-12-2026", dc_hierarchy_fallback=fallback
     )
+    assert "AL" not in df_1k.columns
+    assert "CL" not in df_1k.columns
     jai_row = df_1k[df_1k["Dexter"] == "JAI-DEX"].iloc[0]
     assert jai_row["Region"] == "North"
     assert jai_row["City"] == "Jaipur"
-    assert jai_row["AL"] == "AL_JAI"
-    assert jai_row["CL"] == "CL_JAI"
     assert jai_row["Forward_Task"] == 0
 
     df_cat3 = build_dexter_category_3(
-        raw_df, dexter_df, "16-12-2026", dc_hierarchy_fallback=fallback
+        raw_df, dexter_df, "16-12-2026", dc_hierarchy_fallback={"JAI": ("North", "Jaipur")}
     )
+    assert "AL" not in df_cat3.columns
+    assert "CL" not in df_cat3.columns
     assert len(df_cat3) == 1
 
     task_bytes, tracker_bytes = _sample_task_and_tracker_bytes()
@@ -1039,15 +1043,24 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
     task_1k_data = [
         {"report_date": "2026-12-16", "source_dc": "GUR", "ofd": 1000, "forward_task": 3, "ofp": 200, "reverse_task": 1},
         {"report_date": "2026-12-17", "source_dc": "BLR", "ofd": 500, "forward_task": 1, "ofp": 100, "reverse_task": 1},
+        {"report_date": "2026-12-17", "source_dc": "UNM", "ofd": 200, "forward_task": 1, "ofp": 50, "reverse_task": 0},
     ]
     dexter_1k_data = [
-        {"report_date": "2026-12-16", "region": "North", "city": "Gurgaon", "al": "AL_N", "cl": "CL_N", "source_dc": "GUR", "dexter": "GRM-BDS", "ofd": 600, "forward_task": 2, "ofp": 200, "reverse_task": 1, "data_status": "OK"},
-        {"report_date": "2026-12-17", "region": "South", "city": "Bangalore", "al": "AL_S", "cl": "CL_S", "source_dc": "BLR", "dexter": "BLR-DEX", "ofd": 500, "forward_task": 1, "ofp": 0, "reverse_task": 0, "data_status": "Zero OFP"},
+        {"report_date": "2026-12-16", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "ofd": 600, "forward_task": 2, "ofp": 200, "reverse_task": 1, "data_status": "OK"},
+        {"report_date": "2026-12-17", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "BLR-DEX", "ofd": 500, "forward_task": 1, "ofp": 0, "reverse_task": 0, "data_status": "Zero OFP"},
+        {"report_date": "2026-12-17", "region": "East", "city": "Kolkata", "source_dc": "UNM", "dexter": "UNM-DEX", "ofd": 200, "forward_task": 1, "ofp": 50, "reverse_task": 0, "data_status": "OK"},
     ]
     cat3_data = [
-        {"report_date": "2026-12-16", "region": "North", "city": "Gurgaon", "al": "AL_N", "cl": "CL_N", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "FWD_Alpha", "task_count": 2},
-        {"report_date": "2026-12-16", "region": "North", "city": "Gurgaon", "al": "AL_N", "cl": "CL_N", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "REV_Zeta", "task_count": 1},
-        {"report_date": "2026-12-17", "region": "South", "city": "Bangalore", "al": "AL_S", "cl": "CL_S", "source_dc": "BLR", "dexter": "BLR-DEX", "category_3": "FWD_Alpha", "task_count": 1},
+        {"report_date": "2026-12-16", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "FWD_Alpha", "task_count": 2},
+        {"report_date": "2026-12-16", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "REV_Zeta", "task_count": 1},
+        {"report_date": "2026-12-17", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "BLR-DEX", "category_3": "FWD_Alpha", "task_count": 1},
+        {"report_date": "2026-12-17", "region": "East", "city": "Kolkata", "source_dc": "UNM", "dexter": "UNM-DEX", "category_3": "FWD_Alpha", "task_count": 1},
+    ]
+    dc_mapping_data = [
+        # Exact dexter (dc_code) match
+        {"dc_code": "GRM-BDS", "source_dc": "GUR", "mensa_al": "AL_N", "mensa_cl": "CL_N", "zone": "North"},
+        # Source_DC fallback match (BLR-DEX not listed as dc_code, falls back to source_dc="BLR")
+        {"dc_code": "BLR-OTHER", "source_dc": "BLR", "mensa_al": "AL_S", "mensa_cl": "CL_S", "zone": "South"},
     ]
 
     def _filter_rows(rows: List[Dict[str, Any]], params: List[Tuple[str, str]]) -> List[Dict[str, Any]]:
@@ -1060,8 +1073,10 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
             elif k == "report_date" and v.startswith("lte."):
                 out = [r for r in out if r["report_date"] <= v[4:]]
             elif v.startswith("eq."):
+                assert k not in ("al", "cl"), f"Unexpected PostgREST filter on dropped col {k}"
                 out = [r for r in out if str(r.get(k) or "") == v[3:]]
             elif v.startswith("in.(") and v.endswith(")"):
+                assert k not in ("al", "cl"), f"Unexpected PostgREST filter on dropped col {k}"
                 items = set(v[4:-1].split(","))
                 out = [r for r in out if str(r.get(k) or "") in items]
         return out
@@ -1070,11 +1085,17 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
         calls.append((method, url, params, json))
         if method == "PATCH" and url.endswith("/rest/v1/e2e_ingest_runs"):
             return _FakeResponse(200, [{"report_date": "2026-12-16", "gsheet_url": json.get("gsheet_url")}])
+        if method == "GET" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResponse(200, list(dc_mapping_data))
         if method == "GET" and url.endswith("/rest/v1/e2e_task_per_1k"):
             return _FakeResponse(200, _filter_rows(task_1k_data, params or []))
         if method == "GET" and url.endswith("/rest/v1/e2e_dexter_task_per_1k"):
+            sel = dict(params or []).get("select", "")
+            assert "al" not in sel.split(",") and "cl" not in sel.split(",")
             return _FakeResponse(200, _filter_rows(dexter_1k_data, params or []))
         if method == "GET" and url.endswith("/rest/v1/e2e_dexter_category_3"):
+            sel = dict(params or []).get("select", "")
+            assert "al" not in sel.split(",") and "cl" not in sel.split(",")
             return _FakeResponse(200, _filter_rows(cat3_data, params or []))
         return _FakeResponse(200, [])
 
@@ -1093,14 +1114,14 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
     assert calls[-1][1].endswith("/rest/v1/e2e_ingest_runs")
     assert calls[-1][2] == [("report_date", "eq.2026-12-16")]
 
-    # 2. get_e2e_filters
+    # 2. get_e2e_filters (resolves al/cl from dc_mapping via dexter -> source_dc -> Unassigned)
     filters_res = store.get_e2e_filters(start_date="16-12-2026", end_date="17-12-2026")
     assert filters_res == {
-        "regions": ["North", "South"],
-        "als": ["AL_N", "AL_S"],
-        "cls": ["CL_N", "CL_S"],
-        "source_dcs": ["BLR", "GUR"],
-        "dexters": ["BLR-DEX", "GRM-BDS"],
+        "regions": ["East", "North", "South"],
+        "als": ["AL_N", "AL_S", "Unassigned"],
+        "cls": ["CL_N", "CL_S", "Unassigned"],
+        "source_dcs": ["BLR", "GUR", "UNM"],
+        "dexters": ["BLR-DEX", "GRM-BDS", "UNM-DEX"],
         "categories": ["FWD_Alpha", "REV_Zeta"],
         "data_statuses": ["OK", "Zero OFP"],
     }
@@ -1108,21 +1129,25 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
     # 3. get_escalation_summary (unfiltered -> uses e2e_task_per_1k for KPIs/by_source_dc/daily_trend)
     sum_all = store.get_escalation_summary(start_date="2026-12-16", end_date="2026-12-17")
     assert sum_all["success"] is True
-    assert sum_all["summary"]["total_ofd"] == 1500
-    assert sum_all["summary"]["total_forward_task"] == 4
-    assert sum_all["summary"]["fwd_task_per_1k"] == pytest.approx(2.67)
-    assert sum_all["summary"]["total_ofp"] == 300
+    assert sum_all["summary"]["total_ofd"] == 1700
+    assert sum_all["summary"]["total_forward_task"] == 5
+    assert sum_all["summary"]["fwd_task_per_1k"] == pytest.approx(2.94)
+    assert sum_all["summary"]["total_ofp"] == 350
     assert sum_all["summary"]["total_reverse_task"] == 2
-    assert sum_all["summary"]["rev_task_per_1k"] == pytest.approx(6.67)
-    assert sum_all["summary"]["total_cat3_tasks"] == 4
-    assert len(sum_all["by_region"]) == 2
-    assert len(sum_all["by_source_dc"]) == 2
-    assert len(sum_all["by_dexter"]) == 2
+    assert sum_all["summary"]["rev_task_per_1k"] == pytest.approx(5.71)
+    assert sum_all["summary"]["total_cat3_tasks"] == 5
+    assert len(sum_all["by_region"]) == 3
+    assert len(sum_all["by_source_dc"]) == 3
+    assert len(sum_all["by_dexter"]) == 3
+    dc_by_name = {r["source_dc"]: r for r in sum_all["by_source_dc"]}
+    assert dc_by_name["GUR"]["al"] == "AL_N" and dc_by_name["GUR"]["cl"] == "CL_N"
+    assert dc_by_name["BLR"]["al"] == "AL_S" and dc_by_name["BLR"]["cl"] == "CL_S"
+    assert dc_by_name["UNM"]["al"] == "Unassigned" and dc_by_name["UNM"]["cl"] == "Unassigned"
     assert sum_all["by_category_3"][0] == {
         "category_3": "FWD_Alpha",
-        "task_count": 3,
-        "share_pct": 75.0,
-        "dexter_count": 2,
+        "task_count": 4,
+        "share_pct": 80.0,
+        "dexter_count": 3,
     }
     assert [d["report_date"] for d in sum_all["daily_trend"]] == ["2026-12-16", "2026-12-17"]
 
@@ -1136,8 +1161,32 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
     assert sum_north["summary"]["total_cat3_tasks"] == 1
     assert len(sum_north["by_dexter"]) == 1
     assert sum_north["by_dexter"][0]["dexter"] == "GRM-BDS"
+    assert sum_north["by_dexter"][0]["al"] == "AL_N"
+    assert sum_north["by_dexter"][0]["cl"] == "CL_N"
     assert len(sum_north["by_category_3"]) == 1
     assert sum_north["by_category_3"][0]["category_3"] == "REV_Zeta"
+
+    # 5. get_escalation_summary (filtered by al & cl resolved via dc_mapping)
+    sum_al_s = store.get_escalation_summary(
+        start_date="2026-12-16",
+        end_date="2026-12-17",
+        filters={"al": "AL_S", "cl": "CL_S"},
+    )
+    assert sum_al_s["summary"]["total_ofd"] == 500
+    assert sum_al_s["summary"]["total_cat3_tasks"] == 1
+    assert len(sum_al_s["by_dexter"]) == 1
+    assert sum_al_s["by_dexter"][0]["dexter"] == "BLR-DEX"
+    assert sum_al_s["by_dexter"][0]["al"] == "AL_S"
+    assert sum_al_s["by_dexter"][0]["cl"] == "CL_S"
+
+    sum_unassigned = store.get_escalation_summary(
+        start_date="2026-12-16",
+        end_date="2026-12-17",
+        filters={"al": "Unassigned"},
+    )
+    assert sum_unassigned["summary"]["total_ofd"] == 200
+    assert len(sum_unassigned["by_dexter"]) == 1
+    assert sum_unassigned["by_dexter"][0]["dexter"] == "UNM-DEX"
 
 
 
@@ -1421,4 +1470,97 @@ def test_supabase_request_exception_and_routes_return_502_and_health(monkeypatch
         assert resp.status_code == 502, (ep, resp.status_code, resp.text)
         data = resp.json()
         assert "detail" in data and "Timeout" in data["detail"]
+
+
+def test_l4d_baseline_rpc_paginates_multiple_chunks(monkeypatch):
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+    all_rpc_rows = [
+        {
+            "casper_id": f"ID{i:04d}",
+            "agent_name": f"Agent {i}",
+            "source_dc": "GUR",
+            "mini_dc": "GRM-BDS",
+            "last_active_date": "2026-12-17",
+            "prev_active_date": "2026-12-16" if i % 2 == 0 else "",
+            "active_dates_csv": "2026-12-17,2026-12-16" if i % 2 == 0 else "2026-12-17",
+        }
+        for i in range(1250)
+    ]
+
+    rpc_calls: List[Tuple[Any, Any, Any]] = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=None):
+        assert method == "POST"
+        assert url.endswith("/rest/v1/rpc/get_l4d_baseline")
+        assert json == {"p_days": 15}
+        rpc_calls.append((params, headers, json))
+        offset = int(params["offset"])
+        limit = int(params["limit"])
+        return _FakeResponse(200, all_rpc_rows[offset : offset + limit])
+
+    monkeypatch.setattr(store._session, "request", fake_request)
+
+    res = store.get_l4d_baseline_from_db(days=15)
+    assert res["success"] is True
+    assert res["total_agents"] == 1250
+    assert len(res["rows"]) == 1250
+    assert res["dates_processed"] == ["2026-12-17", "2026-12-16"]
+    assert res["rows"][0][0] == "ID0000"
+    assert res["rows"][999][0] == "ID0999"
+    assert res["rows"][1000][0] == "ID1000"
+    assert res["rows"][-1][0] == "ID1249"
+
+    assert len(rpc_calls) == 2
+    assert rpc_calls[0][0] == {"limit": "1000", "offset": "0"}
+    assert rpc_calls[0][1] == {"Range-Unit": "items", "Range": "0-999"}
+    assert rpc_calls[1][0] == {"limit": "1000", "offset": "1000"}
+    assert rpc_calls[1][1] == {"Range-Unit": "items", "Range": "1000-1999"}
+
+
+def test_sync_mapping_xlsx_script(tmp_path, monkeypatch, capsys):
+    import openpyxl
+    from scripts import sync_mapping_xlsx
+
+    wb_path = tmp_path / "mapping.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "MAPPING"
+    ws.append(["Source DC", "DC Code", "Mensa AL", "Mensa CL", "Zone", "Ignored"])
+    ws.append(["gur", "grm-bds", "AL1", "CL1", "North", "extra"])
+    ws.append(["car-khr", "car-khr", "", None, "West", "extra"])
+    ws.append([None, None, None, None, None, None])
+    wb.save(wb_path)
+    wb.close()
+
+    calls: List[Tuple[str, str, Any, Any]] = []
+
+    def fake_session_request(self, method, url, params=None, json=None, headers=None, timeout=None):
+        calls.append((method, url, params, json))
+        if method == "POST" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResponse(200, [], headers={"Content-Range": f"*/{len(json)}"})
+        if method == "GET" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResponse(200, [{"dc_code": "GRM-BDS"}, {"dc_code": "CAR-KHR"}, {"dc_code": "STALE-1"}])
+        if method == "DELETE" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResponse(200, [], headers={"Content-Range": "*/1"})
+        return _FakeResponse(200, [])
+
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+    monkeypatch.setattr(requests.Session, "request", fake_session_request)
+
+    exit_code = sync_mapping_xlsx.main([str(wb_path)])
+    assert exit_code == 0
+
+    out = capsys.readouterr().out
+    assert "Rows read: 2" in out
+    assert "Upserted:  2" in out
+    assert "Deleted:   1" in out
+
+    post_calls = [c for c in calls if c[0] == "POST" and c[1].endswith("/rest/v1/dc_mapping")]
+    assert len(post_calls) == 1
+    assert {r["dc_code"] for r in post_calls[0][3]} == {"GRM-BDS", "CAR-KHR"}
+    delete_calls = [c for c in calls if c[0] == "DELETE" and c[1].endswith("/rest/v1/dc_mapping")]
+    assert len(delete_calls) == 1
+    assert delete_calls[0][2] == [("dc_code", "in.(STALE-1)")]
+
 
