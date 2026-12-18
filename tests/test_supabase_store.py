@@ -1033,6 +1033,8 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
         "dexters": [],
         "categories": [],
         "data_statuses": [],
+        "statuses": [],
+        "cts_cohorts": [],
     }
     unconf_sum = unconf.get_escalation_summary()
     assert unconf_sum["success"] is False
@@ -1124,6 +1126,8 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
         "dexters": ["BLR-DEX", "GRM-BDS", "UNM-DEX"],
         "categories": ["FWD_Alpha", "REV_Zeta"],
         "data_statuses": ["OK", "Zero OFP"],
+        "statuses": [],
+        "cts_cohorts": [],
     }
 
     # 3. get_escalation_summary (unfiltered -> uses e2e_task_per_1k for KPIs/by_source_dc/daily_trend)
@@ -1449,6 +1453,8 @@ def test_supabase_request_exception_and_routes_return_502_and_health(monkeypatch
         "/e2e-task/escalation-summary",
         "/e2e-task/escalation-matrix",
         "/e2e-task/escalation-hub-detail?dexter=GRM-BDS",
+        "/e2e-task/escalation-trend",
+        "/e2e-task/escalation-backlog",
         "/l4d/mapping",
         "/l4d/fake-audit",
         "/l4d-baseline-from-db",
@@ -1828,5 +1834,259 @@ def test_escalation_intelligence_canonicalization_exclusion_trends_matrix_and_hu
     monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "")
     assert client.get("/e2e-task/escalation-matrix", headers=headers).status_code == 503
     assert client.get("/e2e-task/escalation-hub-detail?dexter=GRM-BDS", headers=headers).status_code == 503
+    assert client.get("/e2e-task/escalation-trend", headers=headers).status_code == 503
+    assert client.get("/e2e-task/escalation-backlog", headers=headers).status_code == 503
+
+
+def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
+    unconf = SupabaseStore(url="", service_role_key="")
+    assert unconf.get_escalation_trend()["success"] is False
+    assert unconf.get_escalation_backlog()["success"] is False
+    assert unconf.query_raw_search_with_count() == ([], 0)
+
+    dc_mapping_data = [
+        {"dc_code": "GRM-BDS", "source_dc": "GUR", "mensa_al": "AL_North", "mensa_cl": "CL_North", "zone": "North"},
+        {"dc_code": "BLR-DEX", "source_dc": "BLR", "mensa_al": "AL_South", "mensa_cl": "CL_South", "zone": "South"},
+    ]
+    dexter_1k_data = [
+        {"report_date": "2026-12-07", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "ofd": 1000, "forward_task": 4, "ofp": 200, "reverse_task": 2, "data_status": "OK"},
+        {"report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "ofd": 3000, "forward_task": 6, "ofp": 300, "reverse_task": 3, "data_status": "OK"},
+        {"report_date": "2026-12-14", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "BLR-DEX", "ofd": 500, "forward_task": 1, "ofp": 100, "reverse_task": 1, "data_status": "Zero OFP"},
+    ]
+    cat3_data = [
+        {"report_date": "2026-12-07", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret", "task_count": 4},
+        {"report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Disputing Pick Up Attempt", "task_count": 3},
+        {"report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Promise Date Crossed Reached DC", "task_count": 99},
+        {"report_date": "2026-12-14", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "BLR-DEX", "category_3": "Picked Up Not Delivered To WH", "task_count": 2},
+    ]
+    raw_data = [
+        {"id": 1, "report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "manager": "Alice", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret", "leg_flag": "FORWARD", "status_status": "Open", "cts_cohort": "High Friction", "item_mrp_value": 1500.0, "final_tracking_no": "TRK-A1", "fwd_tracking_no": "FWD-1", "rev_tracking_no": ""},
+        {"id": 2, "report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "manager": "Alice", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Disputing Pick Up Attempt", "leg_flag": "REVERSE", "status_status": "Re-opened", "cts_cohort": "Trusted", "item_mrp_value": 3200.5, "final_tracking_no": "TRK-A2", "fwd_tracking_no": "", "rev_tracking_no": "REV-2"},
+        {"id": 3, "report_date": "2026-12-13", "region": "North", "city": "Gurgaon", "manager": "Bob", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret", "leg_flag": "FORWARD", "status_status": "Confirmation Pending", "cts_cohort": "Fair", "item_mrp_value": None, "final_tracking_no": "TRK-A3", "fwd_tracking_no": "FWD-3", "rev_tracking_no": ""},
+        {"id": 4, "report_date": "2026-12-13", "region": "South", "city": "Bangalore", "manager": "Charlie", "source_dc": "BLR", "dexter": "BLR-DEX", "category_3": "Picked Up Not Delivered To WH", "leg_flag": "REVERSE", "status_status": "Closed", "cts_cohort": "Low Friction", "item_mrp_value": 900.0, "final_tracking_no": "TRK-B4", "fwd_tracking_no": "", "rev_tracking_no": "REV-4"},
+        # Delayed row -> MUST be excluded everywhere
+        {"id": 5, "report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "manager": "DelayedMgr", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Promise Date Crossed Reached DC", "leg_flag": "DELAYED_DELIVERY", "status_status": "DelayedOnlyStatus", "cts_cohort": "Deboard", "item_mrp_value": 99999.0, "final_tracking_no": "TRK-DEL", "fwd_tracking_no": "", "rev_tracking_no": ""},
+    ]
+
+    def _apply_mock_postgrest(rows: List[Dict[str, Any]], params: List[Tuple[str, str]]) -> Tuple[List[Dict[str, Any]], int]:
+        out = list(rows)
+        order_val = None
+        limit_val = None
+        offset_val = 0
+        for k, v in params:
+            if k == "select":
+                continue
+            elif k == "order":
+                order_val = v
+            elif k == "limit":
+                limit_val = int(v)
+            elif k == "offset":
+                offset_val = int(v)
+            elif k == "report_date" and v.startswith("gte."):
+                out = [r for r in out if r["report_date"] >= v[4:]]
+            elif k == "report_date" and v.startswith("lte."):
+                out = [r for r in out if r["report_date"] <= v[4:]]
+            elif k == "or" and v.startswith("(") and v.endswith(")"):
+                inner = v[1:-1]
+                matched_rows = []
+                clauses = inner.split(",")
+                for r in out:
+                    hit = False
+                    for cl in clauses:
+                        col, op_val = cl.split(".", 1)
+                        if op_val.startswith("ilike.*") and op_val.endswith("*"):
+                            needle = op_val[7:-1].casefold()
+                            if needle in str(r.get(col) or "").casefold():
+                                hit = True
+                                break
+                    if hit:
+                        matched_rows.append(r)
+                out = matched_rows
+            elif v.startswith("eq."):
+                out = [r for r in out if str(r.get(k) or "") == v[3:]]
+            elif v.startswith("neq."):
+                out = [r for r in out if str(r.get(k) or "") != v[4:]]
+            elif v.startswith("in.(") and v.endswith(")"):
+                items = set(v[4:-1].split(","))
+                out = [r for r in out if str(r.get(k) or "") in items]
+
+        if order_val == "item_mrp_value.desc.nullslast,report_date.desc":
+            out.sort(
+                key=lambda r: (
+                    r.get("item_mrp_value") is None,
+                    -(float(r["item_mrp_value"]) if r.get("item_mrp_value") is not None else 0.0),
+                    r.get("report_date") or "",
+                )
+            )
+        elif order_val == "report_date.desc,id.desc":
+            out.sort(key=lambda r: (r.get("report_date") or "", r.get("id") or 0), reverse=True)
+
+        total = len(out)
+        if limit_val is not None:
+            out = out[offset_val : offset_val + limit_val]
+        return out, total
+
+    raw_requests: List[Tuple[List[Tuple[str, str]], Optional[Dict[str, str]]]] = []
+    cat3_requests: List[List[Tuple[str, str]]] = []
+
+    def fake_session_request(self, method, url, params=None, json=None, headers=None, timeout=None):
+        if method == "GET" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResponse(200, list(dc_mapping_data))
+        if method == "GET" and url.endswith("/rest/v1/e2e_dexter_task_per_1k"):
+            rows, _ = _apply_mock_postgrest(dexter_1k_data, params or [])
+            return _FakeResponse(200, rows)
+        if method == "GET" and url.endswith("/rest/v1/e2e_dexter_category_3"):
+            cat3_requests.append(list(params or []))
+            rows, _ = _apply_mock_postgrest(cat3_data, params or [])
+            return _FakeResponse(200, rows)
+        if method == "GET" and url.endswith("/rest/v1/e2e_raw_data"):
+            raw_requests.append((list(params or []), dict(headers or {}) if headers else None))
+            rows, total = _apply_mock_postgrest(raw_data, params or [])
+            resp_headers = {}
+            if headers and "count=exact" in headers.get("Prefer", ""):
+                resp_headers["Content-Range"] = f"0-{max(0, len(rows) - 1)}/{total}"
+            return _FakeResponse(200, rows, headers=resp_headers)
+        return _FakeResponse(200, [])
+
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+    monkeypatch.setattr(requests.Session, "request", fake_session_request)
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+
+    # 1. get_e2e_filters includes statuses & cts_cohorts from non-delayed rows (excludes DelayedOnlyStatus/Deboard)
+    flt = store.get_e2e_filters(start_date="2026-12-07", end_date="2026-12-14")
+    assert flt["statuses"] == ["Closed", "Confirmation Pending", "Open", "Re-opened"]
+    assert flt["cts_cohorts"] == ["Fair", "High Friction", "Low Friction", "Trusted"]
+    raw_sel = dict(raw_requests[-1][0])["select"]
+    assert raw_sel == "status_status,cts_cohort,leg_flag"
+    assert dict(raw_requests[-1][0])["limit"] == "1000"  # first page of 2000 limit (<1000 returned)
+
+    # 2. get_escalation_trend (scoped by AL, weighted sums, with and without cat3)
+    trend = store.get_escalation_trend(
+        start_date="2026-12-07",
+        end_date="2026-12-14",
+        filters={"al": "AL_North"},
+        include_cat3=True,
+    )
+    assert trend["success"] is True
+    assert trend["summary"]["total_ofd"] == 4000
+    assert trend["summary"]["total_forward_task"] == 10
+    assert trend["summary"]["fwd_task_per_1k"] == 2.5
+    assert trend["summary"]["total_reverse_task"] == 5
+    assert trend["summary"]["total_cat3_tasks"] == 7
+    assert len(trend["daily_trend"]) == 2
+    assert len(trend["weekly_trend"]) == 2
+    assert len(trend["monthly_trend"]) == 1
+    assert trend["monthly_trend"][0]["fwd_task_per_1k"] == 2.5
+    assert [c["category_3"] for c in trend["by_category_3"]] == [
+        "Prepaid Order/Tips/OCTRAI/Change not Ret",
+        "Disputing Pick Up Attempt",
+    ]
+
+    cat3_calls_before = len(cat3_requests)
+    trend_nocat = store.get_escalation_trend(
+        start_date="2026-12-07",
+        end_date="2026-12-14",
+        filters={"al": "AL_North"},
+        include_cat3=False,
+    )
+    assert len(cat3_requests) == cat3_calls_before
+    assert trend_nocat["by_category_3"] == []
+    assert trend_nocat["summary"]["total_cat3_tasks"] == 0
+
+    # 3. query_raw_search upgrades: q, sort_by, total_count (DB exact & AL/CL fallback)
+    rows_q, tot_q = store.query_raw_search_with_count(
+        start_date="2026-12-13",
+        end_date="2026-12-14",
+        q="ali(ce),",  # strips ,() -> alice -> matches manager Alice
+        sort_by="item_mrp_value",
+        limit=1,
+        offset=0,
+    )
+    assert tot_q == 2
+    assert len(rows_q) == 1
+    assert rows_q[0]["final_tracking_no"] == "TRK-A2"  # 3200.5 > 1500.0
+    assert raw_requests[-1][1] == {"Prefer": "count=exact"}
+    assert dict(raw_requests[-1][0])["order"] == "item_mrp_value.desc.nullslast,report_date.desc"
+    assert ("or", "(final_tracking_no.ilike.*alice*,fwd_tracking_no.ilike.*alice*,rev_tracking_no.ilike.*alice*,category_3.ilike.*alice*,dexter.ilike.*alice*,source_dc.ilike.*alice*,city.ilike.*alice*,manager.ilike.*alice*)") in raw_requests[-1][0]
+
+    # Nulls last when sorting by item_mrp_value
+    rows_mrp = store.query_raw_search(
+        start_date="2026-12-13",
+        end_date="2026-12-14",
+        sort_by="item_mrp_value",
+        limit=10,
+    )
+    assert [r["final_tracking_no"] for r in rows_mrp] == ["TRK-A2", "TRK-A1", "TRK-B4", "TRK-A3"]
+
+    # AL filter path computes exact total_count = len(all_filtered)
+    rows_al, tot_al = store.query_raw_search_with_count(
+        start_date="2026-12-13",
+        end_date="2026-12-14",
+        filters={"al": "AL_North"},
+        sort_by="item_mrp_value",
+        limit=1,
+        offset=1,
+    )
+    assert tot_al == 3
+    assert [r["final_tracking_no"] for r in rows_al] == ["TRK-A1"]
+
+    # 4. get_escalation_backlog
+    backlog = store.get_escalation_backlog(start_date="2026-12-13", end_date="2026-12-14")
+    assert backlog["success"] is True
+    assert backlog["total_rows"] == 4
+    assert backlog["total_open"] == 3  # Open + Re-opened + Confirmation Pending
+    assert backlog["total_reopened"] == 1
+    assert backlog["total_closed"] == 1
+    assert backlog["open_pct"] == 75.0
+    assert backlog["total_mrp_at_risk"] == pytest.approx(4700.5)  # 1500.0 + 3200.5 + 0.0 (excludes Closed 900 & Delayed 99999)
+    assert len(backlog["by_status"]) == 4
+    assert len(backlog["by_cohort"]) == 4
+    assert backlog["by_al_backlog"][0]["al"] == "AL_North"
+    assert backlog["by_al_backlog"][0]["open_count"] == 3
+    assert backlog["by_source_dc_backlog"][0]["source_dc"] == "GUR"
+    assert backlog["by_category_3_backlog"][0]["category_3"] == "Prepaid Order/Tips/OCTRAI/Change not Ret"
+
+    # Scoped backlog by region
+    backlog_south = store.get_escalation_backlog(
+        start_date="2026-12-13", end_date="2026-12-14", filters={"region": "South"}
+    )
+    assert backlog_south["total_rows"] == 1
+    assert backlog_south["total_open"] == 0
+    assert backlog_south["total_closed"] == 1
+    assert backlog_south["total_mrp_at_risk"] == 0.0
+
+    # 5. FastAPI TestClient routes for new endpoints
+    app = create_app()
+    client = TestClient(app)
+    headers = {"X-API-KEY": REQUIRED_API_KEY}
+
+    assert client.get("/e2e-task/escalation-trend").status_code == 403
+    assert client.get("/e2e-task/escalation-backlog").status_code == 403
+
+    r_trend = client.get(
+        "/e2e-task/escalation-trend?start_date=2026-12-07&end_date=2026-12-14&al=AL_North&include_cat3=true",
+        headers=headers,
+    )
+    assert r_trend.status_code == 200
+    assert r_trend.json()["summary"]["total_ofd"] == 4000
+
+    r_raw = client.get(
+        "/e2e-task/raw-search?start_date=2026-12-13&end_date=2026-12-14&q=alice&sort_by=item_mrp_value&limit=1",
+        headers=headers,
+    )
+    assert r_raw.status_code == 200
+    assert r_raw.json()["count"] == 1
+    assert r_raw.json()["total_count"] == 2
+    assert r_raw.json()["rows"][0]["final_tracking_no"] == "TRK-A2"
+
+    r_backlog = client.get(
+        "/e2e-task/escalation-backlog?start_date=2026-12-13&end_date=2026-12-14",
+        headers=headers,
+    )
+    assert r_backlog.status_code == 200
+    assert r_backlog.json()["total_open"] == 3
+    assert r_backlog.json()["total_mrp_at_risk"] == pytest.approx(4700.5)
 
 

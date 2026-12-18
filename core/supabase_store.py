@@ -482,6 +482,19 @@ class SupabaseStore:
             total += len(chunk)
         return total
 
+    @staticmethod
+    def _parse_content_range_total(resp: requests.Response) -> Optional[int]:
+        content_range = (
+            resp.headers.get("Content-Range")
+            or resp.headers.get("content-range")
+            or ""
+        )
+        if "/" in content_range:
+            count_part = content_range.split("/", 1)[1].strip()
+            if count_part.isdigit():
+                return int(count_part)
+        return None
+
     def _delete_where(self, table: str, filters: List[Tuple[str, str]]) -> Optional[int]:
         resp = self._request(
             "DELETE",
@@ -490,12 +503,7 @@ class SupabaseStore:
             extra_headers={"Prefer": "count=exact,return=minimal"},
             context=f"delete {table}",
         )
-        content_range = resp.headers.get("Content-Range", "")
-        if "/" in content_range:
-            count_part = content_range.split("/", 1)[1].strip()
-            if count_part.isdigit():
-                return int(count_part)
-        return None
+        return self._parse_content_range_total(resp)
 
     # ------------------------------------------------------------------
     # Ingestion checks & persistence
@@ -1067,21 +1075,23 @@ class SupabaseStore:
             offset=0,
         )
 
-    def _paginated_get(
+    def _paginated_get_with_total(
         self,
         db_table: str,
         params: List[Tuple[str, str]],
         order: Optional[str] = None,
         limit: int = 5000,
         offset: int = 0,
-    ) -> List[Dict[str, Any]]:
-        """Fetch rows from PostgREST across multiple pages up to `limit`."""
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[List[Dict[str, Any]], Optional[int]]:
+        """Fetch rows from PostgREST across pages up to `limit`, optionally capturing `Content-Range` total."""
         target_limit = max(0, int(limit))
         if target_limit == 0:
-            return []
+            return [], None
 
         results: List[Dict[str, Any]] = []
         curr_offset = max(0, int(offset))
+        exact_total: Optional[int] = None
 
         while len(results) < target_limit:
             page_limit = min(_PAGE_SIZE, target_limit - len(results))
@@ -1095,8 +1105,11 @@ class SupabaseStore:
                 "GET",
                 f"/rest/v1/{db_table}",
                 params=req_params,
+                extra_headers=extra_headers,
                 context=f"query {db_table}",
             )
+            if exact_total is None and extra_headers:
+                exact_total = self._parse_content_range_total(resp)
             batch = resp.json()
             if not isinstance(batch, list) or not batch:
                 break
@@ -1105,15 +1118,34 @@ class SupabaseStore:
                 break
             curr_offset += len(batch)
 
-        return results
+        return results, exact_total
+
+    def _paginated_get(
+        self,
+        db_table: str,
+        params: List[Tuple[str, str]],
+        order: Optional[str] = None,
+        limit: int = 5000,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Fetch rows from PostgREST across multiple pages up to `limit`."""
+        rows, _ = self._paginated_get_with_total(
+            db_table,
+            params=params,
+            order=order,
+            limit=limit,
+            offset=offset,
+        )
+        return rows
 
     def _build_query_params(
         self,
         start_date: Any = None,
         end_date: Any = None,
         filters: Optional[Dict[str, Any]] = None,
+        select_cols: str = "*",
     ) -> List[Tuple[str, str]]:
-        params: List[Tuple[str, str]] = [("select", "*")]
+        params: List[Tuple[str, str]] = [("select", select_cols)]
         s_iso = normalize_iso_date(start_date) if start_date is not None else None
         e_iso = normalize_iso_date(end_date) if end_date is not None else None
         if s_iso:
@@ -1164,7 +1196,25 @@ class SupabaseStore:
             offset=offset,
         )
 
-    def query_raw_search(
+    _RAW_SORT_ORDERS: Dict[str, str] = {
+        "report_date": "report_date.desc,id.desc",
+        "item_mrp_value": "item_mrp_value.desc.nullslast,report_date.desc",
+    }
+
+    @staticmethod
+    def _append_or_ilike_param(
+        params: List[Tuple[str, str]],
+        term: Optional[str],
+        columns: Tuple[str, ...],
+    ) -> None:
+        if not term:
+            return
+        clean = re.sub(r"[,()]", "", str(term).strip())
+        if clean:
+            clauses = ",".join(f"{col}.ilike.*{clean}*" for col in columns)
+            params.append(("or", f"({clauses})"))
+
+    def _execute_raw_search(
         self,
         start_date: Any = None,
         end_date: Any = None,
@@ -1173,10 +1223,12 @@ class SupabaseStore:
         limit: int = 200,
         offset: int = 0,
         exclude_delayed: bool = True,
-    ) -> List[Dict[str, Any]]:
-        """Search `e2e_raw_data` by tracking number (final/fwd/rev) and optional metadata filters."""
+        q: Optional[str] = None,
+        sort_by: Optional[str] = None,
+        include_total: bool = False,
+    ) -> Tuple[List[Dict[str, Any]], int]:
         if not self.is_configured():
-            return []
+            return [], 0
 
         clean_filters = self._clean_filters_dict(filters)
         al_allowed_cf = self._parse_filter_values_cf(clean_filters.pop("al", None))
@@ -1185,10 +1237,10 @@ class SupabaseStore:
         if exclude_delayed:
             cat_vals = self._parse_filter_values_cf(clean_filters.get("category_3"))
             if cat_vals and all(c in _DELAYED_CATEGORY_KEYS for c in cat_vals):
-                return []
+                return [], 0
             leg_vals = self._parse_filter_values_cf(clean_filters.get("leg_flag"))
             if leg_vals and leg_vals == {"delayed_delivery"}:
-                return []
+                return [], 0
 
         db_filters = dict(clean_filters)
         if exclude_delayed and "leg_flag" not in db_filters:
@@ -1197,29 +1249,45 @@ class SupabaseStore:
         params = self._build_query_params(
             start_date=start_date, end_date=end_date, filters=db_filters or None
         )
-        if tracking_no:
-            clean_trk = re.sub(r"[,()]", "", str(tracking_no).strip())
-            if clean_trk:
-                params.append(
-                    (
-                        "or",
-                        f"(final_tracking_no.ilike.*{clean_trk}*,"
-                        f"fwd_tracking_no.ilike.*{clean_trk}*,"
-                        f"rev_tracking_no.ilike.*{clean_trk}*)",
-                    )
-                )
+        self._append_or_ilike_param(
+            params,
+            tracking_no,
+            ("final_tracking_no", "fwd_tracking_no", "rev_tracking_no"),
+        )
+        self._append_or_ilike_param(
+            params,
+            q,
+            (
+                "final_tracking_no",
+                "fwd_tracking_no",
+                "rev_tracking_no",
+                "category_3",
+                "dexter",
+                "source_dc",
+                "city",
+                "manager",
+            ),
+        )
+
+        sort_key = (_to_clean_str(sort_by) or "report_date").lower()
+        order_clause = self._RAW_SORT_ORDERS.get(sort_key, "report_date.desc,id.desc")
 
         needs_al_cl_filter = al_allowed_cf is not None or cl_allowed_cf is not None
         fetch_limit = max(limit + offset, 5000) if needs_al_cl_filter else limit
         fetch_offset = 0 if needs_al_cl_filter else offset
+        req_headers = (
+            {"Prefer": "count=exact"} if (include_total and not needs_al_cl_filter) else None
+        )
 
-        rows = self._paginated_get(
+        rows, exact_total = self._paginated_get_with_total(
             "e2e_raw_data",
             params=params,
-            order="report_date.desc,id.desc",
+            order=order_clause,
             limit=fetch_limit,
             offset=fetch_offset,
+            extra_headers=req_headers,
         )
+        raw_fetched_len = len(rows)
 
         if exclude_delayed:
             rows = [
@@ -1232,19 +1300,80 @@ class SupabaseStore:
         if needs_al_cl_filter:
             by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
             rows = self._enrich_al_cl_rows(rows, by_dexter, by_source_dc)
-            if al_allowed_cf is not None:
+            al_cl_filters = {
+                k: v
+                for k, v in (("al", al_allowed_cf), ("cl", cl_allowed_cf))
+                if v is not None
+            }
+            for key, allowed in al_cl_filters.items():
                 rows = [
                     r for r in rows
-                    if (_to_clean_str(r.get("al")) or "").casefold() in al_allowed_cf
+                    if (_to_clean_str(r.get(key)) or "").casefold() in allowed
                 ]
-            if cl_allowed_cf is not None:
-                rows = [
-                    r for r in rows
-                    if (_to_clean_str(r.get("cl")) or "").casefold() in cl_allowed_cf
-                ]
-            return rows[offset : offset + limit]
+            return rows[offset : offset + limit], len(rows)
 
+        if include_total:
+            dropped_delayed = raw_fetched_len - len(rows)
+            if exact_total is not None:
+                total_count = max(len(rows), exact_total - dropped_delayed)
+            else:
+                total_count = (offset + len(rows)) if rows else 0
+        else:
+            total_count = len(rows)
+        return rows, total_count
+
+    def query_raw_search(
+        self,
+        start_date: Any = None,
+        end_date: Any = None,
+        tracking_no: Optional[str] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        limit: int = 200,
+        offset: int = 0,
+        exclude_delayed: bool = True,
+        q: Optional[str] = None,
+        sort_by: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Search `e2e_raw_data` by tracking number, unified keyword `q`, and optional metadata filters."""
+        rows, _ = self._execute_raw_search(
+            start_date=start_date,
+            end_date=end_date,
+            tracking_no=tracking_no,
+            filters=filters,
+            limit=limit,
+            offset=offset,
+            exclude_delayed=exclude_delayed,
+            q=q,
+            sort_by=sort_by,
+            include_total=False,
+        )
         return rows
+
+    def query_raw_search_with_count(
+        self,
+        start_date: Any = None,
+        end_date: Any = None,
+        tracking_no: Optional[str] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        limit: int = 200,
+        offset: int = 0,
+        exclude_delayed: bool = True,
+        q: Optional[str] = None,
+        sort_by: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Search `e2e_raw_data` and return `(rows, total_count)`."""
+        return self._execute_raw_search(
+            start_date=start_date,
+            end_date=end_date,
+            tracking_no=tracking_no,
+            filters=filters,
+            limit=limit,
+            offset=offset,
+            exclude_delayed=exclude_delayed,
+            q=q,
+            sort_by=sort_by,
+            include_total=True,
+        )
 
     def get_l4d_baseline_from_db(self, days: int = 15) -> Dict[str, Any]:
         """
@@ -1991,6 +2120,40 @@ class SupabaseStore:
             "end_date": None,
         }
 
+    @classmethod
+    def _filter_rows_by_cf(
+        cls,
+        rows: List[Dict[str, Any]],
+        clean_filters: Dict[str, Any],
+        keys: Tuple[str, ...],
+    ) -> List[Dict[str, Any]]:
+        filtered = rows
+        for key in keys:
+            allowed_cf = cls._parse_filter_values_cf(clean_filters.get(key))
+            if allowed_cf is not None:
+                filtered = [
+                    r for r in filtered
+                    if (_to_clean_str(r.get(key)) or "").casefold() in allowed_cf
+                ]
+        return filtered
+
+    @classmethod
+    def _cross_filter_cat3_by_dexter(
+        cls,
+        cat3_rows: List[Dict[str, Any]],
+        dexter_rows: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        dex_pairs = {
+            (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
+            for r in dexter_rows
+        }
+        return [
+            r
+            for r in cat3_rows
+            if (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
+            in dex_pairs
+        ]
+
     def _prepare_cat3_rows(
         self,
         raw_cat3_rows: List[Dict[str, Any]],
@@ -2019,13 +2182,7 @@ class SupabaseStore:
                 continue
             prepared.append({**r, "category_3": canon_cat, "_leg": leg})
 
-        for key in ("al", "cl", "category_3"):
-            allowed_cf = self._parse_filter_values_cf(clean_filters.get(key))
-            if allowed_cf is not None:
-                prepared = [
-                    r for r in prepared
-                    if (_to_clean_str(r.get(key)) or "").casefold() in allowed_cf
-                ]
+        prepared = self._filter_rows_by_cf(prepared, clean_filters, ("al", "cl", "category_3"))
 
         if leg_filter in ("FORWARD", "REVERSE"):
             prepared = [r for r in prepared if r.get("_leg") == leg_filter]
@@ -2337,8 +2494,9 @@ class SupabaseStore:
     ) -> Dict[str, List[str]]:
         """
         Return sorted unique filter options (`regions`, `als`, `cls`, `source_dcs`,
-        `dexters`, `categories`, `data_statuses`) across `e2e_dexter_task_per_1k`
-        and `e2e_dexter_category_3` (with `al` / `cl` resolved from `dc_mapping`,
+        `dexters`, `categories`, `data_statuses`, `statuses`, `cts_cohorts`) across
+        `e2e_dexter_task_per_1k`, `e2e_dexter_category_3`, and lightweight non-delayed
+        rows of `e2e_raw_data` (with `al` / `cl` resolved from `dc_mapping`,
         excluding `DELAYED_DELIVERY` categories and deduplicating `category_3`
         case-insensitively).
         """
@@ -2350,6 +2508,8 @@ class SupabaseStore:
             "dexters": [],
             "categories": [],
             "data_statuses": [],
+            "statuses": [],
+            "cts_cohorts": [],
         }
         if not self.is_configured():
             return empty
@@ -2377,6 +2537,19 @@ class SupabaseStore:
             limit=100000,
             offset=0,
         )
+        raw_params = _date_params("status_status,cts_cohort,leg_flag")
+        raw_params.append(("leg_flag", "neq.DELAYED_DELIVERY"))
+        raw_sample_rows = [
+            r
+            for r in self._paginated_get(
+                "e2e_raw_data",
+                params=raw_params,
+                order="report_date.desc,id.desc",
+                limit=2000,
+                offset=0,
+            )
+            if (_to_clean_str(r.get("leg_flag")) or "").upper() != "DELAYED_DELIVERY"
+        ]
 
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
         dexter_rows = self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc)
@@ -2426,6 +2599,13 @@ class SupabaseStore:
                 ("source_dc", "source_dcs"),
                 ("dexter", "dexters"),
                 ("category_3", "categories"),
+            ),
+        )
+        _collect(
+            raw_sample_rows,
+            (
+                ("status_status", "statuses"),
+                ("cts_cohort", "cts_cohorts"),
             ),
         )
 
@@ -2493,14 +2673,11 @@ class SupabaseStore:
 
         # Enrich al/cl from dc_mapping and apply al/cl/category_3/leg filters in memory
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
-        dexter_rows = self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc)
-        for key in ("al", "cl"):
-            allowed_cf = self._parse_filter_values_cf(clean_filters.get(key))
-            if allowed_cf is not None:
-                dexter_rows = [
-                    r for r in dexter_rows
-                    if (_to_clean_str(r.get(key)) or "").casefold() in allowed_cf
-                ]
+        dexter_rows = self._filter_rows_by_cf(
+            self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc),
+            clean_filters,
+            ("al", "cl"),
+        )
 
         cat3_rows = self._prepare_cat3_rows(
             raw_cat3_rows, by_dexter, by_source_dc, clean_filters, leg_filter
@@ -2519,16 +2696,7 @@ class SupabaseStore:
                 in cat_pairs
             ]
         if "data_status" in clean_filters:
-            dex_pairs = {
-                (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
-                for r in dexter_rows
-            }
-            cat3_rows = [
-                r
-                for r in cat3_rows
-                if (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
-                in dex_pairs
-            ]
+            cat3_rows = self._cross_filter_cat3_by_dexter(cat3_rows, dexter_rows)
 
         has_sub_dc_filter = any(
             k in clean_filters
@@ -2957,24 +3125,12 @@ class SupabaseStore:
                 limit=100000,
                 offset=0,
             )
-            dexter_rows = self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc)
-            for key in ("al", "cl"):
-                allowed_cf = self._parse_filter_values_cf(clean_filters.get(key))
-                if allowed_cf is not None:
-                    dexter_rows = [
-                        r for r in dexter_rows
-                        if (_to_clean_str(r.get(key)) or "").casefold() in allowed_cf
-                    ]
-            dex_pairs = {
-                (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
-                for r in dexter_rows
-            }
-            cat3_rows = [
-                r
-                for r in cat3_rows
-                if (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
-                in dex_pairs
-            ]
+            dexter_rows = self._filter_rows_by_cf(
+                self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc),
+                clean_filters,
+                ("al", "cl"),
+            )
+            cat3_rows = self._cross_filter_cat3_by_dexter(cat3_rows, dexter_rows)
 
         col_totals_ctr: Counter = Counter()
         entity_buckets: Dict[str, Dict[str, Any]] = {}
@@ -3184,4 +3340,385 @@ class SupabaseStore:
             "by_category_3": by_category_3,
             "raw_rows": raw_rows,
             "raw_count": len(raw_rows),
+        }
+
+    def get_escalation_trend(
+        self,
+        start_date: Any = None,
+        end_date: Any = None,
+        filters: Optional[Dict[str, Any]] = None,
+        include_cat3: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Return scoped Daily/Weekly/Monthly weighted trends and optional Category-3 breakdown
+        from `e2e_dexter_task_per_1k` (and `e2e_dexter_category_3` when `include_cat3=True`,
+        excluding `DELAYED_DELIVERY`), enriched with `al`/`cl` from `dc_mapping`.
+        """
+        clean_filters = self._clean_filters_dict(filters)
+        empty_summary = self._empty_escalation_summary_kpis()
+        if not self.is_configured():
+            return {
+                "success": False,
+                "filters": clean_filters,
+                "summary": empty_summary,
+                "daily_trend": [],
+                "weekly_trend": [],
+                "monthly_trend": [],
+                "by_category_3": [],
+            }
+
+        leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
+        leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
+
+        dexter_filter_keys = ("region", "city", "source_dc", "dexter", "data_status")
+        cat3_filter_keys = ("region", "city", "source_dc", "dexter")
+        dexter_filters = {k: clean_filters[k] for k in dexter_filter_keys if k in clean_filters}
+
+        dexter_rows = self._paginated_get(
+            "e2e_dexter_task_per_1k",
+            params=self._build_query_params(
+                start_date=start_date, end_date=end_date, filters=dexter_filters or None
+            ),
+            order="report_date.asc,dexter.asc",
+            limit=100000,
+            offset=0,
+        )
+
+        by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
+        dexter_rows = self._filter_rows_by_cf(
+            self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc),
+            clean_filters,
+            ("al", "cl"),
+        )
+
+        cat3_rows: List[Dict[str, Any]] = []
+        if include_cat3:
+            cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
+            raw_cat3_rows = self._paginated_get(
+                "e2e_dexter_category_3",
+                params=self._build_query_params(
+                    start_date=start_date, end_date=end_date, filters=cat3_filters or None
+                ),
+                order="report_date.asc,dexter.asc",
+                limit=100000,
+                offset=0,
+            )
+            cat3_rows = self._prepare_cat3_rows(
+                raw_cat3_rows, by_dexter, by_source_dc, clean_filters, leg_filter
+            )
+            if "data_status" in clean_filters:
+                cat3_rows = self._cross_filter_cat3_by_dexter(cat3_rows, dexter_rows)
+
+        summary = self._build_kpi_summary(dexter_rows, dexter_rows, cat3_rows, leg_filter)
+        daily_trend = self._build_daily_trend(dexter_rows, cat3_rows, leg_filter)
+        weekly_trend = self._build_weekly_trend(daily_trend)
+        monthly_trend = self._build_monthly_trend(daily_trend, dexter_rows, dexter_rows)
+        by_category_3 = (
+            self._build_by_category_3(cat3_rows, summary["total_cat3_tasks"])
+            if include_cat3
+            else []
+        )
+
+        return {
+            "success": True,
+            "filters": clean_filters,
+            "summary": summary,
+            "daily_trend": daily_trend,
+            "weekly_trend": weekly_trend,
+            "monthly_trend": monthly_trend,
+            "by_category_3": by_category_3,
+        }
+
+    _CLOSED_STATUS_KEYS: Set[str] = {"closed", "resolved"}
+    _REOPENED_STATUS_KEYS: Set[str] = {"re-opened", "reopened", "re-open", "reopen"}
+    _OPEN_LIKE_STATUS_KEYS: Set[str] = {
+        "open",
+        "re-opened",
+        "reopened",
+        "re-open",
+        "reopen",
+        "confirmation pending",
+        "additional information required",
+    }
+
+    @classmethod
+    def _classify_backlog_status(cls, raw_status: Any) -> Tuple[str, bool, bool, bool]:
+        """Return `(display_status, is_open, is_reopened, is_closed)` for a raw ticket status."""
+        status_str = _to_clean_str(raw_status) or "Unknown"
+        st_cf = status_str.casefold()
+        if st_cf in cls._CLOSED_STATUS_KEYS:
+            return status_str, False, False, True
+        is_reopened = st_cf in cls._REOPENED_STATUS_KEYS
+        if is_reopened or st_cf in cls._OPEN_LIKE_STATUS_KEYS:
+            return status_str, True, is_reopened, False
+        is_open = bool(_to_clean_str(raw_status))
+        return status_str, is_open, False, False
+
+    def get_escalation_backlog(
+        self,
+        start_date: Any = None,
+        end_date: Any = None,
+        filters: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Compute on-demand Open / Re-opened / CTS Cohort / High-MRP backlog breakdown
+        from lightweight columns of `e2e_raw_data` (strictly excluding `DELAYED_DELIVERY`).
+        """
+        empty_resp: Dict[str, Any] = {
+            "success": False,
+            "total_rows": 0,
+            "total_open": 0,
+            "total_reopened": 0,
+            "total_closed": 0,
+            "open_pct": 0.0,
+            "total_mrp_at_risk": 0.0,
+            "by_status": [],
+            "by_cohort": [],
+            "by_al_backlog": [],
+            "by_source_dc_backlog": [],
+            "by_category_3_backlog": [],
+        }
+        if not self.is_configured():
+            return empty_resp
+
+        clean_filters = self._clean_filters_dict(filters)
+        cat_vals = self._parse_filter_values_cf(clean_filters.get("category_3"))
+        leg_vals = self._parse_filter_values_cf(clean_filters.get("leg_flag"))
+        if (cat_vals and all(c in _DELAYED_CATEGORY_KEYS for c in cat_vals)) or (
+            leg_vals and leg_vals == {"delayed_delivery"}
+        ):
+            return {**empty_resp, "success": True}
+
+        db_filters: Dict[str, Any] = {
+            k: clean_filters[k]
+            for k in ("region", "source_dc", "dexter")
+            if k in clean_filters
+        }
+        db_filters["leg_flag"] = "neq.DELAYED_DELIVERY"
+
+        params = self._build_query_params(
+            start_date=start_date,
+            end_date=end_date,
+            filters=db_filters,
+            select_cols="report_date,leg_flag,category_3,status_status,cts_cohort,item_mrp_value,source_dc,dexter,region",
+        )
+        raw_rows = self._paginated_get(
+            "e2e_raw_data",
+            params=params,
+            order="report_date.desc,id.desc",
+            limit=120000,
+            offset=0,
+        )
+
+        non_delayed = [
+            r
+            for r in raw_rows
+            if (_to_clean_str(r.get("leg_flag")) or "").upper() != "DELAYED_DELIVERY"
+            and not _is_delayed_category3(r.get("category_3"))
+        ]
+
+        by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
+        enriched = self._enrich_al_cl_rows(non_delayed, by_dexter, by_source_dc)
+        filtered = self._filter_rows_by_cf(
+            enriched, clean_filters, ("al", "cl", "category_3", "leg_flag")
+        )
+
+        cat3_canon = _build_case_canonical_map((r.get("category_3"), 1) for r in filtered)
+
+        total_rows = len(filtered)
+        total_open = 0
+        total_reopened = 0
+        total_closed = 0
+        total_mrp_at_risk = 0.0
+
+        status_buckets: Dict[str, Dict[str, Any]] = {}
+        cohort_buckets: Dict[str, Dict[str, Any]] = {}
+        al_buckets: Dict[str, Dict[str, Any]] = {}
+        dc_buckets: Dict[str, Dict[str, Any]] = {}
+        cat_buckets: Dict[str, Dict[str, Any]] = {}
+
+        for r in filtered:
+            status_label, is_open, is_reopened, is_closed = self._classify_backlog_status(
+                r.get("status_status")
+            )
+            mrp = _to_clean_float(r.get("item_mrp_value")) or 0.0
+
+            if is_open:
+                total_open += 1
+                total_mrp_at_risk += mrp
+            if is_reopened:
+                total_reopened += 1
+            if is_closed:
+                total_closed += 1
+
+            sb = status_buckets.setdefault(
+                status_label,
+                {"status_status": status_label, "count": 0, "mrp_sum": 0.0},
+            )
+            sb["count"] += 1
+            sb["mrp_sum"] += mrp
+
+            cohort = _to_clean_str(r.get("cts_cohort")) or "Unknown"
+            cb = cohort_buckets.setdefault(
+                cohort,
+                {
+                    "cts_cohort": cohort,
+                    "total": 0,
+                    "open_count": 0,
+                    "reopened_count": 0,
+                    "closed_count": 0,
+                    "mrp_sum": 0.0,
+                },
+            )
+            cb["total"] += 1
+            cb["open_count"] += int(is_open)
+            cb["reopened_count"] += int(is_reopened)
+            cb["closed_count"] += int(is_closed)
+            cb["mrp_sum"] += mrp
+
+            al = _to_clean_str(r.get("al")) or "Unassigned"
+            cl = _to_clean_str(r.get("cl")) or "Unassigned"
+            ab = al_buckets.setdefault(
+                al,
+                {
+                    "al": al,
+                    "cl": cl,
+                    "total": 0,
+                    "open_count": 0,
+                    "reopened_count": 0,
+                    "closed_count": 0,
+                    "mrp_sum": 0.0,
+                },
+            )
+            if ab["cl"] == "Unassigned" and cl != "Unassigned":
+                ab["cl"] = cl
+            ab["total"] += 1
+            ab["open_count"] += int(is_open)
+            ab["reopened_count"] += int(is_reopened)
+            ab["closed_count"] += int(is_closed)
+            ab["mrp_sum"] += mrp
+
+            src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
+            reg = _to_clean_str(r.get("region")) or "Unassigned"
+            db = dc_buckets.setdefault(
+                src_dc,
+                {
+                    "source_dc": src_dc,
+                    "region": reg,
+                    "al": al,
+                    "cl": cl,
+                    "total": 0,
+                    "open_count": 0,
+                    "reopened_count": 0,
+                    "closed_count": 0,
+                    "mrp_sum": 0.0,
+                },
+            )
+            if db["region"] == "Unassigned" and reg != "Unassigned":
+                db["region"] = reg
+            if db["al"] == "Unassigned" and al != "Unassigned":
+                db["al"] = al
+            if db["cl"] == "Unassigned" and cl != "Unassigned":
+                db["cl"] = cl
+            db["total"] += 1
+            db["open_count"] += int(is_open)
+            db["reopened_count"] += int(is_reopened)
+            db["closed_count"] += int(is_closed)
+            db["mrp_sum"] += mrp
+
+            raw_cat = _to_clean_str(r.get("category_3"))
+            canon_cat = (
+                cat3_canon.get(raw_cat.casefold(), raw_cat) if raw_cat else "Uncategorized"
+            )
+            leg = _resolve_category3_leg(canon_cat) if raw_cat else (
+                (_to_clean_str(r.get("leg_flag")) or "FORWARD").upper()
+            )
+            kb = cat_buckets.setdefault(
+                canon_cat,
+                {
+                    "category_3": canon_cat,
+                    "leg": leg,
+                    "total": 0,
+                    "open_count": 0,
+                    "closed_count": 0,
+                    "mrp_sum": 0.0,
+                },
+            )
+            kb["total"] += 1
+            kb["open_count"] += int(is_open)
+            kb["closed_count"] += int(is_closed)
+            kb["mrp_sum"] += mrp
+
+        def _pct(num: int, den: int) -> float:
+            return round((num / den) * 100.0, 2) if den > 0 else 0.0
+
+        by_status = [
+            {
+                "status_status": b["status_status"],
+                "count": b["count"],
+                "mrp_sum": round(b["mrp_sum"], 2),
+                "pct": _pct(b["count"], total_rows),
+            }
+            for b in status_buckets.values()
+        ]
+        by_status.sort(key=lambda x: (-x["count"], x["status_status"]))
+
+        by_cohort = [
+            {
+                **b,
+                "mrp_sum": round(b["mrp_sum"], 2),
+            }
+            for b in cohort_buckets.values()
+        ]
+        by_cohort.sort(key=lambda x: (-x["open_count"], -x["total"], x["cts_cohort"]))
+
+        by_al_backlog = [
+            {
+                **b,
+                "open_pct": _pct(b["open_count"], b["total"]),
+                "mrp_sum": round(b["mrp_sum"], 2),
+            }
+            for b in al_buckets.values()
+        ]
+        by_al_backlog.sort(key=lambda x: (-x["open_count"], -x["total"], x["al"]))
+        by_al_backlog = by_al_backlog[:30]
+
+        by_source_dc_backlog = [
+            {
+                **b,
+                "open_pct": _pct(b["open_count"], b["total"]),
+                "mrp_sum": round(b["mrp_sum"], 2),
+            }
+            for b in dc_buckets.values()
+        ]
+        by_source_dc_backlog.sort(
+            key=lambda x: (-x["open_count"], -x["total"], x["source_dc"])
+        )
+        by_source_dc_backlog = by_source_dc_backlog[:50]
+
+        by_category_3_backlog = [
+            {
+                **b,
+                "open_pct": _pct(b["open_count"], b["total"]),
+                "mrp_sum": round(b["mrp_sum"], 2),
+            }
+            for b in cat_buckets.values()
+        ]
+        by_category_3_backlog.sort(
+            key=lambda x: (-x["open_count"], -x["total"], x["category_3"])
+        )
+
+        return {
+            "success": True,
+            "total_rows": total_rows,
+            "total_open": total_open,
+            "total_reopened": total_reopened,
+            "total_closed": total_closed,
+            "open_pct": _pct(total_open, total_rows),
+            "total_mrp_at_risk": round(total_mrp_at_risk, 2),
+            "by_status": by_status,
+            "by_cohort": by_cohort,
+            "by_al_backlog": by_al_backlog,
+            "by_source_dc_backlog": by_source_dc_backlog,
+            "by_category_3_backlog": by_category_3_backlog,
         }

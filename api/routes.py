@@ -613,6 +613,8 @@ async def search_e2e_raw_data(
     end_date: Optional[str] = Query(None),
     date: Optional[str] = Query(None),
     tracking_no: Optional[str] = Query(None),
+    q: Optional[str] = Query(None),
+    sort_by: Optional[str] = Query(None),
     source_dc: Optional[str] = Query(None),
     dexter: Optional[str] = Query(None),
     category_3: Optional[str] = Query(None),
@@ -645,8 +647,8 @@ async def search_e2e_raw_data(
             "status_status": status_status,
         }
     )
-    rows = _run_supabase(
-        store.query_raw_search,
+    rows, total_count = _run_supabase(
+        store.query_raw_search_with_count,
         start_date=eff_start,
         end_date=eff_end,
         tracking_no=tracking_no,
@@ -654,8 +656,15 @@ async def search_e2e_raw_data(
         limit=limit,
         offset=offset,
         exclude_delayed=exclude_delayed,
+        q=q,
+        sort_by=sort_by,
     )
-    return {"success": True, "count": len(rows), "rows": rows}
+    return {
+        "success": True,
+        "count": len(rows),
+        "total_count": total_count,
+        "rows": rows,
+    }
 
 
 def _require_session_result(res: Dict[str, Any]) -> Dict[str, Any]:
@@ -813,6 +822,76 @@ async def get_e2e_escalation_hub_detail(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/e2e-task/escalation-trend")
+async def get_e2e_escalation_trend(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    city: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    data_status: Optional[str] = Query(None),
+    leg: Optional[str] = Query(None),
+    include_cat3: bool = Query(True),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    clean_filters = _clean_route_filters(
+        {
+            "region": region,
+            "city": city,
+            "al": al,
+            "cl": cl,
+            "source_dc": source_dc,
+            "dexter": dexter,
+            "data_status": data_status,
+            "leg": leg,
+        }
+    )
+    return _run_supabase(
+        store.get_escalation_trend,
+        start_date=start_date,
+        end_date=end_date,
+        filters=clean_filters,
+        include_cat3=include_cat3,
+    )
+
+
+@router.get("/e2e-task/escalation-backlog")
+async def get_e2e_escalation_backlog(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    category_3: Optional[str] = Query(None),
+    leg_flag: Optional[str] = Query(None),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    clean_filters = _clean_route_filters(
+        {
+            "region": region,
+            "cl": cl,
+            "al": al,
+            "source_dc": source_dc,
+            "dexter": dexter,
+            "category_3": category_3,
+            "leg_flag": leg_flag,
+        }
+    )
+    return _run_supabase(
+        store.get_escalation_backlog,
+        start_date=start_date,
+        end_date=end_date,
+        filters=clean_filters,
+    )
 
 
 @router.get("/l4d/mapping")
