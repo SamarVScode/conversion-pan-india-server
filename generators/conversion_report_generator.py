@@ -220,10 +220,26 @@ def build_dc_view(input_file: Path) -> pd.DataFrame:
     return df
 
 
-def build_agent_view(input_file: Path) -> pd.DataFrame:
-    """Build Agent_View DataFrame from 'Agent_view' for all DCs."""
+def _build_agent_view_and_map(input_file: Path) -> Tuple[pd.DataFrame, Dict[str, str]]:
+    """Stream 'Agent_view' once and return (Agent_View DataFrame, raw DC -> Source_DC map)."""
     with open_stream_reader(input_file, sheet_name="Agent_view") as (headers, row_iter):
         df = _rows_to_dataframe(headers, row_iter)
+
+    # Capture raw DC -> Source_DC mapping before any normalize_dc_code aliasing
+    dc_source_map: Dict[str, str] = {}
+    raw_dc_col = _find_col(df.columns, ("dc",))
+    raw_src_col = _find_col(df.columns, ("source_dc", "source dc", "sourcedc"))
+    if raw_dc_col and raw_src_col:
+        empty_tokens = {"", "none", "nan", "nat"}
+        for dc_val, src_val in zip(df[raw_dc_col].tolist(), df[raw_src_col].tolist()):
+            if dc_val is None or src_val is None:
+                continue
+            dc_key = str(dc_val).strip().upper()
+            src_clean = str(src_val).strip()
+            if dc_key.lower() in empty_tokens or src_clean.lower() in empty_tokens:
+                continue
+            if dc_key not in dc_source_map:
+                dc_source_map[dc_key] = src_clean
 
     # Prefer Source_DC over DC when both are present
     dc_col = _find_col(df.columns, ("source_dc", "source dc", "sourcedc"))
@@ -261,19 +277,41 @@ def build_agent_view(input_file: Path) -> pd.DataFrame:
         ofd_denom = df["OFD"].replace(0, float("nan"))
         df["FWD %"] = (df[del_col] / ofd_denom).astype("float64").round(4).fillna(0.0)
 
-    return df
+    return df, dc_source_map
 
 
-def build_dexter_view(input_file: Path) -> Optional[pd.DataFrame]:
-    """Build Dexter_View DataFrame from 'E2E_Dexter' if present, preserving headers and rows verbatim."""
+def build_agent_view(input_file: Path) -> pd.DataFrame:
+    """Build Agent_View DataFrame from 'Agent_view' for all DCs."""
+    return _build_agent_view_and_map(input_file)[0]
+
+
+def build_dexter_view(
+    input_file: Path,
+    dc_source_map: Optional[Dict[str, str]] = None,
+) -> Optional[pd.DataFrame]:
+    """Build Dexter_View DataFrame from 'E2E_Dexter' if present, prepending Source_DC from Agent_view."""
+    sheet_names = get_sheet_names(input_file)
     matched_sheet = None
-    for name in get_sheet_names(input_file):
+    for name in sheet_names:
         if str(name).strip().lower().replace(" ", "_").replace("-", "_") == "e2e_dexter":
             matched_sheet = name
             break
 
     if not matched_sheet:
         return None
+
+    if dc_source_map is None:
+        has_agent_view = any(
+            str(name).strip().lower().replace(" ", "_").replace("-", "_") == "agent_view"
+            for name in sheet_names
+        )
+        if has_agent_view:
+            try:
+                dc_source_map = _build_agent_view_and_map(input_file)[1]
+            except Exception:
+                dc_source_map = {}
+        else:
+            dc_source_map = {}
 
     with open_stream_reader(input_file, sheet_name=matched_sheet) as (headers, row_iter):
         df = _rows_to_dataframe(headers, row_iter)
@@ -282,6 +320,14 @@ def build_dexter_view(input_file: Path) -> Optional[pd.DataFrame]:
     for col in df.columns:
         if str(col).strip().lower() in pct_lookup:
             df[col] = df[col].apply(_clean_pct_val)
+
+    dc_col = _find_col(df.columns, ("dc", "dexter"))
+    if dc_col and "Source_DC" not in df.columns:
+        mapped_sources = [
+            "" if val is None else dc_source_map.get(str(val).strip().upper(), "")
+            for val in df[dc_col].tolist()
+        ]
+        df.insert(0, "Source_DC", mapped_sources)
 
     return df
 
@@ -352,8 +398,8 @@ def generate_conversion_report(input_file: Path, output_file: Path, sub_type: st
     log.info(f"Generating {prefix} Conversion Report for: {input_file.name}")
 
     df_dc = build_dc_view(input_file)
-    df_agent = build_agent_view(input_file)
-    df_dexter = build_dexter_view(input_file)
+    df_agent, dc_source_map = _build_agent_view_and_map(input_file)
+    df_dexter = build_dexter_view(input_file, dc_source_map=dc_source_map)
 
     wb = Workbook()
 

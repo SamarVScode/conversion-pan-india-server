@@ -1,0 +1,2176 @@
+"""
+Supabase PostgREST Store
+========================
+Memory-safe, zero-binary-dependency client using `requests.Session()` to
+persist and query conversion / E2E task reports in Supabase PostgreSQL.
+"""
+
+import gc
+import logging
+import math
+import re
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+
+import pandas as pd
+import requests
+from requests.adapters import HTTPAdapter
+
+from config.dc_config import normalize_dc_code
+from config.settings import (
+    AGENT_RETENTION_DAYS,
+    RAW_RETENTION_DAYS,
+    SUMMARY_RETENTION_DAYS,
+    SUPABASE_BATCH_SIZE,
+    SUPABASE_SERVICE_ROLE_KEY,
+    SUPABASE_URL,
+)
+
+log = logging.getLogger("conversion_report_server.supabase_store")
+
+_EMPTY_TOKENS = {"", "none", "nan", "nat", "null"}
+
+_DATE_FORMATS = (
+    "%Y-%m-%d",
+    "%d-%m-%Y",
+    "%d/%m/%Y",
+    "%m/%d/%Y",
+    "%Y/%m/%d",
+    "%d-%b-%Y",
+    "%d-%B-%Y",
+    "%Y-%m-%d %H:%M:%S",
+    "%d-%m-%Y %H:%M:%S",
+    "%d/%m/%Y %H:%M:%S",
+    "%d-%b-%Y %H:%M:%S",
+)
+
+# Canonical table specs: key/alias -> (db_table, conflict_cols_or_None)
+_TABLE_SPECS: Dict[str, Tuple[str, Optional[str]]] = {
+    "dc_view": ("d1_dc_view", "report_date,source_dc"),
+    "d1_dc_view": ("d1_dc_view", "report_date,source_dc"),
+    "agent_view": ("d1_agent_view", "report_date,casper_fhr_id,dc"),
+    "d1_agent_view": ("d1_agent_view", "report_date,casper_fhr_id,dc"),
+    "dexter_view": ("d1_dexter_view", "report_date,dc"),
+    "d1_dexter_view": ("d1_dexter_view", "report_date,dc"),
+    "task_per_1k": ("e2e_task_per_1k", "report_date,source_dc"),
+    "e2e_task_per_1k": ("e2e_task_per_1k", "report_date,source_dc"),
+    "dexter_task_per_1k": ("e2e_dexter_task_per_1k", "report_date,dexter"),
+    "e2e_dexter_task_per_1k": ("e2e_dexter_task_per_1k", "report_date,dexter"),
+    "dexter_category_3": ("e2e_dexter_category_3", "report_date,dexter,category_3"),
+    "e2e_dexter_category_3": ("e2e_dexter_category_3", "report_date,dexter,category_3"),
+    "raw_data": ("e2e_raw_data", None),
+    "e2e_raw_data": ("e2e_raw_data", None),
+    "dc_hierarchy": ("dc_hierarchy", "source_dc"),
+    "dc_mapping": ("dc_mapping", "dc_code"),
+    "fake_activations_audit": ("fake_activations_audit", "snapshot_date,casper_id"),
+    "l4d_agent_cache": ("l4d_agent_cache", "casper_id"),
+}
+
+_SUMMARY_RETENTION_TABLES = (
+    "d1_dc_view",
+    "d1_dexter_view",
+    "e2e_task_per_1k",
+    "e2e_dexter_task_per_1k",
+    "e2e_dexter_category_3",
+    "e2e_ingest_runs",
+)
+
+_CAT3_FIXED_COLS = {
+    "date",
+    "report_date",
+    "region",
+    "city",
+    "al",
+    "cl",
+    "source_dc",
+    "dexter",
+    "grand total",
+    "grand_total",
+}
+
+_POSTGREST_OPS = (
+    "eq.",
+    "neq.",
+    "gt.",
+    "gte.",
+    "lt.",
+    "lte.",
+    "like.",
+    "ilike.",
+    "is.",
+    "in.",
+    "not.",
+)
+
+_PAGE_SIZE = 1000
+
+
+def normalize_iso_date(val: Any) -> Optional[str]:
+    """Normalize a date value (DD-MM-YYYY, DD-Mon-YYYY, YYYY-MM-DD, datetime, serial) to YYYY-MM-DD."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, pd.Timestamp):
+        if pd.isna(val):
+            return None
+        return val.strftime("%Y-%m-%d")
+    if isinstance(val, datetime):
+        return val.strftime("%Y-%m-%d")
+    if isinstance(val, date):
+        return val.strftime("%Y-%m-%d")
+    if isinstance(val, (int, float)):
+        if math.isnan(val) or math.isinf(val):
+            return None
+        if 20000 <= val <= 100000:
+            return (datetime(1899, 12, 30) + timedelta(days=int(val))).strftime("%Y-%m-%d")
+        return None
+
+    val_str = str(val).strip()
+    if val_str.lower() in _EMPTY_TOKENS:
+        return None
+
+    # ISO timestamp prefix like 2026-12-16T10:30:00Z
+    iso_prefix = re.match(r"^(\d{4}-\d{2}-\d{2})[T\s]", val_str)
+    if iso_prefix:
+        try:
+            return datetime.strptime(iso_prefix.group(1), "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(val_str, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
+    match = re.search(
+        r"(\d{4}-\d{2}-\d{2})|(\d{2}-\d{2}-\d{4})|(\d{2}/\d{2}/\d{4})|(\d{1,2}-[A-Za-z]{3}-\d{4})",
+        val_str,
+    )
+    if match:
+        matched = match.group(0)
+        for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y"):
+            try:
+                return datetime.strptime(matched, fmt).strftime("%Y-%m-%d")
+            except ValueError:
+                pass
+    return None
+
+
+def _is_nullish(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+        return True
+    try:
+        if pd.isna(val):
+            return True
+    except (TypeError, ValueError):
+        pass
+    if isinstance(val, str) and val.strip().lower() in _EMPTY_TOKENS:
+        return True
+    return False
+
+
+def _to_clean_str(val: Any) -> Optional[str]:
+    if _is_nullish(val):
+        return None
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    s = str(val).strip()
+    return s if s and s.lower() not in _EMPTY_TOKENS else None
+
+
+def _to_clean_int(val: Any) -> Optional[int]:
+    if _is_nullish(val):
+        return None
+    if isinstance(val, bool):
+        return int(val)
+    if isinstance(val, int):
+        return val
+    try:
+        num = float(str(val).strip().replace(",", ""))
+        if not math.isfinite(num):
+            return None
+        return int(round(num))
+    except (ValueError, TypeError):
+        return None
+
+
+def _to_clean_float(val: Any) -> Optional[float]:
+    if _is_nullish(val):
+        return None
+    if isinstance(val, bool):
+        return float(int(val))
+    try:
+        if isinstance(val, str):
+            s = val.strip().replace(",", "")
+            if s.endswith("%"):
+                num = float(s[:-1].strip()) / 100.0
+                return round(num, 6) if math.isfinite(num) else None
+            num = float(s)
+        else:
+            num = float(val)
+        return num if math.isfinite(num) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _normalize_casper_id(val: Any) -> str:
+    if _is_nullish(val):
+        return ""
+    if isinstance(val, int) and not isinstance(val, bool):
+        s = str(val)
+    elif isinstance(val, float):
+        s = str(int(val)) if val.is_integer() else str(val)
+    else:
+        s = str(val)
+    s = s.strip().upper()
+    if re.fullmatch(r"\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    if s in ("", "NONE", "NAN", "NAT", "NULL"):
+        return ""
+    return s
+
+
+def _clean_col_key(name: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).strip().lower())
+
+
+def _build_col_index_map(columns: Iterable[Any]) -> Dict[str, int]:
+    """Map exact lowercased names and alphanumeric-stripped keys to column indices."""
+    col_map: Dict[str, int] = {}
+    for idx, col in enumerate(columns):
+        raw_lower = str(col).strip().lower()
+        if raw_lower and raw_lower not in col_map:
+            col_map[raw_lower] = idx
+        clean = _clean_col_key(col)
+        if clean and clean not in col_map:
+            col_map[clean] = idx
+    return col_map
+
+
+def _find_col_idx(col_map: Dict[str, int], *candidates: str) -> Optional[int]:
+    for cand in candidates:
+        low = cand.strip().lower()
+        if low in col_map:
+            return col_map[low]
+        clean = _clean_col_key(cand)
+        if clean in col_map:
+            return col_map[clean]
+    return None
+
+
+def _row_val(row: Tuple[Any, ...], idx: Optional[int]) -> Any:
+    if idx is None or idx >= len(row):
+        return None
+    return row[idx]
+
+
+def _coerce_to_dataframe(data: Any) -> pd.DataFrame:
+    """Convert DataFrame, list[dict], 2D sheet matrix, or {headers, rows} dict to DataFrame."""
+    if data is None:
+        return pd.DataFrame()
+    if isinstance(data, pd.DataFrame):
+        return data
+    if isinstance(data, dict) and "headers" in data and "rows" in data:
+        return pd.DataFrame(data["rows"], columns=data["headers"])
+    if isinstance(data, list):
+        if not data:
+            return pd.DataFrame()
+        if isinstance(data[0], dict):
+            return pd.DataFrame(data)
+        if isinstance(data[0], (list, tuple)):
+            headers = [str(h) for h in data[0]]
+            return pd.DataFrame(data[1:], columns=headers)
+    raise ValueError(f"Unsupported table payload type: {type(data).__name__}")
+
+
+def _resolve_table_spec(table_key: str) -> Tuple[str, Optional[str]]:
+    norm = re.sub(r"[\s\-]+", "_", str(table_key).strip().lower())
+    if norm in _TABLE_SPECS:
+        return _TABLE_SPECS[norm]
+    # Handle prefixed sheet names like "d_1_dc_view" or "sameday_agent_view"
+    for suffix, spec in _TABLE_SPECS.items():
+        if norm.endswith(f"_{suffix}"):
+            return spec
+    raise ValueError(f"Unknown table key: {table_key!r}")
+
+
+class SupabaseStore:
+    """PostgREST client for persisting and querying report tables in Supabase."""
+
+    def __init__(
+        self,
+        url: Optional[str] = None,
+        service_role_key: Optional[str] = None,
+        batch_size: Optional[int] = None,
+        timeout: int = 30,
+    ) -> None:
+        self.url = (url if url is not None else SUPABASE_URL).strip().rstrip("/")
+        self.service_role_key = (
+            service_role_key if service_role_key is not None else SUPABASE_SERVICE_ROLE_KEY
+        ).strip()
+        self.batch_size = max(1, int(batch_size if batch_size is not None else SUPABASE_BATCH_SIZE))
+        self.timeout = timeout
+
+        self._session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=10, pool_maxsize=20)
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
+        if self.service_role_key:
+            headers = {
+                "apikey": self.service_role_key,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
+            if not self.service_role_key.startswith("sb_secret_"):
+                headers["Authorization"] = f"Bearer {self.service_role_key}"
+            self._session.headers.update(headers)
+
+    def is_configured(self) -> bool:
+        """Return True only when both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are non-empty."""
+        return bool(self.url and self.service_role_key)
+
+    @staticmethod
+    def normalize_iso_date(val: Any) -> Optional[str]:
+        return normalize_iso_date(val)
+
+    def _require_configured(self) -> None:
+        if not self.is_configured():
+            raise RuntimeError("SupabaseStore is not configured (missing SUPABASE_URL or key).")
+
+    def _rest_url(self, path: str) -> str:
+        clean_path = path if path.startswith("/") else f"/{path}"
+        return f"{self.url}{clean_path}"
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Union[Dict[str, Any], List[Tuple[str, str]]]] = None,
+        json_body: Any = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        context: str = "request",
+    ) -> requests.Response:
+        self._require_configured()
+        headers = dict(extra_headers) if extra_headers else None
+        resp = self._session.request(
+            method=method,
+            url=self._rest_url(path),
+            params=params,
+            json=json_body,
+            headers=headers,
+            timeout=self.timeout,
+        )
+        if not resp.ok:
+            raise RuntimeError(
+                f"Supabase {context} failed ({resp.status_code}): {resp.text[:500]}"
+            )
+        return resp
+
+    def _post_chunks(
+        self,
+        table: str,
+        rows: Iterable[Dict[str, Any]],
+        conflict_cols: Optional[str] = None,
+    ) -> int:
+        """Send rows to PostgREST in chunks of `self.batch_size` without buffering everything."""
+        if conflict_cols:
+            params: Optional[Dict[str, str]] = {"on_conflict": conflict_cols}
+            headers = {"Prefer": "resolution=merge-duplicates,return=minimal"}
+        else:
+            params = None
+            headers = {"Prefer": "return=minimal"}
+
+        total = 0
+        chunk: List[Dict[str, Any]] = []
+        for row in rows:
+            chunk.append(row)
+            if len(chunk) >= self.batch_size:
+                self._request(
+                    "POST",
+                    f"/rest/v1/{table}",
+                    params=params,
+                    json_body=chunk,
+                    extra_headers=headers,
+                    context=f"upsert {table}" if conflict_cols else f"insert {table}",
+                )
+                total += len(chunk)
+                chunk = []
+        if chunk:
+            self._request(
+                "POST",
+                f"/rest/v1/{table}",
+                params=params,
+                json_body=chunk,
+                extra_headers=headers,
+                context=f"upsert {table}" if conflict_cols else f"insert {table}",
+            )
+            total += len(chunk)
+        return total
+
+    def _delete_where(self, table: str, filters: List[Tuple[str, str]]) -> Optional[int]:
+        resp = self._request(
+            "DELETE",
+            f"/rest/v1/{table}",
+            params=filters,
+            extra_headers={"Prefer": "count=exact,return=minimal"},
+            context=f"delete {table}",
+        )
+        content_range = resp.headers.get("Content-Range", "")
+        if "/" in content_range:
+            count_part = content_range.split("/", 1)[1].strip()
+            if count_part.isdigit():
+                return int(count_part)
+        return None
+
+    # ------------------------------------------------------------------
+    # Ingestion checks & persistence
+    # ------------------------------------------------------------------
+
+    def is_date_ingested(self, report_date_iso: Any) -> bool:
+        """Return True if `e2e_ingest_runs` has status='done' for `report_date_iso`."""
+        if not self.is_configured():
+            return False
+        iso_date = normalize_iso_date(report_date_iso)
+        if not iso_date:
+            return False
+        resp = self._request(
+            "GET",
+            "/rest/v1/e2e_ingest_runs",
+            params=[
+                ("report_date", f"eq.{iso_date}"),
+                ("status", "eq.done"),
+                ("select", "report_date"),
+                ("limit", "1"),
+            ],
+            context="check ingested date",
+        )
+        data = resp.json()
+        return isinstance(data, list) and len(data) > 0
+
+    def persist_table(
+        self,
+        table_key: str,
+        df: pd.DataFrame,
+        report_date_iso: Any,
+    ) -> int:
+        """
+        Convert a report DataFrame to clean DB records and batch-upsert/insert to Supabase.
+        Returns the number of persisted rows.
+        """
+        self._require_configured()
+        iso_date = normalize_iso_date(report_date_iso)
+        if not iso_date:
+            raise ValueError(f"Invalid report_date_iso: {report_date_iso!r}")
+
+        db_table, conflict_cols = _resolve_table_spec(table_key)
+        if df is None or df.empty:
+            if db_table == "e2e_raw_data":
+                self._delete_where("e2e_raw_data", [("report_date", f"eq.{iso_date}")])
+            return 0
+
+        if db_table == "e2e_raw_data":
+            return self._persist_raw_data(df, iso_date)
+        if db_table == "dc_hierarchy":
+            records = self._build_dc_hierarchy_records(df)
+            return self._post_chunks(db_table, records, conflict_cols=conflict_cols)
+
+        builders = {
+            "d1_dc_view": self._build_dc_view_records,
+            "d1_agent_view": self._build_agent_view_records,
+            "d1_dexter_view": self._build_dexter_view_records,
+            "e2e_task_per_1k": self._build_task_per_1k_records,
+            "e2e_dexter_task_per_1k": self._build_dexter_task_per_1k_records,
+            "e2e_dexter_category_3": self._build_dexter_cat3_records,
+        }
+        records = builders[db_table](df, iso_date)
+        if not records:
+            return 0
+        return self._post_chunks(db_table, records, conflict_cols=conflict_cols)
+
+    def _build_dc_view_records(self, df: pd.DataFrame, iso_date: str) -> List[Dict[str, Any]]:
+        cmap = _build_col_index_map(df.columns)
+        idx_dc = _find_col_idx(cmap, "Source_DC", "source_dc", "DC")
+        idx_l4d = _find_col_idx(cmap, "L4D", "l4d")
+        idx_stores = _find_col_idx(cmap, "#Stores", "stores", "Stores")
+        idx_ofp = _find_col_idx(cmap, "OFP", "ofp")
+        idx_picked = _find_col_idx(cmap, "Picked-up", "picked_up", "pickedup")
+        idx_ofd = _find_col_idx(cmap, "OFD", "ofd")
+        idx_succ_del = _find_col_idx(cmap, "Success_Del", "success_del")
+        idx_prod = _find_col_idx(cmap, "Productivity", "productivity")
+        idx_ofd_cod = _find_col_idx(cmap, "OFD_COD", "ofd_cod")
+        idx_ofd_pp = _find_col_idx(cmap, "OFD_PP", "ofd_pp")
+        idx_cod_upd = _find_col_idx(cmap, "cod_del_update")
+        idx_pp_upd = _find_col_idx(cmap, "pp_del_update")
+        idx_sp_pct = _find_col_idx(cmap, "Succ_pickup%", "succ_pickup_pct")
+        idx_sd_pct = _find_col_idx(cmap, "Succ_del%", "succ_del_pct")
+        idx_csd_pct = _find_col_idx(cmap, "COD_Succ_del%", "cod_succ_del_pct")
+        idx_psd_pct = _find_col_idx(cmap, "PP_Succ_del%", "pp_succ_del_pct")
+
+        dedup: Dict[str, Dict[str, Any]] = {}
+        for row in df.itertuples(index=False, name=None):
+            src_dc = _to_clean_str(_row_val(row, idx_dc))
+            if not src_dc:
+                continue
+            dedup[src_dc] = {
+                "report_date": iso_date,
+                "source_dc": src_dc,
+                "l4d": _to_clean_int(_row_val(row, idx_l4d)),
+                "stores": _to_clean_int(_row_val(row, idx_stores)),
+                "ofp": _to_clean_int(_row_val(row, idx_ofp)),
+                "picked_up": _to_clean_int(_row_val(row, idx_picked)),
+                "ofd": _to_clean_int(_row_val(row, idx_ofd)),
+                "success_del": _to_clean_int(_row_val(row, idx_succ_del)),
+                "productivity": _to_clean_str(_row_val(row, idx_prod)),
+                "ofd_cod": _to_clean_int(_row_val(row, idx_ofd_cod)),
+                "ofd_pp": _to_clean_int(_row_val(row, idx_ofd_pp)),
+                "cod_del_update": _to_clean_int(_row_val(row, idx_cod_upd)),
+                "pp_del_update": _to_clean_int(_row_val(row, idx_pp_upd)),
+                "succ_pickup_pct": _to_clean_float(_row_val(row, idx_sp_pct)),
+                "succ_del_pct": _to_clean_float(_row_val(row, idx_sd_pct)),
+                "cod_succ_del_pct": _to_clean_float(_row_val(row, idx_csd_pct)),
+                "pp_succ_del_pct": _to_clean_float(_row_val(row, idx_psd_pct)),
+            }
+        return list(dedup.values())
+
+    def _build_agent_view_records(self, df: pd.DataFrame, iso_date: str) -> List[Dict[str, Any]]:
+        cmap = _build_col_index_map(df.columns)
+        idx_casper = _find_col_idx(
+            cmap, "CasperFHRID", "casper_fhr_id", "CasperID", "casper_id", "FHRID", "Agent_ID"
+        )
+        idx_name = _find_col_idx(cmap, "AgentName", "agent_name", "Agent Name", "Name")
+        idx_src_dc = _find_col_idx(cmap, "Source_DC", "source_dc", "Source DC", "SourceDC")
+        idx_ofp = _find_col_idx(cmap, "OFP", "ofp")
+        idx_ofd = _find_col_idx(cmap, "OFD", "ofd")
+        idx_del_upd = _find_col_idx(cmap, "del_update", "del_ppdate")
+        idx_picked = _find_col_idx(cmap, "Picked-up", "picked_up", "pickedup")
+        idx_dc = _find_col_idx(cmap, "DC", "dc", "mini_dc", "Mini_DC")
+        idx_rev_pct = _find_col_idx(cmap, "REV %", "rev_pct", "rev%")
+        idx_fwd_pct = _find_col_idx(cmap, "FWD %", "fwd_pct", "fwd%")
+
+        dedup: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        dup_keys: Set[Tuple[str, str]] = set()
+        for row in df.itertuples(index=False, name=None):
+            casper_id = _normalize_casper_id(_row_val(row, idx_casper))
+            if not casper_id:
+                continue
+            src_dc = _to_clean_str(_row_val(row, idx_src_dc))
+            dc_val = _to_clean_str(_row_val(row, idx_dc)) or ""
+            key = (casper_id, dc_val)
+
+            ofp_v = _to_clean_int(_row_val(row, idx_ofp))
+            ofd_v = _to_clean_int(_row_val(row, idx_ofd))
+            del_v = _to_clean_int(_row_val(row, idx_del_upd))
+            pick_v = _to_clean_int(_row_val(row, idx_picked))
+            name_v = _to_clean_str(_row_val(row, idx_name))
+            rev_v = _to_clean_float(_row_val(row, idx_rev_pct))
+            fwd_v = _to_clean_float(_row_val(row, idx_fwd_pct))
+
+            existing = dedup.get(key)
+            if existing is None:
+                dedup[key] = {
+                    "report_date": iso_date,
+                    "casper_fhr_id": casper_id,
+                    "agent_name": name_v,
+                    "source_dc": src_dc,
+                    "ofp": ofp_v,
+                    "ofd": ofd_v,
+                    "del_update": del_v,
+                    "picked_up": pick_v,
+                    "dc": dc_val,
+                    "rev_pct": rev_v,
+                    "fwd_pct": fwd_v,
+                }
+            else:
+                dup_keys.add(key)
+                if not existing["agent_name"] and name_v:
+                    existing["agent_name"] = name_v
+                if not existing["source_dc"] and src_dc:
+                    existing["source_dc"] = src_dc
+                existing["ofp"] = (existing["ofp"] or 0) + (ofp_v or 0)
+                existing["ofd"] = (existing["ofd"] or 0) + (ofd_v or 0)
+                existing["del_update"] = (existing["del_update"] or 0) + (del_v or 0)
+                existing["picked_up"] = (existing["picked_up"] or 0) + (pick_v or 0)
+
+        for key in dup_keys:
+            rec = dedup[key]
+            ofp_tot = rec["ofp"] or 0
+            ofd_tot = rec["ofd"] or 0
+            rec["rev_pct"] = round((rec["picked_up"] or 0) / ofp_tot, 4) if ofp_tot > 0 else 0.0
+            rec["fwd_pct"] = round((rec["del_update"] or 0) / ofd_tot, 4) if ofd_tot > 0 else 0.0
+
+        return list(dedup.values())
+
+    def _build_dexter_view_records(self, df: pd.DataFrame, iso_date: str) -> List[Dict[str, Any]]:
+        cmap = _build_col_index_map(df.columns)
+        idx_src_dc = _find_col_idx(cmap, "Source_DC", "source_dc", "Source DC", "SourceDC")
+        idx_dc = _find_col_idx(cmap, "DC", "dc", "Dexter", "dexter")
+        idx_l4d = _find_col_idx(cmap, "L4D", "l4d")
+        idx_stores = _find_col_idx(cmap, "#Stores", "stores", "Stores")
+        idx_ofp = _find_col_idx(cmap, "OFP", "ofp")
+        idx_picked = _find_col_idx(cmap, "Picked-up", "picked_up", "pickedup")
+        idx_ofd = _find_col_idx(cmap, "OFD", "ofd")
+        idx_succ_del = _find_col_idx(cmap, "Success_Del", "success_del")
+        idx_prod = _find_col_idx(cmap, "Productivity", "productivity")
+
+        dedup: Dict[str, Dict[str, Any]] = {}
+        for row in df.itertuples(index=False, name=None):
+            dc_val = _to_clean_str(_row_val(row, idx_dc))
+            if not dc_val:
+                continue
+            dedup[dc_val] = {
+                "report_date": iso_date,
+                "source_dc": _to_clean_str(_row_val(row, idx_src_dc)),
+                "dc": dc_val,
+                "l4d": _to_clean_int(_row_val(row, idx_l4d)),
+                "stores": _to_clean_int(_row_val(row, idx_stores)),
+                "ofp": _to_clean_int(_row_val(row, idx_ofp)),
+                "picked_up": _to_clean_int(_row_val(row, idx_picked)),
+                "ofd": _to_clean_int(_row_val(row, idx_ofd)),
+                "success_del": _to_clean_int(_row_val(row, idx_succ_del)),
+                "productivity": _to_clean_str(_row_val(row, idx_prod)),
+            }
+        return list(dedup.values())
+
+    def _build_task_per_1k_records(self, df: pd.DataFrame, iso_date: str) -> List[Dict[str, Any]]:
+        cmap = _build_col_index_map(df.columns)
+        idx_src_dc = _find_col_idx(cmap, "Source_DC", "source_dc", "Source DC", "DC")
+        idx_ofd = _find_col_idx(cmap, "OFD", "ofd")
+        idx_fwd_task = _find_col_idx(cmap, "Forward_Task", "forward_task")
+        idx_fwd_1k = _find_col_idx(cmap, "Fwd_Task_per_1k", "fwd_task_per_1k")
+        idx_ofp = _find_col_idx(cmap, "OFP", "ofp")
+        idx_rev_task = _find_col_idx(cmap, "Reverse_Task", "reverse_task")
+        idx_rev_1k = _find_col_idx(cmap, "Rev_Task_per_1k", "rev_task_per_1k")
+
+        dedup: Dict[str, Dict[str, Any]] = {}
+        for row in df.itertuples(index=False, name=None):
+            src_dc = _to_clean_str(_row_val(row, idx_src_dc))
+            if not src_dc:
+                continue
+            dedup[src_dc] = {
+                "report_date": iso_date,
+                "source_dc": src_dc,
+                "ofd": _to_clean_int(_row_val(row, idx_ofd)),
+                "forward_task": _to_clean_int(_row_val(row, idx_fwd_task)),
+                "fwd_task_per_1k": _to_clean_float(_row_val(row, idx_fwd_1k)),
+                "ofp": _to_clean_int(_row_val(row, idx_ofp)),
+                "reverse_task": _to_clean_int(_row_val(row, idx_rev_task)),
+                "rev_task_per_1k": _to_clean_float(_row_val(row, idx_rev_1k)),
+            }
+        return list(dedup.values())
+
+    def _build_dexter_task_per_1k_records(
+        self, df: pd.DataFrame, iso_date: str
+    ) -> List[Dict[str, Any]]:
+        cmap = _build_col_index_map(df.columns)
+        idx_reg = _find_col_idx(cmap, "Region", "region")
+        idx_city = _find_col_idx(cmap, "City", "city")
+        idx_al = _find_col_idx(cmap, "AL", "al")
+        idx_cl = _find_col_idx(cmap, "CL", "cl")
+        idx_src_dc = _find_col_idx(cmap, "Source_DC", "source_dc")
+        idx_dex = _find_col_idx(cmap, "Dexter", "dexter")
+        idx_ofd = _find_col_idx(cmap, "OFD", "ofd")
+        idx_fwd_task = _find_col_idx(cmap, "Forward_Task", "forward_task")
+        idx_fwd_1k = _find_col_idx(cmap, "Fwd_Task_per_1k", "fwd_task_per_1k")
+        idx_ofp = _find_col_idx(cmap, "OFP", "ofp")
+        idx_rev_task = _find_col_idx(cmap, "Reverse_Task", "reverse_task")
+        idx_rev_1k = _find_col_idx(cmap, "Rev_Task_per_1k", "rev_task_per_1k")
+        idx_status = _find_col_idx(cmap, "Data_Status", "data_status")
+
+        dedup: Dict[str, Dict[str, Any]] = {}
+        for row in df.itertuples(index=False, name=None):
+            dexter = _to_clean_str(_row_val(row, idx_dex))
+            if not dexter:
+                continue
+            dedup[dexter] = {
+                "report_date": iso_date,
+                "region": _to_clean_str(_row_val(row, idx_reg)),
+                "city": _to_clean_str(_row_val(row, idx_city)),
+                "al": _to_clean_str(_row_val(row, idx_al)),
+                "cl": _to_clean_str(_row_val(row, idx_cl)),
+                "source_dc": _to_clean_str(_row_val(row, idx_src_dc)),
+                "dexter": dexter,
+                "ofd": _to_clean_int(_row_val(row, idx_ofd)),
+                "forward_task": _to_clean_int(_row_val(row, idx_fwd_task)),
+                "fwd_task_per_1k": _to_clean_float(_row_val(row, idx_fwd_1k)),
+                "ofp": _to_clean_int(_row_val(row, idx_ofp)),
+                "reverse_task": _to_clean_int(_row_val(row, idx_rev_task)),
+                "rev_task_per_1k": _to_clean_float(_row_val(row, idx_rev_1k)),
+                "data_status": _to_clean_str(_row_val(row, idx_status)),
+            }
+        return list(dedup.values())
+
+    def _build_dexter_cat3_records(self, df: pd.DataFrame, iso_date: str) -> List[Dict[str, Any]]:
+        cmap = _build_col_index_map(df.columns)
+        idx_reg = _find_col_idx(cmap, "Region", "region")
+        idx_city = _find_col_idx(cmap, "City", "city")
+        idx_al = _find_col_idx(cmap, "AL", "al")
+        idx_cl = _find_col_idx(cmap, "CL", "cl")
+        idx_src_dc = _find_col_idx(cmap, "Source_DC", "source_dc")
+        idx_dex = _find_col_idx(cmap, "Dexter", "dexter")
+        idx_cat3 = _find_col_idx(cmap, "category_3")
+        idx_count = _find_col_idx(cmap, "task_count")
+
+        dedup: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+        # Already long format (e.g., recovered payload)
+        if idx_cat3 is not None and idx_count is not None:
+            for row in df.itertuples(index=False, name=None):
+                dexter = _to_clean_str(_row_val(row, idx_dex))
+                cat3 = _to_clean_str(_row_val(row, idx_cat3))
+                cnt = _to_clean_int(_row_val(row, idx_count))
+                if not dexter or not cat3 or cnt is None or cnt <= 0:
+                    continue
+                key = (dexter, cat3)
+                if key in dedup:
+                    dedup[key]["task_count"] += cnt
+                else:
+                    dedup[key] = {
+                        "report_date": iso_date,
+                        "region": _to_clean_str(_row_val(row, idx_reg)),
+                        "city": _to_clean_str(_row_val(row, idx_city)),
+                        "al": _to_clean_str(_row_val(row, idx_al)),
+                        "cl": _to_clean_str(_row_val(row, idx_cl)),
+                        "source_dc": _to_clean_str(_row_val(row, idx_src_dc)),
+                        "dexter": dexter,
+                        "category_3": cat3,
+                        "task_count": cnt,
+                    }
+            return list(dedup.values())
+
+        # Wide pivot DataFrame -> unpivot non-zero category columns
+        cat_cols: List[Tuple[int, str]] = []
+        for col_idx, col_name in enumerate(df.columns):
+            col_str = str(col_name).strip()
+            if not col_str or col_str.lower() in _CAT3_FIXED_COLS:
+                continue
+            cat_cols.append((col_idx, col_str))
+
+        if not cat_cols:
+            return []
+
+        for row in df.itertuples(index=False, name=None):
+            dexter = _to_clean_str(_row_val(row, idx_dex))
+            if not dexter:
+                continue
+            reg_v = _to_clean_str(_row_val(row, idx_reg))
+            city_v = _to_clean_str(_row_val(row, idx_city))
+            al_v = _to_clean_str(_row_val(row, idx_al))
+            cl_v = _to_clean_str(_row_val(row, idx_cl))
+            src_v = _to_clean_str(_row_val(row, idx_src_dc))
+
+            for c_idx, cat_name in cat_cols:
+                cnt = _to_clean_int(_row_val(row, c_idx))
+                if cnt is None or cnt <= 0:
+                    continue
+                key = (dexter, cat_name)
+                if key in dedup:
+                    dedup[key]["task_count"] += cnt
+                else:
+                    dedup[key] = {
+                        "report_date": iso_date,
+                        "region": reg_v,
+                        "city": city_v,
+                        "al": al_v,
+                        "cl": cl_v,
+                        "source_dc": src_v,
+                        "dexter": dexter,
+                        "category_3": cat_name,
+                        "task_count": cnt,
+                    }
+        return list(dedup.values())
+
+    def _build_dc_hierarchy_records(self, df: pd.DataFrame) -> List[Dict[str, Any]]:
+        cmap = _build_col_index_map(df.columns)
+        idx_src_dc = _find_col_idx(cmap, "Source_DC", "source_dc")
+        idx_reg = _find_col_idx(cmap, "Region", "region")
+        idx_city = _find_col_idx(cmap, "City", "city")
+        idx_al = _find_col_idx(cmap, "AL", "al")
+        idx_cl = _find_col_idx(cmap, "CL", "cl")
+        idx_gm = _find_col_idx(cmap, "GM", "gm")
+        idx_cluster = _find_col_idx(cmap, "Cluster", "cluster")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        hierarchy: Dict[str, Dict[str, Any]] = {}
+        for row in df.itertuples(index=False, name=None):
+            src_dc = _to_clean_str(_row_val(row, idx_src_dc))
+            if not src_dc:
+                continue
+            existing = hierarchy.get(src_dc)
+            vals = {
+                "region": _to_clean_str(_row_val(row, idx_reg)),
+                "city": _to_clean_str(_row_val(row, idx_city)),
+                "al": _to_clean_str(_row_val(row, idx_al)),
+                "cl": _to_clean_str(_row_val(row, idx_cl)),
+                "gm": _to_clean_str(_row_val(row, idx_gm)),
+                "cluster": _to_clean_str(_row_val(row, idx_cluster)),
+            }
+            if existing is None:
+                hierarchy[src_dc] = {"source_dc": src_dc, **vals, "updated_at": now_iso}
+            else:
+                for k, v in vals.items():
+                    if not existing[k] and v:
+                        existing[k] = v
+        return list(hierarchy.values())
+
+    def _persist_raw_data(self, df: pd.DataFrame, iso_date: str) -> int:
+        # Forced re-run safety: clear prior rows for report_date before inserting.
+        self._delete_where("e2e_raw_data", [("report_date", f"eq.{iso_date}")])
+
+        cmap = _build_col_index_map(df.columns)
+        idx_cat3 = _find_col_idx(cmap, "category_3")
+        idx_tdate = _find_col_idx(cmap, "t_created_date")
+        idx_leg = _find_col_idx(cmap, "leg_flag")
+        idx_rev_trk = _find_col_idx(cmap, "rev_tracking_no")
+        idx_fwd_trk = _find_col_idx(cmap, "fwd_tracking_no")
+        idx_status = _find_col_idx(cmap, "status_status")
+        idx_src_dc = _find_col_idx(cmap, "Source_DC", "source_dc")
+        idx_reg = _find_col_idx(cmap, "Region", "region")
+        idx_mgr = _find_col_idx(cmap, "Manager", "manager")
+        idx_city = _find_col_idx(cmap, "City", "city")
+        idx_gm = _find_col_idx(cmap, "GM", "gm")
+        idx_al = _find_col_idx(cmap, "AL", "al")
+        idx_cl = _find_col_idx(cmap, "CL", "cl")
+        idx_cluster = _find_col_idx(cmap, "Cluster", "cluster")
+        idx_cohort = _find_col_idx(cmap, "cts_cohort")
+        idx_mrp = _find_col_idx(cmap, "item_mrp_value")
+        idx_final_trk = _find_col_idx(cmap, "Final_Tracking_No", "final_tracking_no")
+        idx_dex = _find_col_idx(cmap, "Dexter", "dexter")
+        idx_city_fk = _find_col_idx(cmap, "city_name_fk")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        hierarchy: Dict[str, Dict[str, Any]] = {}
+
+        def _raw_iter() -> Iterable[Dict[str, Any]]:
+            for row in df.itertuples(index=False, name=None):
+                src_dc = _to_clean_str(_row_val(row, idx_src_dc))
+                reg_v = _to_clean_str(_row_val(row, idx_reg))
+                city_v = _to_clean_str(_row_val(row, idx_city))
+                al_v = _to_clean_str(_row_val(row, idx_al))
+                cl_v = _to_clean_str(_row_val(row, idx_cl))
+                gm_v = _to_clean_str(_row_val(row, idx_gm))
+                cluster_v = _to_clean_str(_row_val(row, idx_cluster))
+
+                if src_dc:
+                    existing = hierarchy.get(src_dc)
+                    if existing is None:
+                        hierarchy[src_dc] = {
+                            "source_dc": src_dc,
+                            "region": reg_v,
+                            "city": city_v,
+                            "al": al_v,
+                            "cl": cl_v,
+                            "gm": gm_v,
+                            "cluster": cluster_v,
+                            "updated_at": now_iso,
+                        }
+                    else:
+                        for k, v in (
+                            ("region", reg_v),
+                            ("city", city_v),
+                            ("al", al_v),
+                            ("cl", cl_v),
+                            ("gm", gm_v),
+                            ("cluster", cluster_v),
+                        ):
+                            if not existing[k] and v:
+                                existing[k] = v
+
+                yield {
+                    "report_date": iso_date,
+                    "category_3": _to_clean_str(_row_val(row, idx_cat3)),
+                    "t_created_date": _to_clean_str(_row_val(row, idx_tdate)),
+                    "leg_flag": _to_clean_str(_row_val(row, idx_leg)),
+                    "rev_tracking_no": _to_clean_str(_row_val(row, idx_rev_trk)),
+                    "fwd_tracking_no": _to_clean_str(_row_val(row, idx_fwd_trk)),
+                    "status_status": _to_clean_str(_row_val(row, idx_status)),
+                    "source_dc": src_dc,
+                    "region": reg_v,
+                    "manager": _to_clean_str(_row_val(row, idx_mgr)),
+                    "city": city_v,
+                    "gm": gm_v,
+                    "al": al_v,
+                    "cl": cl_v,
+                    "cluster": cluster_v,
+                    "cts_cohort": _to_clean_str(_row_val(row, idx_cohort)),
+                    "item_mrp_value": _to_clean_float(_row_val(row, idx_mrp)),
+                    "final_tracking_no": _to_clean_str(_row_val(row, idx_final_trk)),
+                    "dexter": _to_clean_str(_row_val(row, idx_dex)),
+                    "city_name_fk": _to_clean_str(_row_val(row, idx_city_fk)),
+                }
+
+        inserted = self._post_chunks("e2e_raw_data", _raw_iter(), conflict_cols=None)
+        if hierarchy:
+            self._post_chunks("dc_hierarchy", hierarchy.values(), conflict_cols="source_dc")
+        gc.collect()
+        return inserted
+
+    def record_ingest_run(
+        self,
+        report_date_iso: Any,
+        counts: Optional[Dict[str, Any]] = None,
+        gsheet_url: Optional[str] = None,
+        status: str = "done",
+    ) -> Dict[str, Any]:
+        """Upsert an ingestion run summary row into `e2e_ingest_runs`."""
+        self._require_configured()
+        iso_date = normalize_iso_date(report_date_iso)
+        if not iso_date:
+            raise ValueError(f"Invalid report_date_iso: {report_date_iso!r}")
+
+        counts = counts or {}
+
+        def _pick_count(*keys: str) -> Optional[int]:
+            for k in keys:
+                if k in counts and counts[k] is not None:
+                    return _to_clean_int(counts[k])
+            return None
+
+        payload = {
+            "report_date": iso_date,
+            "status": status,
+            "dc_view_rows": _pick_count("dc_view_rows", "dc_view", "d1_dc_view"),
+            "agent_view_rows": _pick_count("agent_view_rows", "agent_view", "d1_agent_view"),
+            "dexter_view_rows": _pick_count("dexter_view_rows", "dexter_view", "d1_dexter_view"),
+            "task_per_1k_rows": _pick_count("task_per_1k_rows", "task_per_1k", "e2e_task_per_1k"),
+            "dexter_task_per_1k_rows": _pick_count(
+                "dexter_task_per_1k_rows", "dexter_task_per_1k", "e2e_dexter_task_per_1k"
+            ),
+            "dexter_cat3_rows": _pick_count(
+                "dexter_cat3_rows", "dexter_category_3", "e2e_dexter_category_3", "dexter_cat3"
+            ),
+            "raw_data_rows": _pick_count("raw_data_rows", "raw_data", "e2e_raw_data"),
+            "gsheet_url": _to_clean_str(gsheet_url),
+        }
+        self._post_chunks("e2e_ingest_runs", [payload], conflict_cols="report_date")
+        return payload
+
+    def prune_expired_data(self, reference_date_iso: Any = None) -> Dict[str, Any]:
+        """
+        Delete records older than configured retention windows:
+        - e2e_raw_data: RAW_RETENTION_DAYS (default 10d)
+        - d1_agent_view: AGENT_RETENTION_DAYS (default 60d)
+        - summary tables + e2e_ingest_runs: SUMMARY_RETENTION_DAYS (default 60d)
+        """
+        self._require_configured()
+        if reference_date_iso is not None:
+            ref_iso = normalize_iso_date(reference_date_iso)
+            if not ref_iso:
+                raise ValueError(f"Invalid reference_date_iso: {reference_date_iso!r}")
+            ref_date = date.fromisoformat(ref_iso)
+        else:
+            ref_date = date.today()
+
+        raw_cutoff = (ref_date - timedelta(days=RAW_RETENTION_DAYS)).isoformat()
+        agent_cutoff = (ref_date - timedelta(days=AGENT_RETENTION_DAYS)).isoformat()
+        summary_cutoff = (ref_date - timedelta(days=SUMMARY_RETENTION_DAYS)).isoformat()
+
+        deleted: Dict[str, Optional[int]] = {}
+        deleted["e2e_raw_data"] = self._delete_where(
+            "e2e_raw_data", [("report_date", f"lt.{raw_cutoff}")]
+        )
+        deleted["d1_agent_view"] = self._delete_where(
+            "d1_agent_view", [("report_date", f"lt.{agent_cutoff}")]
+        )
+        for tbl in _SUMMARY_RETENTION_TABLES:
+            deleted[tbl] = self._delete_where(tbl, [("report_date", f"lt.{summary_cutoff}")])
+        deleted["fake_activations_audit"] = self._delete_where(
+            "fake_activations_audit", [("snapshot_date", f"lt.{summary_cutoff}")]
+        )
+
+        return {
+            "reference_date": ref_date.isoformat(),
+            "cutoffs": {
+                "raw": raw_cutoff,
+                "agent": agent_cutoff,
+                "summary": summary_cutoff,
+            },
+            "deleted": deleted,
+        }
+
+    # ------------------------------------------------------------------
+    # Query & Recovery Methods
+    # ------------------------------------------------------------------
+
+    def list_ingested_dates(self, limit: int = 60) -> List[Dict[str, Any]]:
+        """Return recent ingestion run rows ordered by report_date descending."""
+        if not self.is_configured():
+            return []
+        safe_limit = max(1, int(limit))
+        return self._paginated_get(
+            "e2e_ingest_runs",
+            params=[("select", "*")],
+            order="report_date.desc",
+            limit=safe_limit,
+            offset=0,
+        )
+
+    def _paginated_get(
+        self,
+        db_table: str,
+        params: List[Tuple[str, str]],
+        order: Optional[str] = None,
+        limit: int = 5000,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Fetch rows from PostgREST across multiple pages up to `limit`."""
+        target_limit = max(0, int(limit))
+        if target_limit == 0:
+            return []
+
+        results: List[Dict[str, Any]] = []
+        curr_offset = max(0, int(offset))
+
+        while len(results) < target_limit:
+            page_limit = min(_PAGE_SIZE, target_limit - len(results))
+            req_params = list(params)
+            if order:
+                req_params.append(("order", order))
+            req_params.append(("limit", str(page_limit)))
+            req_params.append(("offset", str(curr_offset)))
+
+            resp = self._request(
+                "GET",
+                f"/rest/v1/{db_table}",
+                params=req_params,
+                context=f"query {db_table}",
+            )
+            batch = resp.json()
+            if not isinstance(batch, list) or not batch:
+                break
+            results.extend(batch)
+            if len(batch) < page_limit:
+                break
+            curr_offset += len(batch)
+
+        return results
+
+    def _build_query_params(
+        self,
+        start_date: Any = None,
+        end_date: Any = None,
+        filters: Optional[Dict[str, Any]] = None,
+    ) -> List[Tuple[str, str]]:
+        params: List[Tuple[str, str]] = [("select", "*")]
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
+        if s_iso:
+            params.append(("report_date", f"gte.{s_iso}"))
+        if e_iso:
+            params.append(("report_date", f"lte.{e_iso}"))
+
+        if filters:
+            for col, val in filters.items():
+                if val is None or val == "":
+                    continue
+                if isinstance(val, (list, tuple, set)):
+                    clean_items = [str(v).strip() for v in val if v is not None and str(v).strip()]
+                    if clean_items:
+                        params.append((col, f"in.({','.join(clean_items)})"))
+                else:
+                    val_str = str(val).strip()
+                    if any(val_str.startswith(op) for op in _POSTGREST_OPS):
+                        params.append((col, val_str))
+                    else:
+                        params.append((col, f"eq.{val_str}"))
+        return params
+
+    def query_rows(
+        self,
+        table: str,
+        start_date: Any = None,
+        end_date: Any = None,
+        filters: Optional[Dict[str, Any]] = None,
+        order: Optional[str] = None,
+        limit: int = 5000,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Query rows from a Supabase table with date range, filters, ordering, and pagination."""
+        if not self.is_configured():
+            return []
+        try:
+            db_table, _ = _resolve_table_spec(table)
+        except ValueError:
+            db_table = table.strip()
+
+        params = self._build_query_params(start_date=start_date, end_date=end_date, filters=filters)
+        return self._paginated_get(
+            db_table,
+            params=params,
+            order=order,
+            limit=limit,
+            offset=offset,
+        )
+
+    def query_raw_search(
+        self,
+        start_date: Any = None,
+        end_date: Any = None,
+        tracking_no: Optional[str] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Search `e2e_raw_data` by tracking number (final/fwd/rev) and optional metadata filters."""
+        if not self.is_configured():
+            return []
+        params = self._build_query_params(start_date=start_date, end_date=end_date, filters=filters)
+        if tracking_no:
+            clean_trk = re.sub(r"[,()]", "", str(tracking_no).strip())
+            if clean_trk:
+                params.append(
+                    (
+                        "or",
+                        f"(final_tracking_no.ilike.*{clean_trk}*,"
+                        f"fwd_tracking_no.ilike.*{clean_trk}*,"
+                        f"rev_tracking_no.ilike.*{clean_trk}*)",
+                    )
+                )
+        return self._paginated_get(
+            "e2e_raw_data",
+            params=params,
+            order="report_date.desc,id.desc",
+            limit=limit,
+            offset=offset,
+        )
+
+    def get_l4d_baseline_from_db(self, days: int = 15) -> Dict[str, Any]:
+        """
+        Fetch the L4D baseline via `get_l4d_baseline(p_days)` RPC, falling back
+        cleanly to PostgREST pagination over `d1_agent_view` if the RPC is unavailable.
+
+        Returns the exact 7-column structure matching `l4d_baseline_generator.py`:
+        [casperId, agentName, sourceDC, miniDC, lastActiveDate, prevActiveDate, activeDatesCSV]
+        """
+        self._require_configured()
+        target_days = max(1, int(days or 15))
+
+        try:
+            resp = self._request(
+                "POST",
+                "/rest/v1/rpc/get_l4d_baseline",
+                json_body={"p_days": target_days},
+                context="rpc get_l4d_baseline",
+            )
+            rpc_rows = resp.json()
+            if isinstance(rpc_rows, list):
+                rows: List[List[str]] = []
+                dates_processed: Set[str] = set()
+                for item in rpc_rows:
+                    active_csv = str(item.get("active_dates_csv") or "")
+                    for d_str in active_csv.split(","):
+                        d_clean = d_str.strip()
+                        if d_clean:
+                            dates_processed.add(d_clean)
+                    rows.append(
+                        [
+                            str(item.get("casper_id") or ""),
+                            str(item.get("agent_name") or ""),
+                            str(item.get("source_dc") or ""),
+                            str(item.get("mini_dc") or ""),
+                            str(item.get("last_active_date") or ""),
+                            str(item.get("prev_active_date") or ""),
+                            active_csv,
+                        ]
+                    )
+                return {
+                    "success": True,
+                    "total_agents": len(rows),
+                    "dates_processed": sorted(dates_processed, reverse=True),
+                    "rows": rows,
+                }
+        except Exception as exc:
+            log.warning(f"RPC get_l4d_baseline failed, falling back to PostgREST query: {exc}")
+
+        return self._compute_l4d_baseline_fallback(target_days)
+
+    def _compute_l4d_baseline_fallback(self, days: int) -> Dict[str, Any]:
+        """Paginated PostgREST fallback matching `l4d_baseline_generator.py` semantics."""
+        dates_seen: Set[str] = set()
+        agents: Dict[str, Dict[str, Any]] = {}
+        offset = 0
+
+        while True:
+            resp = self._request(
+                "GET",
+                "/rest/v1/d1_agent_view",
+                params=[
+                    ("select", "report_date,casper_fhr_id,agent_name,source_dc,dc"),
+                    ("order", "report_date.desc,id.asc"),
+                    ("limit", str(_PAGE_SIZE)),
+                    ("offset", str(offset)),
+                ],
+                context="fallback query d1_agent_view",
+            )
+            batch = resp.json()
+            if not isinstance(batch, list) or not batch:
+                break
+
+            reached_limit = False
+            for item in batch:
+                norm_date = normalize_iso_date(item.get("report_date"))
+                if not norm_date:
+                    continue
+                if norm_date not in dates_seen:
+                    if len(dates_seen) >= days:
+                        reached_limit = True
+                        break
+                    dates_seen.add(norm_date)
+
+                casper_id = _normalize_casper_id(item.get("casper_fhr_id"))
+                if not casper_id or casper_id in ("N/A", "0"):
+                    continue
+
+                agent_name = _to_clean_str(item.get("agent_name")) or ""
+                raw_src = _to_clean_str(item.get("source_dc")) or ""
+                source_dc = normalize_dc_code(raw_src) if raw_src else ""
+                raw_dc = _to_clean_str(item.get("dc")) or ""
+                mini_dc = raw_dc.upper() if raw_dc else (raw_src.upper() or source_dc)
+
+                entry = agents.get(casper_id)
+                if entry is None:
+                    agents[casper_id] = {
+                        "dates": {norm_date},
+                        "latest_date": norm_date,
+                        "agent_name": agent_name,
+                        "source_dc": source_dc,
+                        "mini_dc": mini_dc,
+                    }
+                else:
+                    entry["dates"].add(norm_date)
+                    if norm_date > entry["latest_date"]:
+                        entry["latest_date"] = norm_date
+                        entry["agent_name"] = agent_name
+                        entry["source_dc"] = source_dc
+                        entry["mini_dc"] = mini_dc
+                    elif norm_date == entry["latest_date"]:
+                        if agent_name:
+                            entry["agent_name"] = agent_name
+                        if source_dc:
+                            entry["source_dc"] = source_dc
+                        if mini_dc:
+                            entry["mini_dc"] = mini_dc
+
+            if reached_limit or len(batch) < _PAGE_SIZE:
+                break
+            offset += len(batch)
+
+        rows: List[List[str]] = []
+        for casper_id, entry in agents.items():
+            sorted_dates = sorted(entry["dates"], reverse=True)
+            last_active = sorted_dates[0]
+            prev_active = sorted_dates[1] if len(sorted_dates) > 1 else ""
+            rows.append(
+                [
+                    casper_id,
+                    entry["agent_name"],
+                    entry["source_dc"],
+                    entry["mini_dc"],
+                    last_active,
+                    prev_active,
+                    ",".join(sorted_dates),
+                ]
+            )
+
+        rows.sort(key=lambda r: (r[4], r[0]), reverse=False)
+        rows.sort(key=lambda r: r[4], reverse=True)
+
+        return {
+            "success": True,
+            "total_agents": len(rows),
+            "dates_processed": sorted(dates_seen, reverse=True),
+            "rows": rows,
+        }
+
+    def recover_date_payload(
+        self,
+        report_date_iso: Any,
+        tables_dict: Dict[str, Any],
+        gsheet_url: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Re-ingest archived GSheet / JSON table payloads for a given date into Supabase.
+        Accepts DataFrames, list[dict], 2D header+rows matrices, or {headers, rows}.
+        """
+        self._require_configured()
+        iso_date = normalize_iso_date(report_date_iso)
+        if not iso_date:
+            raise ValueError(f"Invalid report_date_iso: {report_date_iso!r}")
+        if not tables_dict:
+            raise ValueError("tables_dict must not be empty")
+
+        counts: Dict[str, int] = {}
+        for table_key, payload in tables_dict.items():
+            df = _coerce_to_dataframe(payload)
+            db_table, _ = _resolve_table_spec(table_key)
+            counts[db_table] = self.persist_table(table_key, df, iso_date)
+
+        self.record_ingest_run(iso_date, counts=counts, gsheet_url=gsheet_url)
+        return {
+            "success": True,
+            "report_date": iso_date,
+            "counts": counts,
+        }
+
+    # ------------------------------------------------------------------
+    # DC Mapping & Fake Activations Audit
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _format_in_filter(values: Sequence[str]) -> str:
+        formatted = []
+        for val in values:
+            if re.search(r'[,\s()"\\]', val):
+                escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+                formatted.append(f'"{escaped}"')
+            else:
+                formatted.append(val)
+        return f"in.({','.join(formatted)})"
+
+    @staticmethod
+    def _coerce_rows_df(payload: Any) -> pd.DataFrame:
+        if payload is None:
+            return pd.DataFrame()
+        if not isinstance(payload, (pd.DataFrame, dict, list)):
+            payload = list(payload)
+        return _coerce_to_dataframe(payload)
+
+    def _delete_stale_keys(
+        self, table: str, key_col: str, synced_keys: Set[str]
+    ) -> int:
+        keep_upper = {k.upper() for k in synced_keys if k}
+        existing_rows = self._paginated_get(
+            table,
+            params=[("select", key_col)],
+            order=f"{key_col}.asc",
+            limit=100000,
+            offset=0,
+        )
+        stale_keys: List[str] = []
+        for item in existing_rows:
+            raw_existing = _to_clean_str(item.get(key_col))
+            if raw_existing and raw_existing.upper() not in keep_upper:
+                stale_keys.append(raw_existing)
+
+        deleted = 0
+        for i in range(0, len(stale_keys), 200):
+            chunk = stale_keys[i : i + 200]
+            del_count = self._delete_where(
+                table, [(key_col, self._format_in_filter(chunk))]
+            )
+            deleted += del_count if del_count is not None else len(chunk)
+        return deleted
+
+    def refresh_l4d_agent_cache(self, days: int = 15) -> Dict[str, Any]:
+        """
+        Compute the `days`-day L4D baseline from `d1_agent_view` and upsert all
+        rows into `l4d_agent_cache`, deleting any stale `casper_id`s not in the
+        refreshed set.
+        """
+        self._require_configured()
+        target_days = max(1, int(days or 15))
+        baseline = self.get_l4d_baseline_from_db(days=target_days)
+        rows = baseline.get("rows") or []
+        dates_processed = baseline.get("dates_processed") or []
+        latest_d1_date = str(dates_processed[0]) if dates_processed else ""
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        dedup: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) < 7:
+                continue
+            casper_id = _normalize_casper_id(row[0])
+            last_active = str(row[4] or "").strip()
+            active_csv = str(row[6] or "").strip()
+            if not casper_id or not last_active or not active_csv:
+                continue
+            dedup[casper_id] = {
+                "casper_id": casper_id,
+                "agent_name": str(row[1] or ""),
+                "source_dc": str(row[2] or ""),
+                "mini_dc": str(row[3] or ""),
+                "last_active_date": last_active,
+                "prev_active_date": str(row[5] or ""),
+                "active_dates_csv": active_csv,
+                "latest_d1_date": latest_d1_date or last_active,
+                "window_days": target_days,
+                "updated_at": now_iso,
+            }
+
+        records = list(dedup.values())
+        upserted = (
+            self._post_chunks("l4d_agent_cache", records, conflict_cols="casper_id")
+            if records
+            else 0
+        )
+        deleted = self._delete_stale_keys(
+            "l4d_agent_cache", "casper_id", set(dedup.keys())
+        )
+
+        return {
+            "success": True,
+            "total_agents": len(rows),
+            "upserted": upserted,
+            "deleted": deleted,
+            "latest_d1_date": latest_d1_date,
+            "window_days": target_days,
+            "dates_processed": [latest_d1_date] if latest_d1_date else [],
+            "rows": rows,
+        }
+
+    def get_l4d_agent_cache(self, days: int = 15) -> Dict[str, Any]:
+        """
+        Read materialized baseline rows from `l4d_agent_cache` for `window_days == days`.
+        Falls back to `refresh_l4d_agent_cache(days=days)` when empty or mismatched.
+        """
+        self._require_configured()
+        target_days = max(1, int(days or 15))
+        cached_rows = self._paginated_get(
+            "l4d_agent_cache",
+            params=[("select", "*")],
+            order="last_active_date.desc,casper_id.asc",
+            limit=100000,
+            offset=0,
+        )
+        if not cached_rows or any(
+            _to_clean_int(r.get("window_days")) != target_days for r in cached_rows
+        ):
+            refreshed = self.refresh_l4d_agent_cache(days=target_days)
+            return {
+                "success": True,
+                "total_agents": refreshed["total_agents"],
+                "dates_processed": refreshed["dates_processed"],
+                "rows": refreshed["rows"],
+            }
+
+        rows: List[List[str]] = []
+        latest_d1_date = ""
+        for item in cached_rows:
+            item_latest = str(item.get("latest_d1_date") or "").strip()
+            if item_latest and item_latest > latest_d1_date:
+                latest_d1_date = item_latest
+            rows.append(
+                [
+                    str(item.get("casper_id") or ""),
+                    str(item.get("agent_name") or ""),
+                    str(item.get("source_dc") or ""),
+                    str(item.get("mini_dc") or ""),
+                    str(item.get("last_active_date") or ""),
+                    str(item.get("prev_active_date") or ""),
+                    str(item.get("active_dates_csv") or ""),
+                ]
+            )
+
+        return {
+            "success": True,
+            "total_agents": len(rows),
+            "dates_processed": [latest_d1_date] if latest_d1_date else [],
+            "rows": rows,
+        }
+
+    def sync_dc_mapping(self, rows: Any, replace_all: bool = False) -> Dict[str, int]:
+        """
+        Upsert normalized `(dc_code, source_dc, mensa_al, mensa_cl, zone)` records
+        into `dc_mapping`. When `replace_all=True`, stale `dc_code`s missing from the
+        synced set are deleted so deletions in the 'MAPPING' sheet mirror cleanly.
+        """
+        self._require_configured()
+        df = self._coerce_rows_df(rows)
+        if df.empty:
+            return {"upserted": 0, "deleted": 0}
+
+        cmap = _build_col_index_map(df.columns)
+        idx_dc = _find_col_idx(cmap, "dc_code", "DC Code", "dc", "DC", "mini_dc", "Mini DC", "Dexter")
+        idx_src = _find_col_idx(cmap, "source_dc", "Source DC", "Source_DC", "SourceDC")
+        idx_al = _find_col_idx(cmap, "mensa_al", "Mensa AL", "al", "AL")
+        idx_cl = _find_col_idx(cmap, "mensa_cl", "Mensa CL", "cl", "CL")
+        idx_zone = _find_col_idx(cmap, "zone", "Zone", "region", "Region")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        dedup: Dict[str, Dict[str, Any]] = {}
+        for row in df.itertuples(index=False, name=None):
+            raw_dc = _to_clean_str(_row_val(row, idx_dc))
+            if not raw_dc:
+                continue
+            dc_code = raw_dc.upper()
+
+            raw_src = _to_clean_str(_row_val(row, idx_src))
+            source_dc = normalize_dc_code(raw_src) if raw_src else ""
+            if not source_dc:
+                continue
+
+            dedup[dc_code] = {
+                "dc_code": dc_code,
+                "source_dc": source_dc,
+                "mensa_al": _to_clean_str(_row_val(row, idx_al)) or "Unassigned",
+                "mensa_cl": _to_clean_str(_row_val(row, idx_cl)) or "Unassigned",
+                "zone": _to_clean_str(_row_val(row, idx_zone)) or "Unassigned",
+                "updated_at": now_iso,
+            }
+
+        records = list(dedup.values())
+        if not records:
+            return {"upserted": 0, "deleted": 0}
+
+        upserted = self._post_chunks("dc_mapping", records, conflict_cols="dc_code")
+        deleted = 0
+
+        if replace_all:
+            deleted = self._delete_stale_keys("dc_mapping", "dc_code", set(dedup.keys()))
+
+        return {"upserted": upserted, "deleted": deleted}
+
+    def get_dc_mapping(self) -> List[Dict[str, Any]]:
+        """Return all `dc_mapping` rows ordered by `source_dc, dc_code`."""
+        if not self.is_configured():
+            return []
+        return self._paginated_get(
+            "dc_mapping",
+            params=[("select", "*")],
+            order="source_dc.asc,dc_code.asc",
+            limit=100000,
+            offset=0,
+        )
+
+    def save_fake_activations_audit(
+        self,
+        snapshot_date_iso: Any,
+        agents: Any,
+        saved_at: Optional[str] = None,
+    ) -> int:
+        """
+        Delete prior `fake_activations_audit` rows for `snapshot_date_iso` and
+        batch-insert normalized audit records.
+        """
+        self._require_configured()
+        iso_date = normalize_iso_date(snapshot_date_iso)
+        if not iso_date:
+            raise ValueError(f"Invalid snapshot_date_iso: {snapshot_date_iso!r}")
+
+        self._delete_where("fake_activations_audit", [("snapshot_date", f"eq.{iso_date}")])
+
+        df = self._coerce_rows_df(agents)
+        if df.empty:
+            return 0
+
+        cmap = _build_col_index_map(df.columns)
+        idx_casper = _find_col_idx(
+            cmap, "casper_id", "casperId", "casper_fhr_id", "CasperFHRID", "CasperID", "fhr_id"
+        )
+        idx_name = _find_col_idx(cmap, "agent_name", "agentName", "AgentName", "Agent Name", "name")
+        idx_src_dc = _find_col_idx(cmap, "source_dc", "sourceDC", "Source_DC", "Source DC")
+        idx_mini_dc = _find_col_idx(cmap, "mini_dc", "miniDC", "Mini_DC", "dc", "DC")
+        idx_al = _find_col_idx(cmap, "mensa_al", "mensaAL", "Mensa_AL", "al", "AL")
+        idx_cl = _find_col_idx(cmap, "mensa_cl", "mensaCL", "Mensa_CL", "cl", "CL")
+        idx_zone = _find_col_idx(cmap, "zone", "Zone", "region", "Region")
+        idx_last = _find_col_idx(cmap, "last_active_date", "lastActiveDate", "Last Active Date")
+        idx_prev = _find_col_idx(cmap, "prev_active_date", "prevActiveDate", "Prev Active Date")
+        idx_range = _find_col_idx(cmap, "inactive_range", "inactiveRange", "Inactive Range")
+        idx_idle = _find_col_idx(cmap, "idle_days", "idleDays", "Idle Days")
+        idx_cat_code = _find_col_idx(cmap, "cat_code", "catCode", "category_code", "cat")
+        idx_cat_label = _find_col_idx(cmap, "cat_label", "catLabel", "category_label", "category")
+        idx_saved = _find_col_idx(cmap, "saved_at", "savedAt")
+
+        default_saved_at = _to_clean_str(saved_at) or datetime.now(timezone.utc).isoformat()
+        dedup: Dict[str, Dict[str, Any]] = {}
+
+        for row in df.itertuples(index=False, name=None):
+            casper_id = _normalize_casper_id(_row_val(row, idx_casper))
+            if not casper_id:
+                continue
+
+            raw_src = _to_clean_str(_row_val(row, idx_src_dc))
+            source_dc = (
+                normalize_dc_code(raw_src)
+                if raw_src and raw_src.lower() != "unassigned"
+                else raw_src
+            )
+
+            raw_mini = _to_clean_str(_row_val(row, idx_mini_dc))
+            mini_dc = (
+                raw_mini.upper()
+                if raw_mini and raw_mini.lower() != "unassigned"
+                else raw_mini
+            )
+
+            raw_last = _row_val(row, idx_last)
+            raw_prev = _row_val(row, idx_prev)
+            idle_val = _to_clean_int(_row_val(row, idx_idle))
+            cat_code = _to_clean_str(_row_val(row, idx_cat_code)) or "UNKNOWN"
+            cat_label = _to_clean_str(_row_val(row, idx_cat_label)) or cat_code
+
+            dedup[casper_id] = {
+                "snapshot_date": iso_date,
+                "casper_id": casper_id,
+                "agent_name": _to_clean_str(_row_val(row, idx_name)),
+                "source_dc": source_dc,
+                "mini_dc": mini_dc,
+                "mensa_al": _to_clean_str(_row_val(row, idx_al)),
+                "mensa_cl": _to_clean_str(_row_val(row, idx_cl)),
+                "zone": _to_clean_str(_row_val(row, idx_zone)),
+                "last_active_date": normalize_iso_date(raw_last) or _to_clean_str(raw_last),
+                "prev_active_date": normalize_iso_date(raw_prev) or _to_clean_str(raw_prev),
+                "inactive_range": _to_clean_str(_row_val(row, idx_range)),
+                "idle_days": idle_val if idle_val is not None else 0,
+                "cat_code": cat_code,
+                "cat_label": cat_label,
+                "saved_at": _to_clean_str(_row_val(row, idx_saved)) or default_saved_at,
+            }
+
+        records = list(dedup.values())
+        if not records:
+            return 0
+        return self._post_chunks("fake_activations_audit", records, conflict_cols=None)
+
+    def get_fake_activations_audit(self, snapshot_date_iso: Any = None) -> Dict[str, Any]:
+        """
+        Return `fake_activations_audit` snapshot rows for `snapshot_date_iso`,
+        or the latest stored `snapshot_date` when `snapshot_date_iso` is None.
+        """
+        if not self.is_configured():
+            return {"success": False, "snapshot_date": None, "count": 0, "rows": []}
+
+        if snapshot_date_iso is not None:
+            target_date = normalize_iso_date(snapshot_date_iso)
+            if not target_date:
+                raise ValueError(f"Invalid snapshot_date_iso: {snapshot_date_iso!r}")
+        else:
+            resp = self._request(
+                "GET",
+                "/rest/v1/fake_activations_audit",
+                params=[
+                    ("select", "snapshot_date"),
+                    ("order", "snapshot_date.desc"),
+                    ("limit", "1"),
+                ],
+                context="get latest fake_activations_audit date",
+            )
+            latest = resp.json()
+            if not isinstance(latest, list) or not latest:
+                return {"success": True, "snapshot_date": None, "count": 0, "rows": []}
+            target_date = normalize_iso_date(latest[0].get("snapshot_date"))
+            if not target_date:
+                return {"success": True, "snapshot_date": None, "count": 0, "rows": []}
+
+        rows = self._paginated_get(
+            "fake_activations_audit",
+            params=[
+                ("select", "*"),
+                ("snapshot_date", f"eq.{target_date}"),
+            ],
+            order="idle_days.desc,casper_id.asc",
+            limit=100000,
+            offset=0,
+        )
+        return {
+            "success": True,
+            "snapshot_date": target_date,
+            "count": len(rows),
+            "rows": rows,
+        }
+
+    # ------------------------------------------------------------------
+    # E2E Escalation Analytics & GSheet Backfill
+    # ------------------------------------------------------------------
+
+    def update_ingest_gsheet_url(self, report_date_iso: Any, gsheet_url: str) -> Dict[str, Any]:
+        """Patch `gsheet_url` on `e2e_ingest_runs` for `report_date_iso`."""
+        self._require_configured()
+        iso_date = normalize_iso_date(report_date_iso)
+        if not iso_date:
+            raise ValueError(f"Invalid report_date_iso: {report_date_iso!r}")
+
+        clean_url = _to_clean_str(gsheet_url)
+        resp = self._request(
+            "PATCH",
+            "/rest/v1/e2e_ingest_runs",
+            params=[("report_date", f"eq.{iso_date}")],
+            json_body={"gsheet_url": clean_url},
+            extra_headers={"Prefer": "return=representation"},
+            context="update ingest gsheet_url",
+        )
+        rows = resp.json() if resp.text else []
+        if not isinstance(rows, list):
+            rows = []
+        return {
+            "success": True,
+            "report_date": iso_date,
+            "gsheet_url": clean_url,
+            "updated": len(rows),
+            "rows": rows,
+        }
+
+    def get_e2e_filters(
+        self,
+        start_date: Any = None,
+        end_date: Any = None,
+    ) -> Dict[str, List[str]]:
+        """
+        Return sorted unique filter options (`regions`, `als`, `cls`, `source_dcs`,
+        `dexters`, `categories`, `data_statuses`) across `e2e_dexter_task_per_1k`
+        and `e2e_dexter_category_3`.
+        """
+        empty: Dict[str, List[str]] = {
+            "regions": [],
+            "als": [],
+            "cls": [],
+            "source_dcs": [],
+            "dexters": [],
+            "categories": [],
+            "data_statuses": [],
+        }
+        if not self.is_configured():
+            return empty
+
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
+
+        def _date_params(select_cols: str) -> List[Tuple[str, str]]:
+            params: List[Tuple[str, str]] = [("select", select_cols)]
+            if s_iso:
+                params.append(("report_date", f"gte.{s_iso}"))
+            if e_iso:
+                params.append(("report_date", f"lte.{e_iso}"))
+            return params
+
+        dexter_rows = self._paginated_get(
+            "e2e_dexter_task_per_1k",
+            params=_date_params("region,al,cl,source_dc,dexter,data_status"),
+            limit=100000,
+            offset=0,
+        )
+        cat3_rows = self._paginated_get(
+            "e2e_dexter_category_3",
+            params=_date_params("region,al,cl,source_dc,dexter,category_3"),
+            limit=100000,
+            offset=0,
+        )
+
+        sets: Dict[str, Set[str]] = {k: set() for k in empty}
+
+        def _collect(rows: List[Dict[str, Any]], col_map: Tuple[Tuple[str, str], ...]) -> None:
+            for r in rows:
+                for src_col, out_key in col_map:
+                    val = _to_clean_str(r.get(src_col))
+                    if val:
+                        sets[out_key].add(val)
+
+        _collect(
+            dexter_rows,
+            (
+                ("region", "regions"),
+                ("al", "als"),
+                ("cl", "cls"),
+                ("source_dc", "source_dcs"),
+                ("dexter", "dexters"),
+                ("data_status", "data_statuses"),
+            ),
+        )
+        _collect(
+            cat3_rows,
+            (
+                ("region", "regions"),
+                ("al", "als"),
+                ("cl", "cls"),
+                ("source_dc", "source_dcs"),
+                ("dexter", "dexters"),
+                ("category_3", "categories"),
+            ),
+        )
+
+        return {k: sorted(v) for k, v in sets.items()}
+
+    def get_escalation_summary(
+        self,
+        start_date: Any = None,
+        end_date: Any = None,
+        filters: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Aggregate `e2e_task_per_1k`, `e2e_dexter_task_per_1k`, and
+        `e2e_dexter_category_3` over the requested date range and filters into
+        `summary` KPIs, `by_region`, `by_source_dc`, `by_dexter`,
+        `by_category_3`, and `daily_trend`.
+        """
+        empty_summary = {
+            "total_ofd": 0,
+            "total_forward_task": 0,
+            "fwd_task_per_1k": 0.0,
+            "total_ofp": 0,
+            "total_reverse_task": 0,
+            "rev_task_per_1k": 0.0,
+            "total_tasks": 0,
+            "total_cat3_tasks": 0,
+            "unique_source_dcs": 0,
+            "unique_dexters": 0,
+            "dates_count": 0,
+            "start_date": None,
+            "end_date": None,
+        }
+        if not self.is_configured():
+            return {
+                "success": False,
+                "summary": empty_summary,
+                "by_region": [],
+                "by_source_dc": [],
+                "by_dexter": [],
+                "by_category_3": [],
+                "daily_trend": [],
+            }
+
+        clean_filters: Dict[str, Any] = {}
+        for k, v in (filters or {}).items():
+            if v is None:
+                continue
+            if isinstance(v, (list, tuple, set)):
+                cleaned = [str(item).strip() for item in v if item is not None and str(item).strip()]
+                if cleaned:
+                    clean_filters[k] = cleaned
+            else:
+                s = str(v).strip()
+                if s:
+                    clean_filters[k] = s
+
+        dexter_filter_keys = ("region", "city", "al", "cl", "source_dc", "dexter", "data_status")
+        cat3_filter_keys = ("region", "city", "al", "cl", "source_dc", "dexter", "category_3")
+        dexter_filters = {k: clean_filters[k] for k in dexter_filter_keys if k in clean_filters}
+        cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
+        task1k_filters = {"source_dc": clean_filters["source_dc"]} if "source_dc" in clean_filters else None
+
+        dexter_rows = self._paginated_get(
+            "e2e_dexter_task_per_1k",
+            params=self._build_query_params(
+                start_date=start_date, end_date=end_date, filters=dexter_filters or None
+            ),
+            order="report_date.asc,dexter.asc",
+            limit=100000,
+            offset=0,
+        )
+        cat3_rows = self._paginated_get(
+            "e2e_dexter_category_3",
+            params=self._build_query_params(
+                start_date=start_date, end_date=end_date, filters=cat3_filters or None
+            ),
+            order="report_date.asc,dexter.asc",
+            limit=100000,
+            offset=0,
+        )
+
+        # Cross-filter dexter_rows <-> cat3_rows when category_3 or data_status is applied
+        if "category_3" in clean_filters:
+            cat_pairs = {
+                (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
+                for r in cat3_rows
+            }
+            dexter_rows = [
+                r
+                for r in dexter_rows
+                if (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
+                in cat_pairs
+            ]
+        if "data_status" in clean_filters:
+            dex_pairs = {
+                (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
+                for r in dexter_rows
+            }
+            cat3_rows = [
+                r
+                for r in cat3_rows
+                if (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
+                in dex_pairs
+            ]
+
+        has_sub_dc_filter = any(
+            k in clean_filters
+            for k in ("region", "city", "al", "cl", "dexter", "data_status", "category_3")
+        )
+        task_1k_rows: List[Dict[str, Any]] = []
+        if not has_sub_dc_filter:
+            task_1k_rows = self._paginated_get(
+                "e2e_task_per_1k",
+                params=self._build_query_params(
+                    start_date=start_date, end_date=end_date, filters=task1k_filters
+                ),
+                order="report_date.asc,source_dc.asc",
+                limit=100000,
+                offset=0,
+            )
+
+        def _rate_1k(tasks: int, vol: int) -> float:
+            return round((tasks / vol) * 1000.0, 2) if vol > 0 else 0.0
+
+        use_task_1k = (not has_sub_dc_filter) and len(task_1k_rows) > 0
+        kpi_source_rows = task_1k_rows if use_task_1k else dexter_rows
+
+        # Metadata lookup per source_dc from dexter_rows/cat3_rows for enrichment
+        dc_meta: Dict[str, Dict[str, str]] = {}
+        for r in dexter_rows or cat3_rows:
+            src_dc = _to_clean_str(r.get("source_dc"))
+            if not src_dc:
+                continue
+            entry = dc_meta.setdefault(src_dc, {"region": "", "al": "", "cl": ""})
+            for fld in ("region", "al", "cl"):
+                if not entry[fld]:
+                    entry[fld] = _to_clean_str(r.get(fld)) or ""
+
+        # 1. Summary KPIs
+        total_ofd = 0
+        total_fwd = 0
+        total_ofp = 0
+        total_rev = 0
+        dates_seen: Set[str] = set()
+        dcs_seen: Set[str] = set()
+
+        for r in kpi_source_rows:
+            total_ofd += _to_clean_int(r.get("ofd")) or 0
+            total_fwd += _to_clean_int(r.get("forward_task")) or 0
+            total_ofp += _to_clean_int(r.get("ofp")) or 0
+            total_rev += _to_clean_int(r.get("reverse_task")) or 0
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if d_iso:
+                dates_seen.add(d_iso)
+            src_dc = _to_clean_str(r.get("source_dc"))
+            if src_dc:
+                dcs_seen.add(src_dc)
+
+        dexters_seen = {
+            _to_clean_str(r.get("dexter"))
+            for r in dexter_rows
+            if _to_clean_str(r.get("dexter"))
+        }
+        total_cat3_tasks = 0
+        for r in cat3_rows:
+            total_cat3_tasks += _to_clean_int(r.get("task_count")) or 0
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if d_iso:
+                dates_seen.add(d_iso)
+
+        sorted_dates = sorted(dates_seen)
+        summary = {
+            "total_ofd": total_ofd,
+            "total_forward_task": total_fwd,
+            "fwd_task_per_1k": _rate_1k(total_fwd, total_ofd),
+            "total_ofp": total_ofp,
+            "total_reverse_task": total_rev,
+            "rev_task_per_1k": _rate_1k(total_rev, total_ofp),
+            "total_tasks": total_fwd + total_rev,
+            "total_cat3_tasks": total_cat3_tasks,
+            "unique_source_dcs": len(dcs_seen),
+            "unique_dexters": len(dexters_seen),
+            "dates_count": len(sorted_dates),
+            "start_date": sorted_dates[0] if sorted_dates else None,
+            "end_date": sorted_dates[-1] if sorted_dates else None,
+        }
+
+        # 2. by_region (from dexter_rows)
+        reg_buckets: Dict[str, Dict[str, Any]] = {}
+        for r in dexter_rows:
+            reg = _to_clean_str(r.get("region")) or "Unassigned"
+            b = reg_buckets.setdefault(
+                reg,
+                {
+                    "region": reg,
+                    "ofd": 0,
+                    "forward_task": 0,
+                    "ofp": 0,
+                    "reverse_task": 0,
+                    "_dexters": set(),
+                    "_dcs": set(),
+                },
+            )
+            b["ofd"] += _to_clean_int(r.get("ofd")) or 0
+            b["forward_task"] += _to_clean_int(r.get("forward_task")) or 0
+            b["ofp"] += _to_clean_int(r.get("ofp")) or 0
+            b["reverse_task"] += _to_clean_int(r.get("reverse_task")) or 0
+            if _to_clean_str(r.get("dexter")):
+                b["_dexters"].add(_to_clean_str(r.get("dexter")))
+            if _to_clean_str(r.get("source_dc")):
+                b["_dcs"].add(_to_clean_str(r.get("source_dc")))
+
+        by_region = []
+        for b in reg_buckets.values():
+            tot = b["forward_task"] + b["reverse_task"]
+            by_region.append(
+                {
+                    "region": b["region"],
+                    "ofd": b["ofd"],
+                    "forward_task": b["forward_task"],
+                    "fwd_task_per_1k": _rate_1k(b["forward_task"], b["ofd"]),
+                    "ofp": b["ofp"],
+                    "reverse_task": b["reverse_task"],
+                    "rev_task_per_1k": _rate_1k(b["reverse_task"], b["ofp"]),
+                    "total_tasks": tot,
+                    "dexter_count": len(b["_dexters"]),
+                    "source_dc_count": len(b["_dcs"]),
+                }
+            )
+        by_region.sort(key=lambda x: (-x["total_tasks"], x["region"]))
+
+        # 3. by_source_dc
+        dc_buckets: Dict[str, Dict[str, Any]] = {}
+        for r in kpi_source_rows:
+            src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
+            meta = dc_meta.get(src_dc, {})
+            b = dc_buckets.setdefault(
+                src_dc,
+                {
+                    "source_dc": src_dc,
+                    "region": _to_clean_str(r.get("region")) or meta.get("region") or "",
+                    "al": _to_clean_str(r.get("al")) or meta.get("al") or "",
+                    "cl": _to_clean_str(r.get("cl")) or meta.get("cl") or "",
+                    "ofd": 0,
+                    "forward_task": 0,
+                    "ofp": 0,
+                    "reverse_task": 0,
+                },
+            )
+            b["ofd"] += _to_clean_int(r.get("ofd")) or 0
+            b["forward_task"] += _to_clean_int(r.get("forward_task")) or 0
+            b["ofp"] += _to_clean_int(r.get("ofp")) or 0
+            b["reverse_task"] += _to_clean_int(r.get("reverse_task")) or 0
+
+        by_source_dc = []
+        for b in dc_buckets.values():
+            tot = b["forward_task"] + b["reverse_task"]
+            by_source_dc.append(
+                {
+                    **b,
+                    "fwd_task_per_1k": _rate_1k(b["forward_task"], b["ofd"]),
+                    "rev_task_per_1k": _rate_1k(b["reverse_task"], b["ofp"]),
+                    "total_tasks": tot,
+                }
+            )
+        by_source_dc.sort(key=lambda x: (-x["total_tasks"], x["source_dc"]))
+
+        # 4. by_dexter
+        dex_buckets: Dict[str, Dict[str, Any]] = {}
+        for r in dexter_rows:
+            dex = _to_clean_str(r.get("dexter"))
+            if not dex:
+                continue
+            b = dex_buckets.setdefault(
+                dex,
+                {
+                    "dexter": dex,
+                    "source_dc": _to_clean_str(r.get("source_dc")) or "",
+                    "region": _to_clean_str(r.get("region")) or "",
+                    "city": _to_clean_str(r.get("city")) or "",
+                    "al": _to_clean_str(r.get("al")) or "",
+                    "cl": _to_clean_str(r.get("cl")) or "",
+                    "data_status": _to_clean_str(r.get("data_status")) or "",
+                    "ofd": 0,
+                    "forward_task": 0,
+                    "ofp": 0,
+                    "reverse_task": 0,
+                },
+            )
+            for fld in ("source_dc", "region", "city", "al", "cl", "data_status"):
+                if not b[fld] and _to_clean_str(r.get(fld)):
+                    b[fld] = _to_clean_str(r.get(fld)) or ""
+            b["ofd"] += _to_clean_int(r.get("ofd")) or 0
+            b["forward_task"] += _to_clean_int(r.get("forward_task")) or 0
+            b["ofp"] += _to_clean_int(r.get("ofp")) or 0
+            b["reverse_task"] += _to_clean_int(r.get("reverse_task")) or 0
+
+        by_dexter = []
+        for b in dex_buckets.values():
+            tot = b["forward_task"] + b["reverse_task"]
+            by_dexter.append(
+                {
+                    **b,
+                    "fwd_task_per_1k": _rate_1k(b["forward_task"], b["ofd"]),
+                    "rev_task_per_1k": _rate_1k(b["reverse_task"], b["ofp"]),
+                    "total_tasks": tot,
+                }
+            )
+        by_dexter.sort(key=lambda x: (-x["total_tasks"], x["dexter"]))
+
+        # 5. by_category_3
+        cat_buckets: Dict[str, Dict[str, Any]] = {}
+        for r in cat3_rows:
+            cat3 = _to_clean_str(r.get("category_3"))
+            if not cat3:
+                continue
+            b = cat_buckets.setdefault(
+                cat3,
+                {"category_3": cat3, "task_count": 0, "_dexters": set()},
+            )
+            b["task_count"] += _to_clean_int(r.get("task_count")) or 0
+            if _to_clean_str(r.get("dexter")):
+                b["_dexters"].add(_to_clean_str(r.get("dexter")))
+
+        by_category_3 = []
+        for b in cat_buckets.values():
+            share = round((b["task_count"] / total_cat3_tasks) * 100.0, 2) if total_cat3_tasks > 0 else 0.0
+            by_category_3.append(
+                {
+                    "category_3": b["category_3"],
+                    "task_count": b["task_count"],
+                    "share_pct": share,
+                    "dexter_count": len(b["_dexters"]),
+                }
+            )
+        by_category_3.sort(key=lambda x: (-x["task_count"], x["category_3"]))
+
+        # 6. daily_trend
+        daily_buckets: Dict[str, Dict[str, Any]] = {}
+        for r in kpi_source_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if not d_iso:
+                continue
+            b = daily_buckets.setdefault(
+                d_iso,
+                {
+                    "report_date": d_iso,
+                    "ofd": 0,
+                    "forward_task": 0,
+                    "ofp": 0,
+                    "reverse_task": 0,
+                    "cat3_tasks": 0,
+                },
+            )
+            b["ofd"] += _to_clean_int(r.get("ofd")) or 0
+            b["forward_task"] += _to_clean_int(r.get("forward_task")) or 0
+            b["ofp"] += _to_clean_int(r.get("ofp")) or 0
+            b["reverse_task"] += _to_clean_int(r.get("reverse_task")) or 0
+
+        for r in cat3_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if not d_iso:
+                continue
+            b = daily_buckets.setdefault(
+                d_iso,
+                {
+                    "report_date": d_iso,
+                    "ofd": 0,
+                    "forward_task": 0,
+                    "ofp": 0,
+                    "reverse_task": 0,
+                    "cat3_tasks": 0,
+                },
+            )
+            b["cat3_tasks"] += _to_clean_int(r.get("task_count")) or 0
+
+        daily_trend = []
+        for d_iso in sorted(daily_buckets.keys()):
+            b = daily_buckets[d_iso]
+            daily_trend.append(
+                {
+                    **b,
+                    "fwd_task_per_1k": _rate_1k(b["forward_task"], b["ofd"]),
+                    "rev_task_per_1k": _rate_1k(b["reverse_task"], b["ofp"]),
+                    "total_tasks": b["forward_task"] + b["reverse_task"],
+                }
+            )
+
+        return {
+            "success": True,
+            "summary": summary,
+            "by_region": by_region,
+            "by_source_dc": by_source_dc,
+            "by_dexter": by_dexter,
+            "by_category_3": by_category_3,
+            "daily_trend": daily_trend,
+        }

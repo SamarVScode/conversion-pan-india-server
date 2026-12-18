@@ -2,8 +2,8 @@ import json
 import logging
 import uuid
 from pathlib import Path
-from typing import List, Optional
-from fastapi import APIRouter, Depends, Query, File, UploadFile, HTTPException
+from typing import Any, Dict, List, Optional
+from fastapi import APIRouter, Depends, Query, File, Form, UploadFile, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -13,10 +13,19 @@ from core.jobs import (
     create_report_job,
     create_upload_report_job,
     create_l4d_baseline_job,
+    create_e2e_task_job,
     get_job,
     active_jobs,
 )
 from core.logger import get_job_log_lines
+from core.supabase_store import SupabaseStore
+from generators.l4d_dashboard_engine import (
+    build_mapping_index,
+    compute_l4d_dashboard,
+    export_session_agents,
+    query_session_agents,
+    query_session_fake_agents,
+)
 
 router = APIRouter()
 log = logging.getLogger("conversion_report_server.routes")
@@ -25,6 +34,77 @@ log = logging.getLogger("conversion_report_server.routes")
 class L4DBaselineRequest(BaseModel):
     file_ids: List[str] = Field(..., min_length=1, description="List of Google Drive file IDs or URLs")
     access_token: Optional[str] = Field(None, description="Optional Google OAuth access token")
+
+
+class E2ERecoverRequest(BaseModel):
+    report_date: str = Field(..., description="Report date (YYYY-MM-DD or DD-MM-YYYY)")
+    tables: Dict[str, Any] = Field(
+        ...,
+        description="Mapping of table_key to list[dict], 2D header+rows matrix, or {headers, rows}",
+    )
+    gsheet_url: Optional[str] = Field(None, description="Optional archived Google Sheet URL")
+
+
+class E2EGSheetUrlRequest(BaseModel):
+    report_date: str = Field(..., description="Report date (YYYY-MM-DD or DD-MM-YYYY)")
+    gsheet_url: str = Field(..., description="Archived Google Sheet URL")
+
+
+class L4DMappingSyncRequest(BaseModel):
+    rows: List[Dict[str, Any]] = Field(default_factory=list)
+    replace_all: bool = True
+
+
+class L4DFakeAuditSaveRequest(BaseModel):
+    snapshot_date: str = Field(..., description="Snapshot date (YYYY-MM-DD or DD-MM-YYYY)")
+    agents: List[Dict[str, Any]] = Field(default_factory=list)
+    saved_at: Optional[str] = None
+
+
+class L4DDashboardComputeRequest(BaseModel):
+    same_day_rows: Optional[List[Dict[str, Any]]] = None
+    same_day_meta: Optional[Dict[str, Any]] = None
+    days: int = Field(15, ge=1, le=60)
+    force_refresh: bool = False
+
+
+def _get_configured_supabase_store() -> SupabaseStore:
+    store = SupabaseStore()
+    if not store.is_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Supabase is not configured on this server.",
+        )
+    return store
+
+
+def _query_supabase_table(
+    table_key: str,
+    *,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    date: Optional[str] = None,
+    filters: Optional[Dict[str, Optional[str]]] = None,
+    order: Optional[str] = None,
+    limit: int = 5000,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    store = _get_configured_supabase_store()
+    eff_start = start_date or date
+    eff_end = end_date or date
+    clean_filters = {
+        k: v for k, v in (filters or {}).items() if v is not None and str(v).strip() != ""
+    }
+    rows = store.query_rows(
+        table_key,
+        start_date=eff_start,
+        end_date=eff_end,
+        filters=clean_filters or None,
+        order=order,
+        limit=limit,
+        offset=offset,
+    )
+    return {"success": True, "count": len(rows), "rows": rows}
 
 
 def _default_conversion_tabs(sub_type: Optional[str]) -> List[str]:
@@ -39,6 +119,51 @@ def _default_conversion_tabs(sub_type: Optional[str]) -> List[str]:
             prefix = raw
         return [f"{prefix} DC_View", f"{prefix} Agent_View"]
     return ["DC_View", "Agent_View"]
+
+
+def _default_e2e_task_tabs(sub_type: Optional[str], combined: bool = False) -> List[str]:
+    base_tabs = ["task_per_1k", "dexter_task_per_1k", "dexter_category_3", "raw_data"]
+    if not combined:
+        return base_tabs
+    if sub_type and str(sub_type).strip():
+        raw = str(sub_type).strip()
+        clean = raw.lower()
+        if clean in ("d1", "d-1", "d_1", "nextday"):
+            prefix = "D-1"
+        elif clean == "sameday":
+            prefix = "Sameday"
+        else:
+            prefix = raw
+    else:
+        prefix = "D-1"
+    return [f"{prefix} DC_View", f"{prefix} Agent_View", f"{prefix} Dexter_View"] + base_tabs
+
+
+async def _stream_upload_to_path(upload: UploadFile, dest_path: Path) -> int:
+    total_bytes = 0
+    try:
+        CACHE_DIR.mkdir(exist_ok=True, parents=True)
+        with open(dest_path, "wb") as out_f:
+            while True:
+                chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Uploaded file exceeds maximum allowed size of {MAX_UPLOAD_MB} MB.",
+                    )
+                out_f.write(chunk)
+        return total_bytes
+    except HTTPException:
+        dest_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Failed to stream uploaded file: {exc}")
+    finally:
+        await upload.close()
 
 
 @router.get("/")
@@ -130,6 +255,63 @@ async def convert_upload(
         raise
 
 
+@router.post("/reports/e2e-task")
+@router.post("/reports/async/e2e_task")
+async def e2e_task_upload(
+    file: UploadFile = File(...),
+    conversion_file: Optional[UploadFile] = File(None),
+    conversion_drive_url: Optional[str] = Form(None),
+    conversion_job_id: Optional[str] = Form(None),
+    access_token: Optional[str] = Form(None),
+    save_to_supabase: bool = Form(True),
+    force_supabase: bool = Form(False),
+    gsheet_url: Optional[str] = Form(None),
+    sub_type: str = Query("d-1", description="Report sub-type (e.g. d-1, sameday)"),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    from core.jobs import ensure_queue_capacity
+
+    ensure_queue_capacity()
+
+    job_id = str(uuid.uuid4())[:8]
+    task_filename = file.filename or "e2e_task.xlsx"
+    task_ext = Path(task_filename).suffix.lower() if Path(task_filename).suffix else ".xlsx"
+    task_staged_path = CACHE_DIR / f"upload_{job_id}_task{task_ext}"
+    conv_staged_path: Optional[Path] = None
+
+    try:
+        task_size = await _stream_upload_to_path(file, task_staged_path)
+
+        if conversion_file is not None:
+            if conversion_file.filename == "" and (conversion_file.size or 0) == 0:
+                await conversion_file.close()
+            else:
+                conv_name = conversion_file.filename or "conversion.xlsx"
+                conv_ext = Path(conv_name).suffix.lower() if Path(conv_name).suffix else ".xlsx"
+                conv_staged_path = CACHE_DIR / f"upload_{job_id}_conv{conv_ext}"
+                await _stream_upload_to_path(conversion_file, conv_staged_path)
+
+        return create_e2e_task_job(
+            task_staged_path=task_staged_path,
+            filename=task_filename,
+            sub_type=sub_type,
+            conversion_staged_path=conv_staged_path,
+            conversion_drive_url=conversion_drive_url,
+            conversion_job_id=conversion_job_id,
+            access_token=access_token,
+            job_id=job_id,
+            file_size=task_size,
+            save_to_supabase=save_to_supabase,
+            force_supabase=force_supabase,
+            gsheet_url=gsheet_url,
+        )
+    except Exception:
+        task_staged_path.unlink(missing_ok=True)
+        if conv_staged_path is not None:
+            conv_staged_path.unlink(missing_ok=True)
+        raise
+
+
 @router.get("/job/{job_id}")
 @router.get("/jobs/{job_id}")
 async def get_job_status_route(
@@ -140,9 +322,12 @@ async def get_job_status_route(
     logs = get_job_log_lines(job_id)
     tabs = job.get("tabs")
     if not tabs:
-        tabs = _default_conversion_tabs(job.get("sub_type"))
+        if job.get("report_type") == "e2e_task":
+            tabs = _default_e2e_task_tabs(job.get("sub_type"), bool(job.get("combined")))
+        else:
+            tabs = _default_conversion_tabs(job.get("sub_type"))
 
-    return {
+    resp = {
         "job_id": job_id,
         "status": job.get("status"),
         "progress": job.get("progress"),
@@ -156,6 +341,11 @@ async def get_job_status_route(
         "completed_at": job.get("completed_at"),
         "logs": logs,
     }
+    if "supabase_status" in job:
+        resp["supabase_status"] = job["supabase_status"]
+    if "supabase_counts" in job:
+        resp["supabase_counts"] = job["supabase_counts"]
+    return resp
 
 
 @router.get("/job/{job_id}/logs")
@@ -237,6 +427,428 @@ async def get_l4d_job_result(
         return json.load(f)
 
 
+@router.get("/l4d-baseline-from-db")
+async def get_l4d_baseline_from_db_route(
+    days: int = Query(15, ge=1, le=90),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    return store.get_l4d_baseline_from_db(days=days)
+
+
+@router.get("/e2e-task/dates")
+async def get_e2e_task_dates(
+    limit: int = Query(60, ge=1, le=365),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    dates = store.list_ingested_dates(limit=limit)
+    return {"success": True, "count": len(dates), "dates": dates}
+
+
+@router.get("/e2e-task/dc-view")
+async def get_e2e_task_dc_view(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    date: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    limit: int = Query(5000, ge=1, le=50000),
+    offset: int = Query(0, ge=0),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    return _query_supabase_table(
+        "dc_view",
+        start_date=start_date,
+        end_date=end_date,
+        date=date,
+        filters={"source_dc": source_dc},
+        order="report_date.desc,source_dc.asc",
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/e2e-task/dexter-view")
+async def get_e2e_task_dexter_view(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    date: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dc: Optional[str] = Query(None),
+    limit: int = Query(5000, ge=1, le=50000),
+    offset: int = Query(0, ge=0),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    return _query_supabase_table(
+        "dexter_view",
+        start_date=start_date,
+        end_date=end_date,
+        date=date,
+        filters={"source_dc": source_dc, "dc": dc},
+        order="report_date.desc,dc.asc",
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/e2e-task/task-per-1k")
+async def get_e2e_task_per_1k(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    date: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    limit: int = Query(5000, ge=1, le=50000),
+    offset: int = Query(0, ge=0),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    return _query_supabase_table(
+        "task_per_1k",
+        start_date=start_date,
+        end_date=end_date,
+        date=date,
+        filters={"source_dc": source_dc},
+        order="report_date.desc,source_dc.asc",
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/e2e-task/dexter-task-per-1k")
+async def get_e2e_dexter_task_per_1k(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    date: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    city: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    data_status: Optional[str] = Query(None),
+    limit: int = Query(5000, ge=1, le=50000),
+    offset: int = Query(0, ge=0),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    return _query_supabase_table(
+        "dexter_task_per_1k",
+        start_date=start_date,
+        end_date=end_date,
+        date=date,
+        filters={
+            "source_dc": source_dc,
+            "dexter": dexter,
+            "region": region,
+            "city": city,
+            "al": al,
+            "cl": cl,
+            "data_status": data_status,
+        },
+        order="report_date.desc,source_dc.asc,dexter.asc",
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/e2e-task/dexter-category-3")
+async def get_e2e_dexter_category_3(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    date: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    category_3: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    city: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    limit: int = Query(5000, ge=1, le=50000),
+    offset: int = Query(0, ge=0),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    return _query_supabase_table(
+        "dexter_category_3",
+        start_date=start_date,
+        end_date=end_date,
+        date=date,
+        filters={
+            "source_dc": source_dc,
+            "dexter": dexter,
+            "category_3": category_3,
+            "region": region,
+            "city": city,
+            "al": al,
+            "cl": cl,
+        },
+        order="report_date.desc,source_dc.asc,dexter.asc,category_3.asc",
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/e2e-task/raw-search")
+async def search_e2e_raw_data(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    date: Optional[str] = Query(None),
+    tracking_no: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    category_3: Optional[str] = Query(None),
+    leg_flag: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    city: Optional[str] = Query(None),
+    status_status: Optional[str] = Query(None),
+    limit: int = Query(200, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    eff_start = start_date or date
+    eff_end = end_date or date
+    raw_filters = {
+        "source_dc": source_dc,
+        "dexter": dexter,
+        "category_3": category_3,
+        "leg_flag": leg_flag,
+        "region": region,
+        "city": city,
+        "status_status": status_status,
+    }
+    clean_filters = {
+        k: v for k, v in raw_filters.items() if v is not None and str(v).strip() != ""
+    }
+    rows = store.query_raw_search(
+        start_date=eff_start,
+        end_date=eff_end,
+        tracking_no=tracking_no,
+        filters=clean_filters or None,
+        limit=limit,
+        offset=offset,
+    )
+    return {"success": True, "count": len(rows), "rows": rows}
+
+
+def _require_session_result(res: Dict[str, Any]) -> Dict[str, Any]:
+    if not res.get("success"):
+        raise HTTPException(
+            status_code=404,
+            detail=res.get("error") or "Session cache not found. Please refresh dashboard.",
+        )
+    return res
+
+
+@router.post("/e2e-task/recover")
+async def recover_e2e_task_date(
+    payload: E2ERecoverRequest,
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    try:
+        return store.recover_date_payload(
+            payload.report_date,
+            payload.tables,
+            gsheet_url=payload.gsheet_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/e2e-task/gsheet-url")
+async def update_e2e_gsheet_url(
+    payload: E2EGSheetUrlRequest,
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    try:
+        return store.update_ingest_gsheet_url(payload.report_date, payload.gsheet_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/e2e-task/filters")
+async def get_e2e_task_filters(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    filters_data = store.get_e2e_filters(start_date=start_date, end_date=end_date)
+    return {"success": True, **filters_data}
+
+
+@router.get("/e2e-task/escalation-summary")
+async def get_e2e_escalation_summary(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    city: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    data_status: Optional[str] = Query(None),
+    category_3: Optional[str] = Query(None),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    raw_filters = {
+        "region": region,
+        "city": city,
+        "al": al,
+        "cl": cl,
+        "source_dc": source_dc,
+        "dexter": dexter,
+        "data_status": data_status,
+        "category_3": category_3,
+    }
+    clean_filters = {
+        k: v for k, v in raw_filters.items() if v is not None and str(v).strip() != ""
+    }
+    return store.get_escalation_summary(
+        start_date=start_date,
+        end_date=end_date,
+        filters=clean_filters or None,
+    )
+
+
+@router.get("/l4d/mapping")
+async def get_l4d_mapping(
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    rows = store.get_dc_mapping()
+    mapping_list, _, _ = build_mapping_index(rows)
+    return {"success": True, "count": len(rows), "mapping": mapping_list, "rows": rows}
+
+
+@router.post("/l4d/mapping/sync")
+async def sync_l4d_mapping(
+    payload: L4DMappingSyncRequest,
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    res = store.sync_dc_mapping(payload.rows, replace_all=payload.replace_all)
+    return {"success": True, **res}
+
+
+@router.get("/l4d/fake-audit")
+async def get_l4d_fake_audit(
+    snapshot_date: Optional[str] = Query(None),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    try:
+        return store.get_fake_activations_audit(snapshot_date_iso=snapshot_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/l4d/fake-audit")
+async def save_l4d_fake_audit(
+    payload: L4DFakeAuditSaveRequest,
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    try:
+        saved = store.save_fake_activations_audit(
+            payload.snapshot_date,
+            payload.agents,
+            saved_at=payload.saved_at,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "success": True,
+        "snapshot_date": SupabaseStore.normalize_iso_date(payload.snapshot_date)
+        or payload.snapshot_date,
+        "count": saved,
+    }
+
+
+@router.post("/l4d/cache/refresh")
+async def refresh_l4d_cache(
+    days: int = Query(15, ge=1, le=60),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    res = store.refresh_l4d_agent_cache(days=days)
+    return {k: v for k, v in res.items() if k != "rows"}
+
+
+@router.post("/l4d/dashboard/compute")
+async def compute_l4d_dashboard_route(
+    payload: L4DDashboardComputeRequest,
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    return compute_l4d_dashboard(
+        same_day_rows=payload.same_day_rows,
+        same_day_report=payload.same_day_meta,
+        days=payload.days,
+        store=store,
+        force_refresh=payload.force_refresh,
+    )
+
+
+@router.get("/l4d/session/{session_id}/agents")
+async def get_l4d_session_agents(
+    session_id: str,
+    scope: str = Query("GLOBAL"),
+    value: str = Query(""),
+    filter: str = Query("ALL"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=500),
+    search: str = Query(""),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    res = query_session_agents(
+        session_id,
+        scope=scope,
+        value=value,
+        filter=filter,
+        page=page,
+        page_size=page_size,
+        search=search,
+    )
+    return _require_session_result(res)
+
+
+@router.get("/l4d/session/{session_id}/fake-agents")
+async def get_l4d_session_fake_agents(
+    session_id: str,
+    category: str = Query("ALL"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=500),
+    search: str = Query(""),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    res = query_session_fake_agents(
+        session_id,
+        category=category,
+        page=page,
+        page_size=page_size,
+        search=search,
+    )
+    return _require_session_result(res)
+
+
+@router.get("/l4d/session/{session_id}/export")
+async def export_l4d_session_agents(
+    session_id: str,
+    scope: str = Query("GLOBAL"),
+    value: str = Query(""),
+    filter: str = Query("ALL"),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    res = export_session_agents(
+        session_id,
+        scope=scope,
+        value=value,
+        filter=filter,
+    )
+    return _require_session_result(res)
+
+
 @router.post("/clear-cache")
 @router.get("/clear-cache")
 async def clear_cache_endpoint(x_api_key: Optional[str] = Depends(verify_api_key)):
@@ -244,6 +856,7 @@ async def clear_cache_endpoint(x_api_key: Optional[str] = Depends(verify_api_key
     patterns = [
         "JOB_*.json",
         "L4D_BASELINE_*.json",
+        "L4D_SESSION_*.json",
         "REPORT_*.xlsx",
         "*.xlsx",
         "*.xlsb",

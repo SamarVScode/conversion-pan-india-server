@@ -1,0 +1,1266 @@
+import io
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import openpyxl
+import pandas as pd
+import pytest
+import requests
+from fastapi.testclient import TestClient
+
+SERVER_ROOT = Path(__file__).resolve().parent.parent
+if str(SERVER_ROOT) not in sys.path:
+    sys.path.insert(0, str(SERVER_ROOT))
+
+from app import create_app
+from config import settings
+from config.settings import REQUIRED_API_KEY
+from core.supabase_store import SupabaseStore, normalize_iso_date
+from generators.e2e_task_generator import (
+    build_dexter_category_3,
+    build_dexter_task_per_1k,
+    generate_e2e_task_report,
+)
+
+
+class _FakeResponse:
+    def __init__(
+        self,
+        status_code: int = 200,
+        json_data: Any = None,
+        text: str = "",
+        headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self.status_code = status_code
+        self._json_data = json_data
+        self.text = text or (json.dumps(json_data) if json_data is not None else "")
+        self.headers = headers or {}
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status_code < 300
+
+    def json(self) -> Any:
+        return self._json_data
+
+
+def test_settings_and_schema_files():
+    assert hasattr(settings, "SUPABASE_URL")
+    assert hasattr(settings, "SUPABASE_SERVICE_ROLE_KEY")
+    assert settings.MAX_QUEUED_JOBS == 5
+    assert settings.RAW_RETENTION_DAYS == 10
+    assert settings.SUMMARY_RETENTION_DAYS == 60
+    assert settings.AGENT_RETENTION_DAYS == 60
+    assert settings.SUPABASE_BATCH_SIZE == 1000
+
+    render_text = (SERVER_ROOT / "render.yaml").read_text(encoding="utf-8")
+    assert "MAX_QUEUED_JOBS" in render_text
+
+    schema_path = SERVER_ROOT / "supabase_schema.sql"
+    assert schema_path.exists()
+    sql = schema_path.read_text(encoding="utf-8")
+    for table in (
+        "e2e_ingest_runs",
+        "dc_hierarchy",
+        "d1_dc_view",
+        "d1_agent_view",
+        "d1_dexter_view",
+        "e2e_task_per_1k",
+        "e2e_dexter_task_per_1k",
+        "e2e_dexter_category_3",
+        "e2e_raw_data",
+        "dc_mapping",
+        "fake_activations_audit",
+        "l4d_agent_cache",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in sql
+        assert f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;" in sql
+    assert "CREATE INDEX IF NOT EXISTS idx_dc_mapping_source_dc" in sql
+    assert "CREATE INDEX IF NOT EXISTS idx_fake_activations_audit_date_cat" in sql
+    assert "CREATE INDEX IF NOT EXISTS idx_l4d_agent_cache_source_dc" in sql
+    assert "CREATE INDEX IF NOT EXISTS idx_l4d_agent_cache_last_active_date" in sql
+    assert "CREATE OR REPLACE FUNCTION get_l4d_baseline(p_days INT DEFAULT 15)" in sql
+
+
+def test_is_configured_and_normalize_iso_date():
+    assert SupabaseStore(url="", service_role_key="").is_configured() is False
+    assert SupabaseStore(url="https://x.supabase.co", service_role_key="").is_configured() is False
+    assert SupabaseStore(url="", service_role_key="secret").is_configured() is False
+    store = SupabaseStore(url="https://x.supabase.co/", service_role_key="secret")
+    assert store.is_configured() is True
+    assert store.url == "https://x.supabase.co"
+
+    assert normalize_iso_date("16-12-2026") == "2026-12-16"
+    assert normalize_iso_date("16-Dec-2026") == "2026-12-16"
+    assert normalize_iso_date("2026-12-16") == "2026-12-16"
+    assert normalize_iso_date("2026-12-16T10:30:00Z") == "2026-12-16"
+    assert normalize_iso_date(pd.Timestamp("2026-12-16")) == "2026-12-16"
+    assert normalize_iso_date(float("nan")) is None
+    assert normalize_iso_date("") is None
+
+
+def test_persist_all_tables_batching_dedup_unpivot_and_hierarchy(monkeypatch):
+    calls: List[Tuple[str, str, Any, Any, Any]] = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=None):
+        calls.append((method, url, params, json, headers))
+        return _FakeResponse(status_code=200, json_data=[], headers={"Content-Range": "*/0"})
+
+    store = SupabaseStore(
+        url="https://demo.supabase.co",
+        service_role_key="service-key",
+        batch_size=2,
+    )
+    monkeypatch.setattr(store._session, "request", fake_request)
+
+    # 1. dc_view (includes NaN -> None and float -> int)
+    df_dc = pd.DataFrame(
+        [
+            {
+                "Source_DC": "GUR",
+                "L4D": 10.0,
+                "#Stores": 2,
+                "OFP": 200,
+                "Picked-up": 180,
+                "OFD": 500,
+                "Success_Del": 460,
+                "Productivity": 14,
+                "OFD_COD": 250,
+                "OFD_PP": 250,
+                "cod_del_update": 230,
+                "pp_del_update": 230,
+                "Succ_pickup%": 0.9,
+                "Succ_del%": 0.92,
+                "COD_Succ_del%": 0.92,
+                "PP_Succ_del%": float("nan"),
+            }
+        ]
+    )
+    assert store.persist_table("dc_view", df_dc, "16-12-2026") == 1
+    assert calls[-1][3][0]["l4d"] == 10
+    assert calls[-1][3][0]["productivity"] == "14"
+    assert calls[-1][3][0]["pp_succ_del_pct"] is None
+    assert calls[-1][2] == {"on_conflict": "report_date,source_dc"}
+
+    # 2. agent_view (deduplicates by (casper_fhr_id, dc) and sums metrics)
+    df_agent = pd.DataFrame(
+        [
+            {
+                "Date": "16-12-2026",
+                "CasperFHRID": 1001.0,
+                "AgentName": "Rahul",
+                "Source_DC": "GUR",
+                "OFP": 10,
+                "OFD": 20,
+                "del_update": 18,
+                "Picked-up": 9,
+                "DC": "GRM-BDS",
+                "REV %": 0.9,
+                "FWD %": 0.9,
+            },
+            {
+                "Date": "16-12-2026",
+                "CasperFHRID": "1001",
+                "AgentName": "Rahul",
+                "Source_DC": "GUR",
+                "OFP": 10,
+                "OFD": 20,
+                "del_update": 16,
+                "Picked-up": 7,
+                "DC": "GRM-BDS",
+                "REV %": 0.7,
+                "FWD %": 0.8,
+            },
+            {
+                "Date": "16-12-2026",
+                "CasperFHRID": "FHR102",
+                "AgentName": "Priya",
+                "Source_DC": "BLR",
+                "OFP": 10,
+                "OFD": 10,
+                "del_update": 9,
+                "Picked-up": 8,
+                "DC": None,
+                "REV %": 0.8,
+                "FWD %": 0.9,
+            },
+        ]
+    )
+    assert store.persist_table("agent_view", df_agent, "2026-12-16") == 2
+    agent_payload = calls[-1][3]
+    by_id = {(r["casper_fhr_id"], r["dc"]): r for r in agent_payload}
+    assert by_id[("1001", "GRM-BDS")]["ofp"] == 20
+    assert by_id[("1001", "GRM-BDS")]["picked_up"] == 16
+    assert by_id[("1001", "GRM-BDS")]["rev_pct"] == 0.8
+    assert by_id[("1001", "GRM-BDS")]["fwd_pct"] == 0.85
+    assert by_id[("FHR102", "")]["dc"] == ""
+
+    # 3. dexter_view
+    df_dexter = pd.DataFrame(
+        [{"Source_DC": "GUR", "DC": "GRM-BDS", "L4D": 5, "#Stores": 1, "OFP": 50, "Picked-up": 45, "OFD": 100, "Success_Del": 92, "Productivity": 12.5}]
+    )
+    assert store.persist_table("dexter_view", df_dexter, "16-12-2026") == 1
+
+    # 4. task_per_1k
+    df_1k = pd.DataFrame(
+        [{"Date": "16-12-2026", "Source_DC": "GUR", "OFD": 1000, "Forward_Task": 3, "Fwd_Task_per_1k": 3.0, "OFP": 200, "Reverse_Task": 1, "Rev_Task_per_1k": 5.0}]
+    )
+    assert store.persist_table("task_per_1k", df_1k, "16-12-2026") == 1
+
+    # 5. dexter_task_per_1k
+    df_dex_1k = pd.DataFrame(
+        [{"Date": "16-12-2026", "Region": "North", "City": "Gurgaon", "AL": "AL_N", "CL": "CL_N", "Source_DC": "GUR", "Dexter": "GRM-BDS", "OFD": 500, "Forward_Task": 2, "Fwd_Task_per_1k": 4.0, "OFP": 200, "Reverse_Task": 1, "Rev_Task_per_1k": 5.0, "Data_Status": "OK"}]
+    )
+    assert store.persist_table("dexter_task_per_1k", df_dex_1k, "16-12-2026") == 1
+
+    # 6. dexter_category_3 -> unpivoted to non-zero long rows
+    df_cat3 = pd.DataFrame(
+        [
+            {
+                "Date": "16-12-2026",
+                "Region": "North",
+                "City": "Gurgaon",
+                "AL": "AL_N",
+                "CL": "CL_N",
+                "Source_DC": "GUR",
+                "Dexter": "GRM-BDS",
+                "FWD_Alpha": 2,
+                "FWD_Beta": 0,
+                "REV_Zeta": 1,
+                "Grand Total": 3,
+            }
+        ]
+    )
+    assert store.persist_table("dexter_category_3", df_cat3, "16-12-2026") == 2
+    cat3_rows = calls[-1][3]
+    assert {(r["category_3"], r["task_count"]) for r in cat3_rows} == {
+        ("FWD_Alpha", 2),
+        ("REV_Zeta", 1),
+    }
+
+    # 7. raw_data -> deletes prior rows for date, chunks inserts by batch_size=2, upserts dc_hierarchy
+    calls.clear()
+    df_raw = pd.DataFrame(
+        [
+            {"category_3": "FWD_Alpha", "t_created_date": "2026-12-16", "leg_flag": "FORWARD", "Source_DC": "GUR", "Region": "North", "City": "Gurgaon", "GM": "GM1", "AL": "AL_N", "CL": "CL_N", "Cluster": "C1", "item_mrp_value": 499.0, "Final_Tracking_No": "TRK1", "Dexter": "GRM-BDS"},
+            {"category_3": "REV_Zeta", "t_created_date": "2026-12-16", "leg_flag": "REVERSE", "Source_DC": "GUR", "Region": "North", "City": "Gurgaon", "GM": "GM1", "AL": "AL_N", "CL": "CL_N", "Cluster": "C1", "item_mrp_value": float("nan"), "Final_Tracking_No": "TRK2", "Dexter": "GRM-BDS"},
+            {"category_3": "FWD_Beta", "t_created_date": "2026-12-16", "leg_flag": "FORWARD", "Source_DC": "BLR", "Region": "South", "City": "Bangalore", "GM": "GM2", "AL": "AL_S", "CL": "CL_S", "Cluster": "C2", "item_mrp_value": 199.5, "Final_Tracking_No": "TRK3", "Dexter": "BLR-DEX"},
+        ]
+    )
+    assert store.persist_table("raw_data", df_raw, "16-12-2026") == 3
+    assert calls[0][0] == "DELETE"
+    assert calls[0][1].endswith("/rest/v1/e2e_raw_data")
+    assert calls[1][0] == "POST" and len(calls[1][3]) == 2  # batch 1
+    assert calls[2][0] == "POST" and len(calls[2][3]) == 1  # batch 2
+    assert calls[3][0] == "POST" and calls[3][1].endswith("/rest/v1/dc_hierarchy")
+    assert {r["source_dc"] for r in calls[3][3]} == {"GUR", "BLR"}
+
+
+def test_ingest_run_prune_and_queries(monkeypatch):
+    captured: List[Tuple[str, str, Any, Any]] = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=None):
+        captured.append((method, url, params, json))
+        if url.endswith("/rest/v1/e2e_ingest_runs") and method == "GET":
+            return _FakeResponse(200, [{"report_date": "2026-12-16", "status": "done"}])
+        if url.endswith("/rest/v1/e2e_raw_data") and method == "GET":
+            return _FakeResponse(200, [{"id": 1, "final_tracking_no": "TRK001"}])
+        return _FakeResponse(200, [], headers={"Content-Range": "*/3"})
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+    monkeypatch.setattr(store._session, "request", fake_request)
+
+    assert store.is_date_ingested("16-12-2026") is True
+    runs = store.list_ingested_dates(limit=30)
+    assert len(runs) == 1
+
+    rec = store.record_ingest_run(
+        "16-12-2026",
+        {"dc_view": 10, "agent_view": 50, "raw_data": 500},
+        gsheet_url="https://docs.google.com/spreadsheets/d/abc",
+    )
+    assert rec["dc_view_rows"] == 10
+    assert rec["raw_data_rows"] == 500
+
+    prune_res = store.prune_expired_data("2026-12-16")
+    assert prune_res["cutoffs"] == {
+        "raw": "2026-12-06",
+        "agent": "2026-10-17",
+        "summary": "2026-10-17",
+    }
+    delete_calls = [c for c in captured if c[0] == "DELETE"]
+    assert len(delete_calls) == 9  # raw + agent + 5 summary + ingest_runs + fake_activations_audit
+    audit_deletes = [c for c in delete_calls if c[1].endswith("/rest/v1/fake_activations_audit")]
+    assert len(audit_deletes) == 1
+    assert audit_deletes[0][2] == [("snapshot_date", "lt.2026-10-17")]
+    assert prune_res["deleted"]["fake_activations_audit"] == 3
+
+    raw_hits = store.query_raw_search(
+        start_date="15-12-2026",
+        end_date="16-12-2026",
+        tracking_no="TRK001",
+        filters={"source_dc": "GUR"},
+        limit=50,
+    )
+    assert len(raw_hits) == 1
+    raw_params = dict(captured[-1][2])
+    assert "or" in raw_params
+    assert raw_params["source_dc"] == "eq.GUR"
+
+
+def test_l4d_baseline_rpc_and_fallback(monkeypatch):
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+
+    # Case 1: RPC succeeds
+    def fake_rpc_ok(method, url, params=None, json=None, headers=None, timeout=None):
+        assert url.endswith("/rest/v1/rpc/get_l4d_baseline")
+        assert json == {"p_days": 15}
+        return _FakeResponse(
+            200,
+            [
+                {
+                    "casper_id": "1001",
+                    "agent_name": "Rahul",
+                    "source_dc": "CAR",
+                    "mini_dc": "CAR-KHR",
+                    "last_active_date": "2026-12-16",
+                    "prev_active_date": "2026-12-14",
+                    "active_dates_csv": "2026-12-16,2026-12-14",
+                }
+            ],
+        )
+
+    monkeypatch.setattr(store._session, "request", fake_rpc_ok)
+    res_rpc = store.get_l4d_baseline_from_db(days=15)
+    assert res_rpc == {
+        "success": True,
+        "total_agents": 1,
+        "dates_processed": ["2026-12-16", "2026-12-14"],
+        "rows": [["1001", "Rahul", "CAR", "CAR-KHR", "2026-12-16", "2026-12-14", "2026-12-16,2026-12-14"]],
+    }
+
+    # Case 2: RPC fails -> PostgREST fallback
+    def fake_rpc_fail_fallback(method, url, params=None, json=None, headers=None, timeout=None):
+        if url.endswith("/rest/v1/rpc/get_l4d_baseline"):
+            return _FakeResponse(404, {"message": "not found"}, text="not found")
+        assert url.endswith("/rest/v1/d1_agent_view")
+        return _FakeResponse(
+            200,
+            [
+                {"report_date": "2026-12-16", "casper_fhr_id": "1001.0", "agent_name": "Rahul New", "source_dc": "car-khr", "dc": "car-khr"},
+                {"report_date": "2026-12-15", "casper_fhr_id": "FHR200", "agent_name": "Priya", "source_dc": "BLR", "dc": "BLR"},
+                {"report_date": "2026-12-14", "casper_fhr_id": "1001", "agent_name": "Rahul Old", "source_dc": "BLR", "dc": "BLR"},
+                {"report_date": "2026-12-14", "casper_fhr_id": "N/A", "agent_name": "Invalid", "source_dc": "BLR", "dc": "BLR"},
+                # 3rd distinct date already reached when days=2? No, here days=2 stops at 2026-12-14!
+            ],
+        )
+
+    monkeypatch.setattr(store._session, "request", fake_rpc_fail_fallback)
+    res_fb = store.get_l4d_baseline_from_db(days=2)
+    assert res_fb["dates_processed"] == ["2026-12-16", "2026-12-15"]
+    assert res_fb["rows"] == [
+        ["1001", "Rahul New", "CAR", "CAR-KHR", "2026-12-16", "", "2026-12-16"],
+        ["FHR200", "Priya", "BLR", "BLR", "2026-12-15", "", "2026-12-15"],
+    ]
+
+
+def test_recover_date_payload_accepts_2d_gsheet_and_dicts(monkeypatch):
+    posted: List[Tuple[str, Any]] = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=None):
+        posted.append((url, json))
+        return _FakeResponse(200, [], headers={"Content-Range": "*/1"})
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+    monkeypatch.setattr(store._session, "request", fake_request)
+
+    res = store.recover_date_payload(
+        "15-12-2026",
+        {
+            "dc_view": [
+                ["Source_DC", "OFP", "Picked-up", "OFD", "Success_Del"],
+                ["GUR", 100, 90, 200, 180],
+            ],
+            "task_per_1k": [
+                {"Source_DC": "GUR", "OFD": 200, "Forward_Task": 1, "Fwd_Task_per_1k": 5.0, "OFP": 100, "Reverse_Task": 0, "Rev_Task_per_1k": 0.0}
+            ],
+        },
+        gsheet_url="https://docs.google.com/spreadsheets/d/xyz",
+    )
+    assert res["success"] is True
+    assert res["report_date"] == "2026-12-15"
+    assert res["counts"] == {"d1_dc_view": 1, "e2e_task_per_1k": 1}
+    assert posted[-1][0].endswith("/rest/v1/e2e_ingest_runs")
+    assert posted[-1][1][0]["dc_view_rows"] == 1
+    assert posted[-1][1][0]["task_per_1k_rows"] == 1
+
+
+def _build_xlsx_bytes(sheets: Dict[str, List[List[Any]]]) -> bytes:
+    wb = openpyxl.Workbook()
+    first = True
+    for name, rows in sheets.items():
+        if first:
+            ws = wb.active
+            ws.title = name
+            first = False
+        else:
+            ws = wb.create_sheet(title=name)
+        for row in rows:
+            ws.append(row)
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+def _sample_task_and_tracker_bytes() -> Tuple[bytes, bytes]:
+    task_sheets = {
+        "task_per_1k": [
+            ["Date", "Region", "Source_DC", "OFD", "Forward_Task", "Fwd_Task_per_1k", "OFP", "Reverse_Task", "Rev_Task_per_1k"],
+            ["16-12-2026", "North", "GUR", 1000, 2, 2.0, 200, 1, 5.0],
+        ],
+        "raw_data": [
+            [
+                "category_3", "t_created_date", "leg_flag", "rev_tracking_no", "fwd_tracking_no",
+                "status_status", "Source_DC", "Region", "Manager", "City", "GM", "AL", "CL",
+                "Cluster", "cts_cohort", "item_mrp_value", "Final_Tracking_No", "Dexter", "city_name_fk",
+            ],
+            [
+                "FWD_Alpha", "2026-12-16", "FORWARD", None, "TRK1",
+                "OPEN", "GUR", "North", "MGR1", "Gurgaon", "GM1", "AL_N", "CL_N",
+                "C1", "D-1", 499, "TRK1", "GRM-BDS", "Gurgaon",
+            ],
+            [
+                "REV_Zeta", "2026-12-16", "REVERSE", "TRK2", None,
+                "OPEN", "GUR", "North", "MGR1", "Gurgaon", "GM1", "AL_N", "CL_N",
+                "C1", "D-1", 299, "TRK2", "GRM-BDS", "Gurgaon",
+            ],
+        ],
+    }
+    tracker_sheets = {
+        "E2E_DC": [
+            ["Source_DC", "L4D", "#Stores", "OFP", "Picked-up", "OFD", "Success_Del", "Productivity", "OFD_COD", "OFD_PP", "cod_del_update", "pp_del_update", "Succ_pickup%", "Succ_del%", "COD_Succ_del%", "PP_Succ_del%"],
+            ["GUR", 10, 2, 200, 180, 1000, 920, 15, 500, 500, 460, 460, 0.9, 0.92, 0.92, 0.92],
+            ["JAI", 4, 1, 50, 45, 120, 110, 12, 60, 60, 55, 55, 0.9, 0.92, 0.92, 0.92],
+        ],
+        "Agent_view": [
+            ["Date", "CasperFHRID", "AgentName", "Source_DC", "OFP", "OFD", "del_update", "Picked-up", "DC", "REV %", "FWD %"],
+            ["16-12-2026", "1001", "Rahul", "GUR", 100, 500, 460, 90, "GRM-BDS", 0.9, 0.92],
+            ["16-12-2026", "1002", "Amit", "JAI", 50, 120, 110, 45, "JAI-DEX", 0.9, 0.92],
+        ],
+        "E2E_Dexter": [
+            ["DC", "L4D", "#Stores", "OFP", "Picked-up", "OFD", "Success_Del", "Productivity", "Succ_del%"],
+            ["GRM-BDS", 5, 1, 200, 180, 1000, 920, 15, 0.92],
+            ["JAI-DEX", 4, 1, 50, 45, 120, 110, 12, 0.92],
+        ],
+    }
+    return _build_xlsx_bytes(task_sheets), _build_xlsx_bytes(tracker_sheets)
+
+
+def test_dc_hierarchy_fallback_and_table_sink(tmp_path):
+    raw_df = pd.DataFrame(
+        [
+            {
+                "category_3": "FWD_Alpha",
+                "t_created_date": "2026-12-16",
+                "leg_flag": "FORWARD",
+                "Source_DC": "GUR",
+                "Region": "North",
+                "City": "Gurgaon",
+                "AL": "AL_N",
+                "CL": "CL_N",
+                "Dexter": "GRM-BDS",
+            }
+        ]
+    )
+    dexter_df = pd.DataFrame(
+        [
+            {"Source_DC": "GUR", "DC": "GRM-BDS", "OFD": 500, "OFP": 100},
+            {"Source_DC": "JAI", "DC": "JAI-DEX", "OFD": 120, "OFP": 50},
+        ]
+    )
+    fallback = {"JAI": ("North", "Jaipur", "AL_JAI", "CL_JAI")}
+
+    df_1k = build_dexter_task_per_1k(
+        raw_df, dexter_df, "16-12-2026", dc_hierarchy_fallback=fallback
+    )
+    jai_row = df_1k[df_1k["Dexter"] == "JAI-DEX"].iloc[0]
+    assert jai_row["Region"] == "North"
+    assert jai_row["City"] == "Jaipur"
+    assert jai_row["AL"] == "AL_JAI"
+    assert jai_row["CL"] == "CL_JAI"
+    assert jai_row["Forward_Task"] == 0
+
+    df_cat3 = build_dexter_category_3(
+        raw_df, dexter_df, "16-12-2026", dc_hierarchy_fallback=fallback
+    )
+    assert len(df_cat3) == 1
+
+    task_bytes, tracker_bytes = _sample_task_and_tracker_bytes()
+    task_file = tmp_path / "task.xlsx"
+    conv_file = tmp_path / "tracker.xlsx"
+    out_file = tmp_path / "out.xlsx"
+    task_file.write_bytes(task_bytes)
+    conv_file.write_bytes(tracker_bytes)
+
+    seen: List[Tuple[str, int]] = []
+
+    def _sink(table_key: str, df: pd.DataFrame) -> None:
+        seen.append((table_key, len(df)))
+        if table_key == "dexter_task_per_1k":
+            jai_rows = df[df["Dexter"] == "JAI-DEX"]
+            assert len(jai_rows) == 1
+            assert jai_rows.iloc[0]["City"] == "Jaipur"
+
+    generate_e2e_task_report(
+        task_file,
+        out_file,
+        conversion_file=conv_file,
+        sub_type="d-1",
+        table_sink=_sink,
+        dc_hierarchy_fallback=fallback,
+    )
+    assert [k for k, _ in seen] == [
+        "dc_view",
+        "agent_view",
+        "dexter_view",
+        "task_per_1k",
+        "dexter_task_per_1k",
+        "dexter_category_3",
+        "raw_data",
+    ]
+
+
+def test_e2e_task_job_supabase_wiring_duplicate_skip_and_force(monkeypatch):
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+
+    state = {"ingested": False, "requests": []}
+
+    def fake_session_request(self, method, url, params=None, json=None, headers=None, timeout=None):
+        state["requests"].append((method, url, params, json))
+        if method == "GET" and url.endswith("/rest/v1/e2e_ingest_runs"):
+            data = [{"report_date": "2026-12-16", "status": "done"}] if state["ingested"] else []
+            return _FakeResponse(200, data)
+        if method == "GET" and url.endswith("/rest/v1/dc_hierarchy"):
+            return _FakeResponse(
+                200,
+                [{"source_dc": "JAI", "region": "North", "city": "Jaipur", "al": "AL_JAI", "cl": "CL_JAI"}],
+            )
+        return _FakeResponse(200, [], headers={"Content-Range": "*/2"})
+
+    monkeypatch.setattr(requests.Session, "request", fake_session_request)
+
+    app = create_app()
+    client = TestClient(app)
+    headers = {"X-API-KEY": REQUIRED_API_KEY}
+    client.post("/clear-cache", headers=headers)
+
+    task_bytes, tracker_bytes = _sample_task_and_tracker_bytes()
+    xlsx_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    def _poll(job_id: str) -> Dict[str, Any]:
+        for _ in range(60):
+            r = client.get(f"/job/{job_id}", headers=headers)
+            assert r.status_code == 200
+            data = r.json()
+            if data["status"] in ("done", "error"):
+                assert data["status"] == "done", data
+                return data
+            time.sleep(0.1)
+        raise AssertionError(f"Job {job_id} timed out")
+
+    try:
+        # 1. Initial upload with gsheet_url -> persists all 7 tabs, records run, prunes
+        r1 = client.post(
+            "/reports/e2e-task?sub_type=d-1",
+            headers=headers,
+            files={
+                "file": ("E2E_Task_16-Dec-2026.xlsx", task_bytes, xlsx_mime),
+                "conversion_file": ("E2E_Tracker.xlsx", tracker_bytes, xlsx_mime),
+            },
+            data={"gsheet_url": "https://docs.google.com/spreadsheets/d/archive1"},
+        )
+        assert r1.status_code == 200
+        job1 = _poll(r1.json()["job_id"])
+        assert job1["supabase_status"] == "saved"
+        assert job1["supabase_counts"] == {
+            "dc_view": 2,
+            "agent_view": 2,
+            "dexter_view": 2,
+            "task_per_1k": 1,
+            "dexter_task_per_1k": 2,
+            "dexter_category_3": 2,
+            "raw_data": 2,
+        }
+        # Verify dc_hierarchy fallback applied to 0-task JAI DC inside persisted dexter_task_per_1k
+        dex1k_posts = [
+            j for m, u, _, j in state["requests"]
+            if m == "POST" and u.endswith("/rest/v1/e2e_dexter_task_per_1k")
+        ]
+        assert len(dex1k_posts) == 1
+        jai_persisted = [row for row in dex1k_posts[0] if row["dexter"] == "JAI-DEX"][0]
+        assert jai_persisted["city"] == "Jaipur"
+
+        ingest_posts = [
+            j for m, u, _, j in state["requests"]
+            if m == "POST" and u.endswith("/rest/v1/e2e_ingest_runs")
+        ]
+        assert len(ingest_posts) == 1
+        assert ingest_posts[0][0]["gsheet_url"] == "https://docs.google.com/spreadsheets/d/archive1"
+
+        # Verify background_e2e_task_job triggered l4d_agent_cache refresh (days=15)
+        rpc_posts = [
+            j for m, u, _, j in state["requests"]
+            if m == "POST" and u.endswith("/rest/v1/rpc/get_l4d_baseline")
+        ]
+        assert rpc_posts == [{"p_days": 15}]
+
+        dl1 = client.get(f"/job/{r1.json()['job_id']}/result", headers=headers)
+        assert dl1.status_code == 200
+
+        # 2. Duplicate date with force_supabase=false -> skipped_duplicate, no POSTs, xlsx still built
+        state["ingested"] = True
+        state["requests"].clear()
+        r2 = client.post(
+            "/reports/e2e-task?sub_type=d-1",
+            headers=headers,
+            files={"file": ("E2E_Task_16-Dec-2026.xlsx", task_bytes, xlsx_mime)},
+        )
+        assert r2.status_code == 200
+        job2 = _poll(r2.json()["job_id"])
+        assert job2["supabase_status"] == "skipped_duplicate"
+        assert "supabase_counts" not in job2
+        assert not any(m == "POST" for m, _, _, _ in state["requests"])
+        assert client.get(f"/job/{r2.json()['job_id']}/result", headers=headers).status_code == 200
+
+        # 3. Duplicate date with force_supabase=true -> persists again
+        state["requests"].clear()
+        r3 = client.post(
+            "/reports/async/e2e_task?sub_type=d-1",
+            headers=headers,
+            files={"file": ("E2E_Task_16-Dec-2026.xlsx", task_bytes, xlsx_mime)},
+            data={"force_supabase": "true"},
+        )
+        assert r3.status_code == 200
+        job3 = _poll(r3.json()["job_id"])
+        assert job3["supabase_status"] == "saved"
+        assert job3["supabase_counts"]["raw_data"] == 2
+
+        # 4. save_to_supabase=false -> disabled, zero Supabase calls
+        state["requests"].clear()
+        r4 = client.post(
+            "/reports/e2e-task?sub_type=d-1",
+            headers=headers,
+            files={"file": ("E2E_Task_16-Dec-2026.xlsx", task_bytes, xlsx_mime)},
+            data={"save_to_supabase": "false"},
+        )
+        assert r4.status_code == 200
+        job4 = _poll(r4.json()["job_id"])
+        assert job4["supabase_status"] == "disabled"
+        assert state["requests"] == []
+    finally:
+        client.post("/clear-cache", headers=headers)
+
+
+def test_supabase_read_and_recover_endpoints_auth_unconfigured_and_ok(monkeypatch):
+    app = create_app()
+    client = TestClient(app)
+    headers = {"X-API-KEY": REQUIRED_API_KEY}
+
+    read_endpoints = [
+        "/e2e-task/dates",
+        "/e2e-task/dc-view?start_date=2026-12-15&end_date=2026-12-16&source_dc=GUR",
+        "/e2e-task/dexter-view?date=2026-12-16&dc=GRM-BDS",
+        "/e2e-task/task-per-1k?source_dc=GUR",
+        "/e2e-task/dexter-task-per-1k?region=North&dexter=GRM-BDS",
+        "/e2e-task/dexter-category-3?category_3=FWD_Alpha",
+        "/e2e-task/raw-search?tracking_no=TRK1&source_dc=GUR",
+        "/l4d-baseline-from-db?days=15",
+    ]
+
+    # 1. Auth check (403 without X-API-KEY)
+    for ep in read_endpoints:
+        assert client.get(ep).status_code == 403
+        assert client.get(ep, headers={"X-API-KEY": "wrong-key"}).status_code == 403
+    assert client.post("/e2e-task/recover", json={"report_date": "2026-12-16", "tables": {}}).status_code == 403
+
+    # 2. Unconfigured Supabase -> 503
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "")
+    for ep in read_endpoints:
+        assert client.get(ep, headers=headers).status_code == 503
+    assert (
+        client.post(
+            "/e2e-task/recover",
+            headers=headers,
+            json={"report_date": "2026-12-16", "tables": {"dc_view": []}},
+        ).status_code
+        == 503
+    )
+
+    # 3. Configured Supabase -> 200 with expected payloads
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+
+    seen_calls: List[Tuple[str, str, Any]] = []
+
+    def fake_session_request(self, method, url, params=None, json=None, headers=None, timeout=None):
+        seen_calls.append((method, url, params))
+        if url.endswith("/rest/v1/rpc/get_l4d_baseline"):
+            return _FakeResponse(
+                200,
+                [
+                    {
+                        "casper_id": "1001",
+                        "agent_name": "Rahul",
+                        "source_dc": "GUR",
+                        "mini_dc": "GRM-BDS",
+                        "last_active_date": "2026-12-16",
+                        "prev_active_date": "2026-12-15",
+                        "active_dates_csv": "2026-12-16,2026-12-15",
+                    }
+                ],
+            )
+        if url.endswith("/rest/v1/e2e_ingest_runs") and method == "GET":
+            return _FakeResponse(200, [{"report_date": "2026-12-16", "status": "done"}])
+        if method == "GET":
+            return _FakeResponse(200, [{"id": 1, "report_date": "2026-12-16", "source_dc": "GUR"}])
+        return _FakeResponse(200, [], headers={"Content-Range": "*/1"})
+
+    monkeypatch.setattr(requests.Session, "request", fake_session_request)
+
+    r_dates = client.get("/e2e-task/dates", headers=headers)
+    assert r_dates.status_code == 200
+    assert r_dates.json()["success"] is True
+    assert r_dates.json()["count"] == 1
+    assert r_dates.json()["dates"][0]["report_date"] == "2026-12-16"
+
+    for ep in read_endpoints[1:-1]:
+        resp = client.get(ep, headers=headers)
+        assert resp.status_code == 200, ep
+        body = resp.json()
+        assert body["success"] is True
+        assert body["count"] == 1
+        assert len(body["rows"]) == 1
+
+    r_l4d = client.get("/l4d-baseline-from-db?days=15", headers=headers)
+    assert r_l4d.status_code == 200
+    assert r_l4d.json() == {
+        "success": True,
+        "total_agents": 1,
+        "dates_processed": ["2026-12-16", "2026-12-15"],
+        "rows": [["1001", "Rahul", "GUR", "GRM-BDS", "2026-12-16", "2026-12-15", "2026-12-16,2026-12-15"]],
+    }
+
+    r_rec = client.post(
+        "/e2e-task/recover",
+        headers=headers,
+        json={
+            "report_date": "15-12-2026",
+            "tables": {
+                "dc_view": [
+                    ["Source_DC", "OFP", "Picked-up", "OFD", "Success_Del"],
+                    ["GUR", 100, 90, 200, 180],
+                ]
+            },
+            "gsheet_url": "https://docs.google.com/spreadsheets/d/recover1",
+        },
+    )
+    assert r_rec.status_code == 200
+    assert r_rec.json() == {
+        "success": True,
+        "report_date": "2026-12-15",
+        "counts": {"d1_dc_view": 1},
+    }
+
+    r_bad_rec = client.post(
+        "/e2e-task/recover",
+        headers=headers,
+        json={"report_date": "invalid-date", "tables": {"dc_view": []}},
+    )
+    assert r_bad_rec.status_code == 400
+
+
+def test_dc_mapping_sync_replace_all_and_get(monkeypatch):
+    # Unconfigured store returns empty list on get_dc_mapping
+    unconf = SupabaseStore(url="", service_role_key="")
+    assert unconf.get_dc_mapping() == []
+
+    calls: List[Tuple[str, str, Any, Any]] = []
+    existing_codes = ["GRM-BDS", "OLD-DC-1", "OLD-DC-2"]
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=None):
+        calls.append((method, url, params, json))
+        if method == "GET" and url.endswith("/rest/v1/dc_mapping"):
+            p_dict = dict(params or [])
+            if p_dict.get("select") == "dc_code":
+                return _FakeResponse(200, [{"dc_code": c} for c in existing_codes])
+            return _FakeResponse(
+                200,
+                [
+                    {
+                        "dc_code": "CAR",
+                        "source_dc": "CAR",
+                        "mensa_al": "Unassigned",
+                        "mensa_cl": "Unassigned",
+                        "zone": "Unassigned",
+                    },
+                    {
+                        "dc_code": "GRM-BDS",
+                        "source_dc": "GUR",
+                        "mensa_al": "AL_N",
+                        "mensa_cl": "CL_N",
+                        "zone": "North",
+                    },
+                ],
+            )
+        if method == "DELETE" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResponse(200, [], headers={"Content-Range": "*/2"})
+        return _FakeResponse(200, [], headers={"Content-Range": "*/2"})
+
+    store = SupabaseStore(
+        url="https://demo.supabase.co",
+        service_role_key="service-key",
+        batch_size=2,
+    )
+    monkeypatch.setattr(store._session, "request", fake_request)
+
+    rows = [
+        {"DC Code": "grm-bds", "Source DC": "gur", "Mensa AL": "AL_N", "Mensa CL": "CL_N", "Zone": "North"},
+        {"DC Code": "car-khr", "Source DC": "car-khr", "Mensa AL": "", "Mensa CL": None, "Zone": "nan"},
+        {"DC Code": "", "Source DC": "GUR"},  # skipped
+        {"DC Code": "NO-SRC", "Source DC": ""},  # skipped
+    ]
+
+    # 1. replace_all=False: upserts only, no stale deletes
+    res_no_replace = store.sync_dc_mapping(rows, replace_all=False)
+    assert res_no_replace == {"upserted": 2, "deleted": 0}
+    assert not any(m == "DELETE" for m, _, _, _ in calls)
+    post_payload = calls[-1][3]
+    by_code = {r["dc_code"]: r for r in post_payload}
+    assert by_code["GRM-BDS"]["source_dc"] == "GUR"
+    assert by_code["CAR-KHR"]["source_dc"] == "CAR"
+    assert by_code["CAR-KHR"]["mensa_al"] == "Unassigned"
+    assert by_code["CAR-KHR"]["mensa_cl"] == "Unassigned"
+    assert by_code["CAR-KHR"]["zone"] == "Unassigned"
+    assert calls[-1][2] == {"on_conflict": "dc_code"}
+
+    # 2. replace_all=True: upserts and deletes stale dc_codes missing from synced set
+    calls.clear()
+    res_replace = store.sync_dc_mapping(
+        [{"dc_code": "grm-bds", "source_dc": "gur", "mensa_al": "AL_N", "mensa_cl": "CL_N", "zone": "North"}],
+        replace_all=True,
+    )
+    assert res_replace == {"upserted": 1, "deleted": 2}
+    delete_calls = [c for c in calls if c[0] == "DELETE"]
+    assert len(delete_calls) == 1
+    assert delete_calls[0][2] == [("dc_code", "in.(OLD-DC-1,OLD-DC-2)")]
+
+    # 3. get_dc_mapping: ordered by source_dc, dc_code
+    calls.clear()
+    mapped = store.get_dc_mapping()
+    assert len(mapped) == 2
+    get_params = dict(calls[-1][2])
+    assert get_params["order"] == "source_dc.asc,dc_code.asc"
+
+
+def test_fake_activations_audit_save_and_get(monkeypatch):
+    unconf = SupabaseStore(url="", service_role_key="")
+    assert unconf.get_fake_activations_audit() == {
+        "success": False,
+        "snapshot_date": None,
+        "count": 0,
+        "rows": [],
+    }
+
+    calls: List[Tuple[str, str, Any, Any]] = []
+    state = {"has_rows": True}
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=None):
+        calls.append((method, url, params, json))
+        if method == "GET" and url.endswith("/rest/v1/fake_activations_audit"):
+            p_dict = dict(params or [])
+            if p_dict.get("select") == "snapshot_date":
+                return _FakeResponse(
+                    200, [{"snapshot_date": "2026-12-17"}] if state["has_rows"] else []
+                )
+            return _FakeResponse(
+                200,
+                [
+                    {
+                        "snapshot_date": "2026-12-17",
+                        "casper_id": "1001",
+                        "agent_name": "Rahul",
+                        "idle_days": 5,
+                        "cat_code": "C1",
+                        "cat_label": "4-6 Days Idle",
+                    }
+                ],
+            )
+        return _FakeResponse(200, [], headers={"Content-Range": "*/1"})
+
+    store = SupabaseStore(
+        url="https://demo.supabase.co",
+        service_role_key="service-key",
+        batch_size=2,
+    )
+    monkeypatch.setattr(store._session, "request", fake_request)
+
+    with pytest.raises(ValueError):
+        store.save_fake_activations_audit("invalid-date", [])
+
+    # 1. Save batches, deletes prior snapshot_date first, normalizes & deduplicates
+    agents = [
+        {
+            "casper_id": 1001.0,
+            "agent_name": "Rahul",
+            "source_dc": "car-khr",
+            "mini_dc": "car-khr",
+            "mensa_al": "AL1",
+            "mensa_cl": "CL1",
+            "zone": "West",
+            "last_active_date": "12-12-2026",
+            "prev_active_date": "09-12-2026",
+            "inactive_range": "4-6 Days",
+            "idle_days": "5",
+            "cat_code": "C1",
+            "cat_label": "4-6 Days Idle",
+        },
+        {
+            "casper_id": "1001",  # duplicate -> latest wins
+            "agent_name": "Rahul Updated",
+            "source_dc": "car-khr",
+            "mini_dc": "car-khr",
+            "mensa_al": "AL1",
+            "mensa_cl": "CL1",
+            "zone": "West",
+            "last_active_date": "2026-12-12",
+            "prev_active_date": "2026-12-09",
+            "inactive_range": "4-6 Days",
+            "idle_days": 5,
+            "cat_code": "C1",
+            "cat_label": "4-6 Days Idle",
+        },
+        {
+            "casper_id": "FHR202",
+            "agent_name": "Priya",
+            "source_dc": "Unassigned",
+            "mini_dc": "Unassigned",
+            "idle_days": None,
+            "cat_code": "C2",
+            "cat_label": "7+ Days Idle",
+        },
+        {
+            "casper_id": "FHR303",
+            "agent_name": "Amit",
+            "source_dc": "GUR",
+            "mini_dc": "GRM-BDS",
+            "idle_days": 2,
+            "cat_code": "C0",
+            "cat_label": "1-3 Days Idle",
+        },
+        {
+            "casper_id": "",  # skipped
+            "agent_name": "Blank",
+        },
+    ]
+
+    saved_count = store.save_fake_activations_audit(
+        "17-12-2026",
+        agents,
+        saved_at="2026-12-17T08:00:00Z",
+    )
+    assert saved_count == 3
+    assert calls[0][0] == "DELETE"
+    assert calls[0][1].endswith("/rest/v1/fake_activations_audit")
+    assert calls[0][2] == [("snapshot_date", "eq.2026-12-17")]
+    assert calls[1][0] == "POST" and len(calls[1][3]) == 2  # batch_size=2
+    assert calls[2][0] == "POST" and len(calls[2][3]) == 1
+
+    all_posted = calls[1][3] + calls[2][3]
+    by_cid = {r["casper_id"]: r for r in all_posted}
+    assert by_cid["1001"]["agent_name"] == "Rahul Updated"
+    assert by_cid["1001"]["source_dc"] == "CAR"
+    assert by_cid["1001"]["mini_dc"] == "CAR-KHR"
+    assert by_cid["1001"]["last_active_date"] == "2026-12-12"
+    assert by_cid["1001"]["saved_at"] == "2026-12-17T08:00:00Z"
+    assert by_cid["FHR202"]["source_dc"] == "Unassigned"
+    assert by_cid["FHR202"]["idle_days"] == 0
+
+    # Empty agents still clears prior snapshot rows and returns 0
+    calls.clear()
+    assert store.save_fake_activations_audit("2026-12-17", []) == 0
+    assert len(calls) == 1 and calls[0][0] == "DELETE"
+
+    # 2. get_fake_activations_audit with explicit snapshot_date_iso
+    calls.clear()
+    res_explicit = store.get_fake_activations_audit("17-12-2026")
+    assert res_explicit["success"] is True
+    assert res_explicit["snapshot_date"] == "2026-12-17"
+    assert res_explicit["count"] == 1
+    assert len(calls) == 1
+    assert ("snapshot_date", "eq.2026-12-17") in calls[0][2]
+
+    # 3. get_fake_activations_audit(None) resolves latest snapshot_date
+    calls.clear()
+    res_latest = store.get_fake_activations_audit()
+    assert res_latest["success"] is True
+    assert res_latest["snapshot_date"] == "2026-12-17"
+    assert res_latest["count"] == 1
+    assert len(calls) == 2
+
+    # 4. get_fake_activations_audit(None) when table is empty
+    state["has_rows"] = False
+    res_empty = store.get_fake_activations_audit()
+    assert res_empty == {"success": True, "snapshot_date": None, "count": 0, "rows": []}
+
+
+def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
+    unconf = SupabaseStore(url="", service_role_key="")
+    assert unconf.get_e2e_filters() == {
+        "regions": [],
+        "als": [],
+        "cls": [],
+        "source_dcs": [],
+        "dexters": [],
+        "categories": [],
+        "data_statuses": [],
+    }
+    unconf_sum = unconf.get_escalation_summary()
+    assert unconf_sum["success"] is False
+    assert unconf_sum["by_region"] == []
+
+    calls: List[Tuple[str, str, Any, Any]] = []
+
+    task_1k_data = [
+        {"report_date": "2026-12-16", "source_dc": "GUR", "ofd": 1000, "forward_task": 3, "ofp": 200, "reverse_task": 1},
+        {"report_date": "2026-12-17", "source_dc": "BLR", "ofd": 500, "forward_task": 1, "ofp": 100, "reverse_task": 1},
+    ]
+    dexter_1k_data = [
+        {"report_date": "2026-12-16", "region": "North", "city": "Gurgaon", "al": "AL_N", "cl": "CL_N", "source_dc": "GUR", "dexter": "GRM-BDS", "ofd": 600, "forward_task": 2, "ofp": 200, "reverse_task": 1, "data_status": "OK"},
+        {"report_date": "2026-12-17", "region": "South", "city": "Bangalore", "al": "AL_S", "cl": "CL_S", "source_dc": "BLR", "dexter": "BLR-DEX", "ofd": 500, "forward_task": 1, "ofp": 0, "reverse_task": 0, "data_status": "Zero OFP"},
+    ]
+    cat3_data = [
+        {"report_date": "2026-12-16", "region": "North", "city": "Gurgaon", "al": "AL_N", "cl": "CL_N", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "FWD_Alpha", "task_count": 2},
+        {"report_date": "2026-12-16", "region": "North", "city": "Gurgaon", "al": "AL_N", "cl": "CL_N", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "REV_Zeta", "task_count": 1},
+        {"report_date": "2026-12-17", "region": "South", "city": "Bangalore", "al": "AL_S", "cl": "CL_S", "source_dc": "BLR", "dexter": "BLR-DEX", "category_3": "FWD_Alpha", "task_count": 1},
+    ]
+
+    def _filter_rows(rows: List[Dict[str, Any]], params: List[Tuple[str, str]]) -> List[Dict[str, Any]]:
+        out = list(rows)
+        for k, v in params:
+            if k in ("select", "order", "limit", "offset"):
+                continue
+            if k == "report_date" and v.startswith("gte."):
+                out = [r for r in out if r["report_date"] >= v[4:]]
+            elif k == "report_date" and v.startswith("lte."):
+                out = [r for r in out if r["report_date"] <= v[4:]]
+            elif v.startswith("eq."):
+                out = [r for r in out if str(r.get(k) or "") == v[3:]]
+            elif v.startswith("in.(") and v.endswith(")"):
+                items = set(v[4:-1].split(","))
+                out = [r for r in out if str(r.get(k) or "") in items]
+        return out
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=None):
+        calls.append((method, url, params, json))
+        if method == "PATCH" and url.endswith("/rest/v1/e2e_ingest_runs"):
+            return _FakeResponse(200, [{"report_date": "2026-12-16", "gsheet_url": json.get("gsheet_url")}])
+        if method == "GET" and url.endswith("/rest/v1/e2e_task_per_1k"):
+            return _FakeResponse(200, _filter_rows(task_1k_data, params or []))
+        if method == "GET" and url.endswith("/rest/v1/e2e_dexter_task_per_1k"):
+            return _FakeResponse(200, _filter_rows(dexter_1k_data, params or []))
+        if method == "GET" and url.endswith("/rest/v1/e2e_dexter_category_3"):
+            return _FakeResponse(200, _filter_rows(cat3_data, params or []))
+        return _FakeResponse(200, [])
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+    monkeypatch.setattr(store._session, "request", fake_request)
+
+    # 1. update_ingest_gsheet_url
+    with pytest.raises(ValueError):
+        store.update_ingest_gsheet_url("bad-date", "https://example.com")
+
+    patch_res = store.update_ingest_gsheet_url("16-12-2026", "https://docs.google.com/spreadsheets/d/abc")
+    assert patch_res["success"] is True
+    assert patch_res["report_date"] == "2026-12-16"
+    assert patch_res["updated"] == 1
+    assert calls[-1][0] == "PATCH"
+    assert calls[-1][1].endswith("/rest/v1/e2e_ingest_runs")
+    assert calls[-1][2] == [("report_date", "eq.2026-12-16")]
+
+    # 2. get_e2e_filters
+    filters_res = store.get_e2e_filters(start_date="16-12-2026", end_date="17-12-2026")
+    assert filters_res == {
+        "regions": ["North", "South"],
+        "als": ["AL_N", "AL_S"],
+        "cls": ["CL_N", "CL_S"],
+        "source_dcs": ["BLR", "GUR"],
+        "dexters": ["BLR-DEX", "GRM-BDS"],
+        "categories": ["FWD_Alpha", "REV_Zeta"],
+        "data_statuses": ["OK", "Zero OFP"],
+    }
+
+    # 3. get_escalation_summary (unfiltered -> uses e2e_task_per_1k for KPIs/by_source_dc/daily_trend)
+    sum_all = store.get_escalation_summary(start_date="2026-12-16", end_date="2026-12-17")
+    assert sum_all["success"] is True
+    assert sum_all["summary"]["total_ofd"] == 1500
+    assert sum_all["summary"]["total_forward_task"] == 4
+    assert sum_all["summary"]["fwd_task_per_1k"] == pytest.approx(2.67)
+    assert sum_all["summary"]["total_ofp"] == 300
+    assert sum_all["summary"]["total_reverse_task"] == 2
+    assert sum_all["summary"]["rev_task_per_1k"] == pytest.approx(6.67)
+    assert sum_all["summary"]["total_cat3_tasks"] == 4
+    assert len(sum_all["by_region"]) == 2
+    assert len(sum_all["by_source_dc"]) == 2
+    assert len(sum_all["by_dexter"]) == 2
+    assert sum_all["by_category_3"][0] == {
+        "category_3": "FWD_Alpha",
+        "task_count": 3,
+        "share_pct": 75.0,
+        "dexter_count": 2,
+    }
+    assert [d["report_date"] for d in sum_all["daily_trend"]] == ["2026-12-16", "2026-12-17"]
+
+    # 4. get_escalation_summary (filtered by region & category_3)
+    sum_north = store.get_escalation_summary(
+        start_date="2026-12-16",
+        end_date="2026-12-17",
+        filters={"region": "North", "category_3": "REV_Zeta"},
+    )
+    assert sum_north["summary"]["total_ofd"] == 600
+    assert sum_north["summary"]["total_cat3_tasks"] == 1
+    assert len(sum_north["by_dexter"]) == 1
+    assert sum_north["by_dexter"][0]["dexter"] == "GRM-BDS"
+    assert len(sum_north["by_category_3"]) == 1
+    assert sum_north["by_category_3"][0]["category_3"] == "REV_Zeta"
+
+
+
+def test_l4d_agent_cache_refresh_and_get(monkeypatch):
+    unconf = SupabaseStore(url="", service_role_key="")
+    with pytest.raises(RuntimeError):
+        unconf.refresh_l4d_agent_cache()
+    with pytest.raises(RuntimeError):
+        unconf.get_l4d_agent_cache()
+
+    calls: List[Tuple[str, str, Any, Any]] = []
+    cache_state: Dict[str, Any] = {
+        "rows": [
+            {
+                "casper_id": "1001",
+                "agent_name": "Rahul",
+                "source_dc": "GUR",
+                "mini_dc": "GRM-BDS",
+                "last_active_date": "2026-12-16",
+                "prev_active_date": "2026-12-15",
+                "active_dates_csv": "2026-12-16,2026-12-15",
+                "latest_d1_date": "2026-12-16",
+                "window_days": 15,
+            },
+            {
+                "casper_id": "STALE99",
+                "agent_name": "Old",
+                "source_dc": "BLR",
+                "mini_dc": "BLR",
+                "last_active_date": "2026-12-01",
+                "prev_active_date": "",
+                "active_dates_csv": "2026-12-01",
+                "latest_d1_date": "2026-12-16",
+                "window_days": 15,
+            },
+        ],
+        "rpc_rows": [
+            {
+                "casper_id": "1001",
+                "agent_name": "Rahul",
+                "source_dc": "GUR",
+                "mini_dc": "GRM-BDS",
+                "last_active_date": "2026-12-17",
+                "prev_active_date": "2026-12-16",
+                "active_dates_csv": "2026-12-17,2026-12-16",
+            },
+            {
+                "casper_id": "1002",
+                "agent_name": "Priya",
+                "source_dc": "BLR",
+                "mini_dc": "BLR-DEX",
+                "last_active_date": "2026-12-17",
+                "prev_active_date": "",
+                "active_dates_csv": "2026-12-17",
+            },
+        ],
+    }
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=None):
+        calls.append((method, url, params, json))
+        if method == "POST" and url.endswith("/rest/v1/rpc/get_l4d_baseline"):
+            return _FakeResponse(200, list(cache_state["rpc_rows"]))
+        if method == "GET" and url.endswith("/rest/v1/l4d_agent_cache"):
+            p_dict = dict(params or [])
+            if p_dict.get("select") == "casper_id":
+                return _FakeResponse(
+                    200, [{"casper_id": r["casper_id"]} for r in cache_state["rows"]]
+                )
+            return _FakeResponse(200, list(cache_state["rows"]))
+        if method == "POST" and url.endswith("/rest/v1/l4d_agent_cache"):
+            by_id = {r["casper_id"]: r for r in cache_state["rows"]}
+            for rec in json or []:
+                by_id[rec["casper_id"]] = rec
+            cache_state["rows"] = list(by_id.values())
+            return _FakeResponse(200, [], headers={"Content-Range": f"*/{len(json or [])}"})
+        if method == "DELETE" and url.endswith("/rest/v1/l4d_agent_cache"):
+            p_dict = dict(params or [])
+            in_expr = p_dict.get("casper_id", "")
+            stale_set = set(in_expr[4:-1].split(",")) if in_expr.startswith("in.(") else set()
+            before = len(cache_state["rows"])
+            cache_state["rows"] = [r for r in cache_state["rows"] if r["casper_id"] not in stale_set]
+            removed = before - len(cache_state["rows"])
+            return _FakeResponse(200, [], headers={"Content-Range": f"*/{removed}"})
+        return _FakeResponse(200, [])
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+    monkeypatch.setattr(store._session, "request", fake_request)
+
+    # 1. refresh_l4d_agent_cache upserts fresh rows and deletes STALE99
+    ref = store.refresh_l4d_agent_cache(days=15)
+    assert ref["success"] is True
+    assert ref["total_agents"] == 2
+    assert ref["upserted"] == 2
+    assert ref["deleted"] == 1
+    assert ref["latest_d1_date"] == "2026-12-17"
+    assert ref["window_days"] == 15
+    assert {r["casper_id"] for r in cache_state["rows"]} == {"1001", "1002"}
+
+    # 2. get_l4d_agent_cache(15) hits cache without calling RPC
+    calls.clear()
+    hit = store.get_l4d_agent_cache(days=15)
+    assert hit == {
+        "success": True,
+        "total_agents": 2,
+        "dates_processed": ["2026-12-17"],
+        "rows": [
+            ["1001", "Rahul", "GUR", "GRM-BDS", "2026-12-17", "2026-12-16", "2026-12-17,2026-12-16"],
+            ["1002", "Priya", "BLR", "BLR-DEX", "2026-12-17", "", "2026-12-17"],
+        ],
+    }
+    assert not any("rpc/get_l4d_baseline" in u for _, u, _, _ in calls)
+
+    # 3. Empty cache falls back to refresh_l4d_agent_cache
+    cache_state["rows"] = []
+    calls.clear()
+    miss_empty = store.get_l4d_agent_cache(days=15)
+    assert miss_empty["total_agents"] == 2
+    assert any("rpc/get_l4d_baseline" in u for _, u, _, _ in calls)
+
+    # 4. Mismatched window_days (cached 15 vs requested 7) falls back to refresh
+    calls.clear()
+    miss_window = store.get_l4d_agent_cache(days=7)
+    assert miss_window["total_agents"] == 2
+    rpc_calls = [j for _, u, _, j in calls if u.endswith("/rest/v1/rpc/get_l4d_baseline")]
+    assert rpc_calls == [{"p_days": 7}]
+    assert all(r["window_days"] == 7 for r in cache_state["rows"])

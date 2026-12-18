@@ -3,6 +3,28 @@ import tempfile
 import logging
 from pathlib import Path
 
+
+def _load_dotenv(env_path: Path) -> None:
+    """Load key=value pairs from .env into os.environ without overriding existing vars."""
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
+
+
+_load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
 log = logging.getLogger("conversion_report_server.config")
 
 # Production API Key for client authentication (X-API-KEY header)
@@ -26,10 +48,18 @@ CACHE_MAX_AGE = int(os.getenv("CACHE_MAX_AGE", "7200"))  # 2 hours job metadata 
 
 # Concurrency Containment: Defaults to 1 for 512MB RAM free instances
 MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "1"))
-MAX_QUEUED_JOBS = int(os.getenv("MAX_QUEUED_JOBS", "2"))
+MAX_QUEUED_JOBS = int(os.getenv("MAX_QUEUED_JOBS", "5"))
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "250"))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming chunks
 
 log.info(f"CACHE_DIR: {CACHE_DIR}")
 log.info(f"MAX_CONCURRENT_JOBS: {MAX_CONCURRENT_JOBS}, MAX_QUEUED_JOBS: {MAX_QUEUED_JOBS}, MAX_UPLOAD_MB: {MAX_UPLOAD_MB}")
+
+# Supabase PostgREST Configuration
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+RAW_RETENTION_DAYS = int(os.getenv("RAW_RETENTION_DAYS", "10"))
+SUMMARY_RETENTION_DAYS = int(os.getenv("SUMMARY_RETENTION_DAYS", "60"))
+AGENT_RETENTION_DAYS = int(os.getenv("AGENT_RETENTION_DAYS", "60"))
+SUPABASE_BATCH_SIZE = int(os.getenv("SUPABASE_BATCH_SIZE", "1000"))

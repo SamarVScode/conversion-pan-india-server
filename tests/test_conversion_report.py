@@ -271,11 +271,17 @@ def test_upload_size_limit_and_queue_capacity_guards(monkeypatch):
 
 def test_dexter_view_present_preserves_headers_and_rows(tmp_path):
     sheets = _build_full_synthetic_sheets()
+    sheets["Agent_view"].extend([
+        ["26-11-2026", "FHR201", "Agent KHR", "CAR-KHR", 10, 10, 9, 9, "CAR-KHR"],
+        ["26-11-2026", "FHR202", "Agent GUR", "GUR", 10, 10, 9, 9, "GRM-BDS"],
+        ["26-11-2026", "FHR203", "Agent NVP", "NVP", 10, 10, 9, 9, "AMD-XYZ"],
+    ])
     dexter_rows = [
         ["DC", "L4D", "#Stores", "OFP", "Picked-up", "OFD", "Success_Del", "Productivity", "Succ_del%"],
         ["ABP", 13, 12, 2, 0, 544, 442, "45.50", "81.3%"],
         ["car-khr", 19, 17, 134, 102, 680, 576, "47.88", 0.847],
-        ["CAR_KHR", 15, 13, 189, 134, 759, 680, "72.92", 90],
+        ["GRM-BDS", 15, 13, 189, 134, 759, 680, "72.92", 90],
+        ["AMD-XYZ", 12, 10, 150, 120, 400, 360, "60.00", 0.90],
     ]
     sheets["E2E_Dexter"] = dexter_rows
 
@@ -286,22 +292,54 @@ def test_dexter_view_present_preserves_headers_and_rows(tmp_path):
     wb = openpyxl.load_workbook(out_d1)
     assert wb.sheetnames == ["D-1 DC_View", "D-1 Agent_View", "D-1 Dexter_View"]
 
+    # Existing D-1 DC_View and D-1 Agent_View still apply normalize_dc_code aliasing (CAR-KHR -> CAR)
+    ws_dc = wb["D-1 DC_View"]
+    dc_headers = [c.value for c in ws_dc[1]]
+    dc_src_col = dc_headers.index("Source_DC") + 1
+    dc_values = {ws_dc.cell(row=r, column=dc_src_col).value for r in range(2, ws_dc.max_row + 1)}
+    assert "CAR" in dc_values
+    assert "CAR-KHR" not in dc_values
+
+    ws_agent = wb["D-1 Agent_View"]
+    agent_headers = [c.value for c in ws_agent[1]]
+    agent_src_col = agent_headers.index("Source_DC") + 1
+    agent_id_col = agent_headers.index("CasperFHRID") + 1
+    agent_src_by_id = {
+        ws_agent.cell(row=r, column=agent_id_col).value: ws_agent.cell(row=r, column=agent_src_col).value
+        for r in range(2, ws_agent.max_row + 1)
+    }
+    assert agent_src_by_id["FHR201"] == "CAR"
+
     ws_dexter = wb["D-1 Dexter_View"]
     actual_headers = [c.value for c in ws_dexter[1]]
-    assert actual_headers == dexter_rows[0]
+    assert actual_headers == ["Source_DC"] + dexter_rows[0]
     assert ws_dexter.max_row == len(dexter_rows)
 
     actual_rows = [
-        [ws_dexter.cell(row=r, column=c).value for c in range(1, len(dexter_rows[0]) + 1)]
+        [ws_dexter.cell(row=r, column=c).value for c in range(1, len(actual_headers) + 1)]
         for r in range(2, ws_dexter.max_row + 1)
     ]
     assert actual_rows == [
-        ["ABP", 13, 12, 2, 0, 544, 442, "45.50", pytest.approx(0.813)],
-        ["car-khr", 19, 17, 134, 102, 680, 576, "47.88", pytest.approx(0.847)],
-        ["CAR_KHR", 15, 13, 189, 134, 759, 680, "72.92", pytest.approx(0.90)],
+        [None, "ABP", 13, 12, 2, 0, 544, 442, "45.50", pytest.approx(0.813)],
+        ["CAR-KHR", "car-khr", 19, 17, 134, 102, 680, 576, "47.88", pytest.approx(0.847)],
+        ["GUR", "GRM-BDS", 15, 13, 189, 134, 759, 680, "72.92", pytest.approx(0.90)],
+        ["NVP", "AMD-XYZ", 12, 10, 150, 120, 400, 360, "60.00", pytest.approx(0.90)],
     ]
-    assert ws_dexter.cell(row=2, column=9).number_format == "0.0%"
+    assert ws_dexter.cell(row=2, column=10).number_format == "0.0%"
     wb.close()
+
+
+def test_dexter_view_without_agent_view_falls_back_gracefully(tmp_path):
+    dexter_rows = [
+        ["DC", "L4D", "#Stores", "OFP", "Picked-up", "OFD", "Success_Del", "Productivity"],
+        ["GRM-BDS", 15, 13, 189, 134, 759, 680, 72.92],
+    ]
+    xlsx_path = _write_workbook(tmp_path / "dexter_only.xlsx", {"E2E_Dexter": dexter_rows})
+
+    df_dexter = build_dexter_view(xlsx_path)
+    assert df_dexter is not None
+    assert list(df_dexter.columns) == ["Source_DC"] + dexter_rows[0]
+    assert df_dexter["Source_DC"].tolist() == [""]
 
 
 def test_dexter_view_absent_skips_tab_without_fallback(tmp_path):
