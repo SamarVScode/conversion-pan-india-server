@@ -81,7 +81,9 @@ def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
     assert r_hub.content[:4] == b"PK\x03\x04"
     assert "GRM-UBL" in r_hub.headers.get("Content-Disposition", "")
     wb = load_workbook(io.BytesIO(r_hub.content), data_only=False)
-    assert wb.sheetnames == ["Summary", "Tickets_NonDelayed", "Tickets_Delayed_Excluded"]
+    assert wb.sheetnames == ["Summary", "Daily_Trend", "Weekly_Trend", "Tickets_NonDelayed", "Tickets_Delayed_Excluded"]
+    assert wb["Daily_Trend"].max_row >= 5
+    assert wb["Weekly_Trend"].max_row >= 5
     assert wb["Tickets_NonDelayed"].max_row == 3  # header + 2 non-delayed rows
     assert wb["Tickets_Delayed_Excluded"].max_row == 2  # header + 1 delayed row
     ws = wb["Summary"]

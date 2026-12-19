@@ -664,6 +664,120 @@ def _add_cat3_sheet(wb: Workbook, title: str, cats: Sequence[Dict[str, Any]], ba
     )
 
 
+def _add_daily_weekly_sheets(
+    wb: Workbook,
+    daily: Sequence[Dict[str, Any]],
+    weekly: Sequence[Dict[str, Any]],
+    banner_sub: str,
+) -> None:
+    """Create dedicated formula-backed `Daily_Trend` and `Weekly_Trend` (Mon–Sun) tabs."""
+    def _write_one(sheet_name: str, title: str, first_col: str, rows_src: Sequence[Dict[str, Any]], key_name: str, include_days: bool) -> None:
+        ws = wb.create_sheet(title=sheet_name[:31])
+        ws.cell(row=1, column=1, value=title).font = _F_TITLE
+        ws.cell(row=2, column=1, value=banner_sub).font = _F_SUB
+        hdr_row = 4
+        hdrs = (
+            [(first_col, 22, ""), ("Days", 8, "#,##0")]
+            if include_days
+            else [(first_col, 14, "")]
+        ) + [
+            ("OFD", 12, "#,##0"),
+            ("Fwd Tasks", 11, "#,##0"),
+            ("Fwd EI (/1k)", 12, "0.00"),
+            ("Fwd Status", 14, "center"),
+            ("OFP", 12, "#,##0"),
+            ("Rev Tasks", 11, "#,##0"),
+            ("Rev EI (/1k)", 12, "0.00"),
+            ("Rev Status", 14, "center"),
+            ("Total Tasks", 12, "#,##0"),
+        ]
+        for ci, (lbl, w, _) in enumerate(hdrs, start=1):
+            ws.cell(row=hdr_row, column=ci, value=lbl)
+            ws.column_dimensions[get_column_letter(ci)].width = w
+        _style_header_row(ws, hdr_row, len(hdrs))
+
+        c_off = 1 if include_days else 0
+        c_ofd = 2 + c_off
+        c_fwd = 3 + c_off
+        c_fei = 4 + c_off
+        c_fst = 5 + c_off
+        c_ofp = 6 + c_off
+        c_rev = 7 + c_off
+        c_rei = 8 + c_off
+        c_rst = 9 + c_off
+        c_tot = 10 + c_off
+
+        L = get_column_letter
+        for idx, r in enumerate(rows_src):
+            ri = hdr_row + 1 + idx
+            is_alt = idx % 2 == 1
+            ofd = int(r.get("ofd") or 0)
+            fwd = int(r.get("forward_task") or 0)
+            ofp = int(r.get("ofp") or 0)
+            rev = int(r.get("reverse_task") or 0)
+
+            ws.cell(row=ri, column=1, value=r.get(key_name) or "")
+            if include_days:
+                cd = ws.cell(row=ri, column=2, value=int(r.get("days_count") or 0))
+                cd.number_format = "#,##0"
+                cd.alignment = _ALIGN_CENTER
+            ws.cell(row=ri, column=c_ofd, value=ofd).number_format = "#,##0"
+            ws.cell(row=ri, column=c_fwd, value=fwd).number_format = "#,##0"
+            c_fe = ws.cell(row=ri, column=c_fei, value=f"=IF({L(c_ofd)}{ri}>0,({L(c_fwd)}{ri}/{L(c_ofd)}{ri})*1000,0)")
+            c_fe.number_format = "0.00"
+            c_fs = ws.cell(row=ri, column=c_fst, value=f'=IF({L(c_ofd)}{ri}=0,"No OFD",IF({L(c_fei)}{ri}>2.49,"HIGH (> 2.49)","OK (≤ 2.49)"))')
+            c_fs.alignment = _ALIGN_CENTER
+            ws.cell(row=ri, column=c_ofp, value=ofp).number_format = "#,##0"
+            ws.cell(row=ri, column=c_rev, value=rev).number_format = "#,##0"
+            c_re = ws.cell(row=ri, column=c_rei, value=f"=IF({L(c_ofp)}{ri}>0,({L(c_rev)}{ri}/{L(c_ofp)}{ri})*1000,0)")
+            c_re.number_format = "0.00"
+            c_rs = ws.cell(row=ri, column=c_rst, value=f'=IF({L(c_ofp)}{ri}=0,"No OFP",IF({L(c_rei)}{ri}>6.1,"HIGH (> 6.1)","OK (≤ 6.1)"))')
+            c_rs.alignment = _ALIGN_CENTER
+            ws.cell(row=ri, column=c_tot, value=f"={L(c_fwd)}{ri}+{L(c_rev)}{ri}").number_format = "#,##0"
+
+            for ci in range(1, len(hdrs) + 1):
+                cell = ws.cell(row=ri, column=ci)
+                cell.border = _BORDER_ALL
+                cell.font = _F_REG
+                if is_alt:
+                    cell.fill = _FILL_ALT
+            if ofd > 0:
+                f_hi = (fwd / ofd * 1000.0) > FWD_THRESHOLD
+                c_fs.fill = _FILL_ROSE if f_hi else _FILL_EMER
+                c_fs.font = _F_ROSE if f_hi else _F_EMER
+            if ofp > 0:
+                r_hi = (rev / ofp * 1000.0) > REV_THRESHOLD
+                c_rs.fill = _FILL_ROSE if r_hi else _FILL_EMER
+                c_rs.font = _F_ROSE if r_hi else _F_EMER
+
+        if rows_src:
+            first_d = hdr_row + 1
+            last_d = hdr_row + len(rows_src)
+            tr = last_d + 1
+            ws.cell(row=tr, column=1, value="Total / Weighted EI")
+            if include_days:
+                ws.cell(row=tr, column=2, value=f"=SUM(B{first_d}:B{last_d})").number_format = "#,##0"
+            ws.cell(row=tr, column=c_ofd, value=f"=SUM({L(c_ofd)}{first_d}:{L(c_ofd)}{last_d})").number_format = "#,##0"
+            ws.cell(row=tr, column=c_fwd, value=f"=SUM({L(c_fwd)}{first_d}:{L(c_fwd)}{last_d})").number_format = "#,##0"
+            ws.cell(row=tr, column=c_fei, value=f"=IF({L(c_ofd)}{tr}>0,({L(c_fwd)}{tr}/{L(c_ofd)}{tr})*1000,0)").number_format = "0.00"
+            ws.cell(row=tr, column=c_fst, value=f'=IF({L(c_ofd)}{tr}=0,"No OFD",IF({L(c_fei)}{tr}>2.49,"HIGH (> 2.49)","OK (≤ 2.49)"))').alignment = _ALIGN_CENTER
+            ws.cell(row=tr, column=c_ofp, value=f"=SUM({L(c_ofp)}{first_d}:{L(c_ofp)}{last_d})").number_format = "#,##0"
+            ws.cell(row=tr, column=c_rev, value=f"=SUM({L(c_rev)}{first_d}:{L(c_rev)}{last_d})").number_format = "#,##0"
+            ws.cell(row=tr, column=c_rei, value=f"=IF({L(c_ofp)}{tr}>0,({L(c_rev)}{tr}/{L(c_ofp)}{tr})*1000,0)").number_format = "0.00"
+            ws.cell(row=tr, column=c_rst, value=f'=IF({L(c_ofp)}{tr}=0,"No OFP",IF({L(c_rei)}{tr}>6.1,"HIGH (> 6.1)","OK (≤ 6.1)"))').alignment = _ALIGN_CENTER
+            ws.cell(row=tr, column=c_tot, value=f"=SUM({L(c_tot)}{first_d}:{L(c_tot)}{last_d})").number_format = "#,##0"
+            for ci in range(1, len(hdrs) + 1):
+                c = ws.cell(row=tr, column=ci)
+                c.font = _F_BOLD
+                c.fill = _FILL_SEC
+                c.border = _BORDER_ALL
+            ws.auto_filter.ref = f"A{hdr_row}:{L(len(hdrs))}{last_d}"
+        ws.freeze_panes = f"A{hdr_row + 1}"
+
+    _write_one("Daily_Trend", "Daily Escalation Trend (Weighted EI /1k)", "Date", daily, "report_date", include_days=False)
+    _write_one("Weekly_Trend", "Weekly Escalation Trend (Mon–Sun Weighted EI /1k)", "Week (Mon–Sun)", weekly, "week_label", include_days=True)
+
+
 def _add_trend_sheet(wb: Workbook, title: str, daily: Sequence[Dict[str, Any]], weekly: Sequence[Dict[str, Any]], monthly: Sequence[Dict[str, Any]]) -> None:
     headers = [
         ("Granularity", 12, "center"),
@@ -851,6 +965,9 @@ def build_escalation_xlsx(
                 ("raw-search (delayed excluded)", len(delayed), "", "", ""),
             ],
         )
+        hub_daily = hub_data.get("daily_trend") or []
+        hub_weekly = SupabaseStore._build_weekly_trend(list(hub_daily)) if hub_daily else []
+        _add_daily_weekly_sheets(wb, hub_daily, hub_weekly, f"{dexter} · {sub_base}")
         _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
         _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
 
@@ -929,6 +1046,7 @@ def build_escalation_xlsx(
         )
 
         if v == "overview":
+            _add_daily_weekly_sheets(wb, sm.get("daily_trend") or [], sm.get("weekly_trend") or [], sub_base)
             _add_trend_sheet(wb, "Daily_Weekly_Monthly", sm.get("daily_trend") or [], sm.get("weekly_trend") or [], sm.get("monthly_trend") or [])
             _add_source_dc_sheet(wb, "By_Source_DC", dcs, sub_base)
             _add_hub_ledger_sheet(wb, "By_Hub_Dexter", hubs, sub_base)
@@ -958,17 +1076,19 @@ def build_escalation_xlsx(
                 _write_generic_table_sheet(wb, title, hdrs, rws, banner_title=f"Performance {title.replace('_', ' ')}", ei_cols={4: FWD_THRESHOLD, 7: REV_THRESHOLD})
             _add_hub_ledger_sheet(wb, "All_Hubs", hubs, sub_base)
             _add_cat3_sheet(wb, "Category_3", cats, sub_base)
+            _add_daily_weekly_sheets(wb, sm.get("daily_trend") or [], sm.get("weekly_trend") or [], sub_base)
 
         elif v == "al":
+            _add_daily_weekly_sheets(wb, sm.get("daily_trend") or [], sm.get("weekly_trend") or [], sub_base)
             _add_source_dc_sheet(wb, "Source_DCs", dcs, sub_base)
             _add_hub_ledger_sheet(wb, "AL_Hubs", hubs, sub_base)
             _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
             _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
 
         elif v == "source_dc":
+            _add_daily_weekly_sheets(wb, sm.get("daily_trend") or [], sm.get("weekly_trend") or [], sub_base)
             _add_source_dc_sheet(wb, "Source_DC_Summary", dcs, sub_base)
             _add_hub_ledger_sheet(wb, "Child_Hubs", hubs, sub_base)
-            _add_trend_sheet(wb, "Daily_Trend", sm.get("daily_trend") or [], sm.get("weekly_trend") or [], sm.get("monthly_trend") or [])
             if include_tickets:
                 _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
                 _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
