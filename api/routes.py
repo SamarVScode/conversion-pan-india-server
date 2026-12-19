@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, Query, File, Form, UploadFile, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -25,6 +25,7 @@ from core.supabase_store import (
     clear_shared_analytics_cache,
     get_supabase_store,
 )
+from generators.escalation_xlsx_exporter import build_escalation_xlsx
 from generators.l4d_dashboard_engine import (
     build_mapping_index,
     compute_l4d_dashboard,
@@ -911,6 +912,64 @@ async def get_e2e_escalation_hub_weekly(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/e2e-task/export-xlsx")
+async def export_e2e_escalation_xlsx(
+    view: str = Query("overview"),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    city: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    data_status: Optional[str] = Query(None),
+    category_3: Optional[str] = Query(None),
+    leg: Optional[str] = Query(None),
+    status_status: Optional[str] = Query(None),
+    cts_cohort: Optional[str] = Query(None),
+    dimension: str = Query("dexter"),
+    matrix_dimension: str = Query("region"),
+    min_vol: int = Query(0, ge=0),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    clean_filters = _clean_route_filters(
+        {
+            "region": region,
+            "city": city,
+            "al": al,
+            "cl": cl,
+            "source_dc": source_dc,
+            "dexter": dexter,
+            "data_status": data_status,
+            "category_3": category_3,
+            "leg": leg,
+            "status_status": status_status,
+            "cts_cohort": cts_cohort,
+        }
+    )
+    try:
+        xlsx_bytes, filename = await _run_supabase_async(
+            build_escalation_xlsx,
+            store,
+            view=view,
+            start_date=start_date,
+            end_date=end_date,
+            filters=clean_filters,
+            dimension=dimension,
+            min_vol=min_vol,
+            matrix_dimension=matrix_dimension,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/e2e-task/escalation-backlog")

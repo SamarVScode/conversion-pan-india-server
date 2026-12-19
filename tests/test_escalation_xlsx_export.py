@@ -1,0 +1,125 @@
+import io
+import requests
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+
+from app import create_app
+from core.auth import REQUIRED_API_KEY
+from core.supabase_store import SupabaseStore, reset_shared_supabase_store
+
+
+class _FakeResp:
+    def __init__(self, status_code, payload, headers=None):
+        self.status_code = status_code
+        self._payload = payload
+        self.headers = headers or {}
+        self.ok = 200 <= status_code < 300
+        self.text = ""
+
+    def json(self):
+        return self._payload
+
+
+def _patch_store(monkeypatch):
+    reset_shared_supabase_store()
+    dc_mapping = [
+        {"dc_code": "GRM-UBL", "source_dc": "GUR", "mensa_al": "Hargyan", "mensa_cl": "Mohit Yadav", "zone": "North"},
+        {"dc_code": "BLR-1", "source_dc": "BLR", "mensa_al": "AL_S", "mensa_cl": "CL_S", "zone": "South"},
+    ]
+    dexter_rows = [
+        {"report_date": "2026-12-10", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-UBL", "ofd": 500, "forward_task": 2, "ofp": 100, "reverse_task": 1, "data_status": "OK"},
+        {"report_date": "2026-12-18", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-UBL", "ofd": 674, "forward_task": 24, "ofp": 338, "reverse_task": 33, "data_status": "OK"},
+        {"report_date": "2026-12-18", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "BLR-1", "ofd": 100, "forward_task": 1, "ofp": 50, "reverse_task": 0, "data_status": "OK"},
+    ]
+    cat3_rows = [
+        {"report_date": "2026-12-18", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Incorrectly Marked Delivered", "task_count": 4},
+        {"report_date": "2026-12-18", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Disputing pick up attempt", "task_count": 1},
+        {"report_date": "2026-12-18", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "SDA misbehaviour against children", "task_count": 1},
+    ]
+    raw_rows = [
+        {"id": 1, "report_date": "2026-12-18", "final_tracking_no": "MYS1", "fwd_tracking_no": "MYS1", "rev_tracking_no": "", "leg_flag": "FORWARD", "category_3": "Incorrectly Marked Delivered", "status_status": "Open", "cts_cohort": "Trusted", "item_mrp_value": 4900.0, "source_dc": "GUR", "dexter": "GRM-UBL", "region": "North", "city": "Gurgaon", "manager": "Mgr"},
+        {"id": 2, "report_date": "2026-12-18", "final_tracking_no": "MYS2", "fwd_tracking_no": "", "rev_tracking_no": "MYS2", "leg_flag": "REVERSE", "category_3": "Disputing pick up attempt", "status_status": "Closed", "cts_cohort": None, "item_mrp_value": 1500.0, "source_dc": "GUR", "dexter": "GRM-UBL", "region": "North", "city": "Gurgaon", "manager": "Mgr"},
+        {"id": 3, "report_date": "2026-12-18", "final_tracking_no": "MYS3", "fwd_tracking_no": "MYS3", "rev_tracking_no": "", "leg_flag": "DELAYED_DELIVERY", "category_3": "Promise date crossed Not Reached DC", "status_status": "Open", "cts_cohort": "Fair", "item_mrp_value": 2000.0, "source_dc": "GUR", "dexter": "GRM-UBL", "region": "North", "city": "Gurgaon", "manager": "Mgr"},
+    ]
+
+    def fake_request(self, method, url, params=None, json=None, headers=None, timeout=None):
+        if method == "GET" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResp(200, list(dc_mapping))
+        if method == "GET" and url.endswith("/rest/v1/e2e_dexter_task_per_1k"):
+            return _FakeResp(200, list(dexter_rows))
+        if method == "GET" and url.endswith("/rest/v1/e2e_dexter_category_3"):
+            return _FakeResp(200, list(cat3_rows))
+        if method == "GET" and url.endswith("/rest/v1/e2e_raw_data"):
+            resp_headers = {}
+            if headers and "count=exact" in headers.get("Prefer", ""):
+                resp_headers["Content-Range"] = f"0-{len(raw_rows)-1}/{len(raw_rows)}"
+            return _FakeResp(200, list(raw_rows), headers=resp_headers)
+        return _FakeResp(200, [])
+
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+    monkeypatch.setattr(requests.Session, "request", fake_request)
+
+
+def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
+    _patch_store(monkeypatch)
+    app = create_app()
+    client = TestClient(app)
+    headers = {"X-API-KEY": REQUIRED_API_KEY}
+
+    # Auth & validation checks
+    assert client.get("/e2e-task/export-xlsx").status_code == 403
+    assert client.get("/e2e-task/export-xlsx?view=invalid", headers=headers).status_code == 400
+    assert client.get("/e2e-task/export-xlsx?view=hub_detail", headers=headers).status_code == 400
+
+    # hub_detail: exact verification format with live formulas & delayed isolation
+    r_hub = client.get(
+        "/e2e-task/export-xlsx?view=hub_detail&dexter=GRM-UBL&start_date=2026-12-18&end_date=2026-12-18",
+        headers=headers,
+    )
+    assert r_hub.status_code == 200
+    assert r_hub.content[:4] == b"PK\x03\x04"
+    assert "GRM-UBL" in r_hub.headers.get("Content-Disposition", "")
+    wb = load_workbook(io.BytesIO(r_hub.content), data_only=False)
+    assert wb.sheetnames == ["Summary", "Tickets_NonDelayed", "Tickets_Delayed_Excluded"]
+    assert wb["Tickets_NonDelayed"].max_row == 3  # header + 2 non-delayed rows
+    assert wb["Tickets_Delayed_Excluded"].max_row == 2  # header + 1 delayed row
+    ws = wb["Summary"]
+    formulas = [
+        ws.cell(r, c).value
+        for r in range(1, ws.max_row + 1)
+        for c in range(1, ws.max_column + 1)
+        if isinstance(ws.cell(r, c).value, str) and ws.cell(r, c).value.startswith("=")
+    ]
+    assert any("COUNTIF(Tickets_NonDelayed" in f for f in formulas)
+    assert any("COUNTIFS(Tickets_NonDelayed" in f for f in formulas)
+    assert any("SUMIF(Tickets_NonDelayed" in f for f in formulas)
+    assert all("#REF!" not in f for f in formulas)
+
+    # All other views build cleanly without error
+    expected_tabs = {
+        "overview": "By_Hub_Dexter",
+        "hierarchy": "By_CL",
+        "al": "AL_Hubs",
+        "source_dc": "Source_DC_Summary",
+        "hubs": "Hub_Ledger",
+        "weekly": "Weekly_Matrix",
+        "cat3": "All_Category_3",
+        "audit": "Backlog_By_Cat3",
+        "pivot": "Cross_Pivot_Matrix",
+    }
+    for v, must_tab in expected_tabs.items():
+        extra = "&al=Hargyan" if v == "al" else ("&source_dc=GUR" if v == "source_dc" else "")
+        r = client.get(
+            f"/e2e-task/export-xlsx?view={v}&start_date=2026-12-10&end_date=2026-12-18{extra}",
+            headers=headers,
+        )
+        assert r.status_code == 200, f"view={v} failed: {r.text}"
+        wbi = load_workbook(io.BytesIO(r.content), data_only=False)
+        assert "Summary" in wbi.sheetnames
+        assert must_tab in wbi.sheetnames, f"view={v} missing {must_tab}: {wbi.sheetnames}"
+        if v == "cat3":
+            # Verify Safety/Critical tagging
+            cat_ws = wbi["All_Category_3"]
+            severities = [cat_ws.cell(row, 4).value for row in range(2, cat_ws.max_row + 1)]
+            assert "Safety / Critical" in severities
