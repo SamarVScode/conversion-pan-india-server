@@ -21,7 +21,7 @@ import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 
-from config.dc_config import normalize_dc_code
+from config.dc_config import DC_ALIASES_MAP, normalize_dc_code
 from config.settings import (
     AGENT_RETENTION_DAYS,
     RAW_RETENTION_DAYS,
@@ -130,19 +130,53 @@ _REVERSE_CATEGORY_KEYS: Set[str] = {
 }
 
 
+def _normalize_cat3_str(val: Any) -> str:
+    """Clean and collapse internal whitespace in a `category_3` label."""
+    clean = _to_clean_str(val)
+    return " ".join(clean.split()) if clean else ""
+
+
 def _is_delayed_category3(cat3: Any) -> bool:
-    s = (_to_clean_str(cat3) or "").casefold()
+    s = _normalize_cat3_str(cat3).casefold()
     return bool(s) and s in _DELAYED_CATEGORY_KEYS
 
 
 def _resolve_category3_leg(cat3: Any) -> str:
     """Classify a `category_3` label into `DELAYED_DELIVERY`, `REVERSE`, or `FORWARD`."""
-    s = (_to_clean_str(cat3) or "").casefold()
+    s = _normalize_cat3_str(cat3).casefold()
     if s in _DELAYED_CATEGORY_KEYS:
         return "DELAYED_DELIVERY"
     if s in _REVERSE_CATEGORY_KEYS:
         return "REVERSE"
     return "FORWARD"
+
+
+def _expand_dc_aliases(dc_codes: Iterable[str]) -> List[str]:
+    """Expand DC codes with canonical/alias variants configured in `DC_ALIASES_MAP`."""
+    codes = [str(c).strip() for c in dc_codes if c is not None and str(c).strip()]
+    if not codes:
+        return []
+    alias_targets = set(DC_ALIASES_MAP.values())
+    relevant_canons: Set[str] = set()
+    for code in codes:
+        cu = code.upper()
+        canon = normalize_dc_code(code).upper()
+        if cu in DC_ALIASES_MAP or canon in alias_targets:
+            relevant_canons.add(canon)
+    if not relevant_canons:
+        return codes
+
+    seen_upper: Set[str] = {c.upper() for c in codes}
+    expanded: List[str] = list(codes)
+    for canon in sorted(relevant_canons):
+        if canon not in seen_upper:
+            expanded.append(canon)
+            seen_upper.add(canon)
+    for alias_upper, target_upper in sorted(DC_ALIASES_MAP.items()):
+        if target_upper in relevant_canons and alias_upper not in seen_upper:
+            expanded.append(alias_upper)
+            seen_upper.add(alias_upper)
+    return expanded
 
 
 def _canonical_rank(label: str, weight: int) -> Tuple[int, int, int, int, int, str]:
@@ -1408,6 +1442,26 @@ class SupabaseStore:
         if exclude_delayed and "leg_flag" not in db_filters:
             db_filters["leg_flag"] = "neq.DELAYED_DELIVERY"
 
+        if "source_dc" in db_filters:
+            raw_src = db_filters["source_dc"]
+            src_vals: Optional[List[str]] = None
+            if isinstance(raw_src, (list, tuple, set)):
+                src_vals = [str(v).strip() for v in raw_src if v is not None and str(v).strip()]
+            else:
+                src_str = str(raw_src).strip()
+                if src_str.startswith("in.(") and src_str.endswith(")"):
+                    src_vals = sorted(self._parse_filter_values(src_str) or set())
+                elif src_str.startswith("eq.") or not any(
+                    src_str.startswith(op) for op in _POSTGREST_OPS
+                ):
+                    val = src_str[3:].strip() if src_str.startswith("eq.") else src_str
+                    if val:
+                        src_vals = [val]
+            if src_vals:
+                expanded_src = _expand_dc_aliases(src_vals)
+                if len(expanded_src) > len(src_vals):
+                    db_filters["source_dc"] = self._format_in_filter(sorted(expanded_src))
+
         # Case-insensitive matching for category_3 when eq./in./bare value(s) are passed
         cat3_allowed_cf: Optional[Set[str]] = None
         extra_or_clauses: List[str] = []
@@ -1489,8 +1543,12 @@ class SupabaseStore:
                 if not matched_dexters and not matched_source_dcs:
                     return [], 0
 
-                if not missing_src_for_dex and 0 < len(matched_source_dcs) <= 150:
-                    db_filters["source_dc"] = self._format_in_filter(sorted(matched_source_dcs))
+                if not missing_src_for_dex and matched_source_dcs:
+                    expanded_source_dcs = _expand_dc_aliases(matched_source_dcs)
+                    if 0 < len(expanded_source_dcs) <= 150:
+                        db_filters["source_dc"] = self._format_in_filter(sorted(expanded_source_dcs))
+                    elif 0 < len(matched_source_dcs) <= 150:
+                        db_filters["source_dc"] = self._format_in_filter(sorted(matched_source_dcs))
                 elif 0 < len(matched_dexters) <= 150 and not matched_source_dcs:
                     db_filters["dexter"] = self._format_in_filter(sorted(matched_dexters))
 
@@ -2453,22 +2511,29 @@ class SupabaseStore:
             r for r in raw_cat3_rows if not _is_delayed_category3(r.get("category_3"))
         ]
         cat3_canon = _build_case_canonical_map(
-            (r.get("category_3"), _to_clean_int(r.get("task_count")) or 1)
+            (_normalize_cat3_str(r.get("category_3")), _to_clean_int(r.get("task_count")) or 1)
             for r in non_delayed
         )
 
         prepared: List[Dict[str, Any]] = []
         for r in self._enrich_al_cl_rows(non_delayed, by_dexter, by_source_dc):
-            raw_cat = _to_clean_str(r.get("category_3"))
-            if not raw_cat:
+            norm_cat = _normalize_cat3_str(r.get("category_3"))
+            if not norm_cat:
                 continue
-            canon_cat = cat3_canon.get(raw_cat.casefold(), raw_cat)
+            canon_cat = cat3_canon.get(norm_cat.casefold(), norm_cat)
             leg = _resolve_category3_leg(canon_cat)
             if leg == "DELAYED_DELIVERY":
                 continue
             prepared.append({**r, "category_3": canon_cat, "_leg": leg})
 
-        prepared = self._filter_rows_by_cf(prepared, clean_filters, ("al", "cl", "category_3"))
+        cat3_filters = dict(clean_filters)
+        if "category_3" in cat3_filters:
+            parsed_cats = self._parse_filter_values(cat3_filters["category_3"])
+            if parsed_cats:
+                cat3_filters["category_3"] = [
+                    _normalize_cat3_str(v) for v in parsed_cats if _normalize_cat3_str(v)
+                ]
+        prepared = self._filter_rows_by_cf(prepared, cat3_filters, ("al", "cl", "category_3"))
 
         if leg_filter in ("FORWARD", "REVERSE"):
             prepared = [r for r in prepared if r.get("_leg") == leg_filter]
@@ -2773,6 +2838,110 @@ class SupabaseStore:
             )
         return monthly_trend
 
+    @staticmethod
+    def _build_cat3_daily_trend(
+        daily_trend: List[Dict[str, Any]],
+        cat3_rows: List[Dict[str, Any]],
+        by_category_3: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Aggregate daily counts across all non-delayed categories ordered by `by_category_3`."""
+        if not daily_trend or not by_category_3:
+            return []
+        cat_names = [c["category_3"] for c in by_category_3]
+        cat_set = set(cat_names)
+        cat_by_day: Dict[str, Counter] = {}
+        for r in cat3_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            cat3 = _to_clean_str(r.get("category_3"))
+            cnt = _to_clean_int(r.get("task_count")) or 0
+            if d_iso and cat3 in cat_set and cnt > 0:
+                cat_by_day.setdefault(d_iso, Counter())[cat3] += cnt
+
+        cat3_daily_trend: List[Dict[str, Any]] = []
+        for day_row in daily_trend:
+            d_iso = day_row["report_date"]
+            day_cnts = cat_by_day.get(d_iso, Counter())
+            ordered_counts = {
+                cat: day_cnts[cat] for cat in cat_names if day_cnts.get(cat, 0) > 0
+            }
+            cat3_daily_trend.append({"report_date": d_iso, "counts": ordered_counts})
+        return cat3_daily_trend
+
+    def _load_scoped_dexter_and_cat3(
+        self,
+        start_date: Any,
+        end_date: Any,
+        clean_filters: Dict[str, Any],
+        leg_filter: Optional[str],
+        fetch_cat3: bool = True,
+    ) -> Tuple[
+        List[Dict[str, Any]],
+        List[Dict[str, Any]],
+        Dict[str, Tuple[str, str]],
+        Dict[str, Tuple[str, str]],
+    ]:
+        """Fetch, enrich, and cross-filter `e2e_dexter_task_per_1k` and `e2e_dexter_category_3`."""
+        dexter_filter_keys = ("region", "city", "source_dc", "dexter", "data_status")
+        cat3_filter_keys = ("region", "city", "source_dc", "dexter")
+        dexter_filters = {k: clean_filters[k] for k in dexter_filter_keys if k in clean_filters}
+
+        dexter_rows = self._paginated_get(
+            "e2e_dexter_task_per_1k",
+            params=self._build_query_params(
+                start_date=start_date, end_date=end_date, filters=dexter_filters or None
+            ),
+            order="report_date.asc,dexter.asc",
+            limit=100000,
+            offset=0,
+        )
+
+        by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
+        dexter_rows = self._filter_rows_by_cf(
+            self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc),
+            clean_filters,
+            ("al", "cl"),
+        )
+
+        cat3_rows: List[Dict[str, Any]] = []
+        need_cat3 = fetch_cat3 or ("category_3" in clean_filters)
+        if need_cat3:
+            cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
+            raw_cat3_rows = self._paginated_get(
+                "e2e_dexter_category_3",
+                params=self._build_query_params(
+                    start_date=start_date, end_date=end_date, filters=cat3_filters or None
+                ),
+                order="report_date.asc,dexter.asc,category_3.asc",
+                limit=100000,
+                offset=0,
+            )
+            cat3_rows = self._prepare_cat3_rows(
+                raw_cat3_rows, by_dexter, by_source_dc, clean_filters, leg_filter
+            )
+            if "category_3" in clean_filters:
+                cat_pairs = {
+                    (
+                        normalize_iso_date(r.get("report_date")) or "",
+                        _to_clean_str(r.get("dexter")) or "",
+                    )
+                    for r in cat3_rows
+                }
+                dexter_rows = [
+                    r
+                    for r in dexter_rows
+                    if (
+                        normalize_iso_date(r.get("report_date")) or "",
+                        _to_clean_str(r.get("dexter")) or "",
+                    )
+                    in cat_pairs
+                ]
+            if "data_status" in clean_filters:
+                cat3_rows = self._cross_filter_cat3_by_dexter(cat3_rows, dexter_rows)
+
+        if not fetch_cat3:
+            cat3_rows = []
+        return dexter_rows, cat3_rows, by_dexter, by_source_dc
+
     def get_e2e_filters(
         self,
         start_date: Any = None,
@@ -2818,12 +2987,14 @@ class SupabaseStore:
         dexter_rows = self._paginated_get(
             "e2e_dexter_task_per_1k",
             params=_date_params("region,source_dc,dexter,data_status"),
+            order="report_date.asc,dexter.asc",
             limit=100000,
             offset=0,
         )
         cat3_rows = self._paginated_get(
             "e2e_dexter_category_3",
             params=_date_params("region,source_dc,dexter,category_3"),
+            order="report_date.asc,dexter.asc,category_3.asc",
             limit=100000,
             offset=0,
         )
@@ -2847,14 +3018,14 @@ class SupabaseStore:
             r for r in cat3_rows if not _is_delayed_category3(r.get("category_3"))
         ]
         cat3_canon = _build_case_canonical_map(
-            (r.get("category_3"), 1) for r in non_delayed_cat3
+            (_normalize_cat3_str(r.get("category_3")), 1) for r in non_delayed_cat3
         )
         cat3_rows = [
             {
                 **r,
                 "category_3": cat3_canon.get(
-                    (_to_clean_str(r.get("category_3")) or "").casefold(),
-                    _to_clean_str(r.get("category_3")) or "",
+                    _normalize_cat3_str(r.get("category_3")).casefold(),
+                    _normalize_cat3_str(r.get("category_3")),
                 ),
             }
             for r in self._enrich_al_cl_rows(non_delayed_cat3, by_dexter, by_source_dc)
@@ -2947,64 +3118,23 @@ class SupabaseStore:
         leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
         leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
 
-        dexter_filter_keys = ("region", "city", "source_dc", "dexter", "data_status")
-        cat3_filter_keys = ("region", "city", "source_dc", "dexter")
-        dexter_filters = {k: clean_filters[k] for k in dexter_filter_keys if k in clean_filters}
-        cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
-        task1k_filters = {"source_dc": clean_filters["source_dc"]} if "source_dc" in clean_filters else None
-
-        dexter_rows = self._paginated_get(
-            "e2e_dexter_task_per_1k",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=dexter_filters or None
-            ),
-            order="report_date.asc,dexter.asc",
-            limit=100000,
-            offset=0,
+        dexter_rows, cat3_rows, by_dexter, by_source_dc = self._load_scoped_dexter_and_cat3(
+            start_date=start_date,
+            end_date=end_date,
+            clean_filters=clean_filters,
+            leg_filter=leg_filter,
+            fetch_cat3=True,
         )
-        raw_cat3_rows = self._paginated_get(
-            "e2e_dexter_category_3",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=cat3_filters or None
-            ),
-            order="report_date.asc,dexter.asc",
-            limit=100000,
-            offset=0,
-        )
-
-        # Enrich al/cl from dc_mapping and apply al/cl/category_3/leg filters in memory
-        by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
-        dexter_rows = self._filter_rows_by_cf(
-            self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc),
-            clean_filters,
-            ("al", "cl"),
-        )
-
-        cat3_rows = self._prepare_cat3_rows(
-            raw_cat3_rows, by_dexter, by_source_dc, clean_filters, leg_filter
-        )
-
-        # Cross-filter dexter_rows <-> cat3_rows when category_3 or data_status is applied
-        if "category_3" in clean_filters:
-            cat_pairs = {
-                (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
-                for r in cat3_rows
-            }
-            dexter_rows = [
-                r
-                for r in dexter_rows
-                if (normalize_iso_date(r.get("report_date")) or "", _to_clean_str(r.get("dexter")) or "")
-                in cat_pairs
-            ]
-        if "data_status" in clean_filters:
-            cat3_rows = self._cross_filter_cat3_by_dexter(cat3_rows, dexter_rows)
 
         has_sub_dc_filter = any(
             k in clean_filters
             for k in ("region", "city", "al", "cl", "dexter", "data_status", "category_3")
         )
         task_1k_rows: List[Dict[str, Any]] = []
-        if not has_sub_dc_filter:
+        if not dexter_rows and not has_sub_dc_filter:
+            task1k_filters = (
+                {"source_dc": clean_filters["source_dc"]} if "source_dc" in clean_filters else None
+            )
             task_1k_rows = self._paginated_get(
                 "e2e_task_per_1k",
                 params=self._build_query_params(
@@ -3015,8 +3145,7 @@ class SupabaseStore:
                 offset=0,
             )
 
-        use_task_1k = (not has_sub_dc_filter) and len(task_1k_rows) > 0
-        kpi_source_rows = task_1k_rows if use_task_1k else dexter_rows
+        kpi_source_rows = dexter_rows if dexter_rows else task_1k_rows
 
         # Metadata lookup and dexter count per source_dc from dexter_rows/cat3_rows
         dc_meta: Dict[str, Dict[str, str]] = {}
@@ -3328,25 +3457,7 @@ class SupabaseStore:
         daily_trend = self._build_daily_trend(kpi_source_rows, cat3_rows, leg_filter)
         weekly_trend = self._build_weekly_trend(daily_trend)
         monthly_trend = self._build_monthly_trend(daily_trend, kpi_source_rows, dexter_rows)
-
-        top_cat_names = [c["category_3"] for c in by_category_3[:15]]
-        top_cat_set = set(top_cat_names)
-        cat_by_day: Dict[str, Counter] = {}
-        for r in cat3_rows:
-            d_iso = normalize_iso_date(r.get("report_date"))
-            cat3 = _to_clean_str(r.get("category_3"))
-            cnt = _to_clean_int(r.get("task_count")) or 0
-            if d_iso and cat3 in top_cat_set and cnt > 0:
-                cat_by_day.setdefault(d_iso, Counter())[cat3] += cnt
-
-        cat3_daily_trend = []
-        for day_row in daily_trend:
-            d_iso = day_row["report_date"]
-            day_cnts = cat_by_day.get(d_iso, Counter())
-            ordered_counts = {
-                cat: day_cnts[cat] for cat in top_cat_names if day_cnts.get(cat, 0) > 0
-            }
-            cat3_daily_trend.append({"report_date": d_iso, "counts": ordered_counts})
+        cat3_daily_trend = self._build_cat3_daily_trend(daily_trend, cat3_rows, by_category_3)
 
         return self._cache_set(
             cache_key,
@@ -3420,7 +3531,7 @@ class SupabaseStore:
             params=self._build_query_params(
                 start_date=start_date, end_date=end_date, filters=cat3_filters or None
             ),
-            order="report_date.asc,dexter.asc",
+            order="report_date.asc,dexter.asc,category_3.asc",
             limit=100000,
             offset=0,
         )
@@ -3438,6 +3549,7 @@ class SupabaseStore:
                 params=self._build_query_params(
                     start_date=start_date, end_date=end_date, filters=dexter_filters or None
                 ),
+                order="report_date.asc,dexter.asc",
                 limit=100000,
                 offset=0,
             )
@@ -3589,7 +3701,7 @@ class SupabaseStore:
             params=self._build_query_params(
                 start_date=start_date, end_date=end_date, filters=eq_filter
             ),
-            order="report_date.asc",
+            order="report_date.asc,dexter.asc",
             limit=100000,
             offset=0,
         )
@@ -3598,7 +3710,7 @@ class SupabaseStore:
             params=self._build_query_params(
                 start_date=start_date, end_date=end_date, filters=eq_filter
             ),
-            order="report_date.asc",
+            order="report_date.asc,dexter.asc,category_3.asc",
             limit=100000,
             offset=0,
         )
@@ -3684,6 +3796,7 @@ class SupabaseStore:
                 "weekly_trend": [],
                 "monthly_trend": [],
                 "by_category_3": [],
+                "cat3_daily_trend": [],
             }
 
         s_iso = normalize_iso_date(start_date) if start_date is not None else None
@@ -3702,44 +3815,13 @@ class SupabaseStore:
         leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
         leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
 
-        dexter_filter_keys = ("region", "city", "source_dc", "dexter", "data_status")
-        cat3_filter_keys = ("region", "city", "source_dc", "dexter")
-        dexter_filters = {k: clean_filters[k] for k in dexter_filter_keys if k in clean_filters}
-
-        dexter_rows = self._paginated_get(
-            "e2e_dexter_task_per_1k",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=dexter_filters or None
-            ),
-            order="report_date.asc,dexter.asc",
-            limit=100000,
-            offset=0,
+        dexter_rows, cat3_rows, _, _ = self._load_scoped_dexter_and_cat3(
+            start_date=start_date,
+            end_date=end_date,
+            clean_filters=clean_filters,
+            leg_filter=leg_filter,
+            fetch_cat3=include_cat3,
         )
-
-        by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
-        dexter_rows = self._filter_rows_by_cf(
-            self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc),
-            clean_filters,
-            ("al", "cl"),
-        )
-
-        cat3_rows: List[Dict[str, Any]] = []
-        if include_cat3:
-            cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
-            raw_cat3_rows = self._paginated_get(
-                "e2e_dexter_category_3",
-                params=self._build_query_params(
-                    start_date=start_date, end_date=end_date, filters=cat3_filters or None
-                ),
-                order="report_date.asc,dexter.asc",
-                limit=100000,
-                offset=0,
-            )
-            cat3_rows = self._prepare_cat3_rows(
-                raw_cat3_rows, by_dexter, by_source_dc, clean_filters, leg_filter
-            )
-            if "data_status" in clean_filters:
-                cat3_rows = self._cross_filter_cat3_by_dexter(cat3_rows, dexter_rows)
 
         summary = self._build_kpi_summary(dexter_rows, dexter_rows, cat3_rows, leg_filter)
         daily_trend = self._build_daily_trend(dexter_rows, cat3_rows, leg_filter)
@@ -3747,6 +3829,11 @@ class SupabaseStore:
         monthly_trend = self._build_monthly_trend(daily_trend, dexter_rows, dexter_rows)
         by_category_3 = (
             self._build_by_category_3(cat3_rows, summary["total_cat3_tasks"])
+            if include_cat3
+            else []
+        )
+        cat3_daily_trend = (
+            self._build_cat3_daily_trend(daily_trend, cat3_rows, by_category_3)
             if include_cat3
             else []
         )
@@ -3761,6 +3848,7 @@ class SupabaseStore:
                 "weekly_trend": weekly_trend,
                 "monthly_trend": monthly_trend,
                 "by_category_3": by_category_3,
+                "cat3_daily_trend": cat3_daily_trend,
             },
         )
 

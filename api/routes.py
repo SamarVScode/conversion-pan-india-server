@@ -845,6 +845,7 @@ async def get_e2e_escalation_trend(
     source_dc: Optional[str] = Query(None),
     dexter: Optional[str] = Query(None),
     data_status: Optional[str] = Query(None),
+    category_3: Optional[str] = Query(None),
     leg: Optional[str] = Query(None),
     include_cat3: bool = Query(True),
     x_api_key: Optional[str] = Depends(verify_api_key),
@@ -859,6 +860,7 @@ async def get_e2e_escalation_trend(
             "source_dc": source_dc,
             "dexter": dexter,
             "data_status": data_status,
+            "category_3": category_3,
             "leg": leg,
         }
     )

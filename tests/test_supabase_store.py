@@ -1131,16 +1131,20 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
         "cts_cohorts": [],
     }
 
-    # 3. get_escalation_summary (unfiltered -> uses e2e_task_per_1k for KPIs/by_source_dc/daily_trend)
+    # 3. get_escalation_summary (canonical e2e_dexter_task_per_1k across KPIs/by_region/by_source_dc/by_dexter/daily_trend)
     sum_all = store.get_escalation_summary(start_date="2026-12-16", end_date="2026-12-17")
     assert sum_all["success"] is True
-    assert sum_all["summary"]["total_ofd"] == 1700
-    assert sum_all["summary"]["total_forward_task"] == 5
-    assert sum_all["summary"]["fwd_task_per_1k"] == pytest.approx(2.94)
-    assert sum_all["summary"]["total_ofp"] == 350
-    assert sum_all["summary"]["total_reverse_task"] == 2
-    assert sum_all["summary"]["rev_task_per_1k"] == pytest.approx(5.71)
+    assert sum_all["summary"]["total_ofd"] == 1300
+    assert sum_all["summary"]["total_forward_task"] == 4
+    assert sum_all["summary"]["fwd_task_per_1k"] == pytest.approx(3.08)
+    assert sum_all["summary"]["total_ofp"] == 250
+    assert sum_all["summary"]["total_reverse_task"] == 1
+    assert sum_all["summary"]["rev_task_per_1k"] == pytest.approx(4.0)
+    assert sum_all["summary"]["total_tasks"] == 5
     assert sum_all["summary"]["total_cat3_tasks"] == 5
+    assert sum(r["total_tasks"] for r in sum_all["by_region"]) == 5
+    assert sum(r["total_tasks"] for r in sum_all["by_source_dc"]) == 5
+    assert sum(r["total_tasks"] for r in sum_all["by_dexter"]) == 5
     assert len(sum_all["by_region"]) == 3
     assert len(sum_all["by_source_dc"]) == 3
     assert len(sum_all["by_dexter"]) == 3
@@ -1984,6 +1988,23 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
         "Prepaid Order/Tips/OCTRAI/Change not Ret",
         "Disputing Pick Up Attempt",
     ]
+    assert len(trend["cat3_daily_trend"]) == 2
+    assert dict(cat3_requests[-1])["order"] == "report_date.asc,dexter.asc,category_3.asc"
+
+    trend_cat3 = store.get_escalation_trend(
+        start_date="2026-12-07",
+        end_date="2026-12-14",
+        filters={"al": "AL_North", "category_3": "Disputing Pick Up Attempt"},
+        include_cat3=True,
+    )
+    assert [c["category_3"] for c in trend_cat3["by_category_3"]] == ["Disputing Pick Up Attempt"]
+    assert trend_cat3["summary"]["total_cat3_tasks"] == sum(
+        c["task_count"] for c in trend_cat3["by_category_3"]
+    )
+    assert all(
+        "Prepaid Order/Tips/OCTRAI/Change not Ret" not in d["counts"]
+        for d in trend_cat3["cat3_daily_trend"]
+    )
 
     cat3_calls_before = len(cat3_requests)
     trend_nocat = store.get_escalation_trend(
@@ -1994,6 +2015,7 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     )
     assert len(cat3_requests) == cat3_calls_before
     assert trend_nocat["by_category_3"] == []
+    assert trend_nocat["cat3_daily_trend"] == []
     assert trend_nocat["summary"]["total_cat3_tasks"] == 0
 
     # 3. query_raw_search upgrades: q, sort_by, total_count (DB exact & AL/CL fallback)
@@ -2156,7 +2178,7 @@ def test_ttl_cache_hit_invalidation_and_singleton_store(monkeypatch):
     assert state["get_calls"] == calls_before_repeat
 
     # 2. Mutating data + calling clear_analytics_cache() / sync_dc_mapping() / record_ingest_run() invalidates immediately
-    state["task_1k"][0]["forward_task"] = 9
+    state["dexter"][0]["forward_task"] = 9
     assert store.get_escalation_summary("2026-12-14", "2026-12-14")["summary"]["total_forward_task"] == 2
     store.clear_analytics_cache()
     assert store.get_escalation_summary("2026-12-14", "2026-12-14")["summary"]["total_forward_task"] == 9
@@ -2168,7 +2190,7 @@ def test_ttl_cache_hit_invalidation_and_singleton_store(monkeypatch):
     )
     assert store.get_e2e_filters("2026-12-14", "2026-12-14")["als"] == ["AL_Updated"]
 
-    state["task_1k"][0]["forward_task"] = 12
+    state["dexter"][0]["forward_task"] = 12
     store.record_ingest_run("2026-12-14", {"task_per_1k": 1})
     assert store.get_escalation_summary("2026-12-14", "2026-12-14")["summary"]["total_forward_task"] == 12
 
@@ -2189,7 +2211,7 @@ def test_ttl_cache_hit_invalidation_and_singleton_store(monkeypatch):
     assert r1.json()["summary"]["total_forward_task"] == 12
     route_calls_1 = state["get_calls"]
 
-    state["task_1k"][0]["forward_task"] = 15
+    state["dexter"][0]["forward_task"] = 15
     r2 = client.get("/e2e-task/escalation-summary?start_date=2026-12-14&end_date=2026-12-14", headers=headers)
     assert r2.status_code == 200
     assert r2.json()["summary"]["total_forward_task"] == 12  # served from singleton TTL cache
@@ -2206,7 +2228,7 @@ def test_ttl_cache_hit_invalidation_and_singleton_store(monkeypatch):
     assert r3.json()["summary"]["total_forward_task"] == 15
 
     # POST /clear-cache invalidates singleton cache
-    state["task_1k"][0]["forward_task"] = 21
+    state["dexter"][0]["forward_task"] = 21
     assert client.post("/clear-cache", headers=headers).status_code == 200
     r4 = client.get("/e2e-task/escalation-summary?start_date=2026-12-14&end_date=2026-12-14", headers=headers)
     assert r4.json()["summary"]["total_forward_task"] == 21
