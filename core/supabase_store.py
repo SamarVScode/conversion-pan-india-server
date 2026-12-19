@@ -3852,6 +3852,319 @@ class SupabaseStore:
             },
         )
 
+    def get_escalation_hub_weekly(
+        self,
+        dimension: str = "dexter",
+        start_date: Any = None,
+        end_date: Any = None,
+        filters: Optional[Dict[str, Any]] = None,
+        fwd_threshold: float = 2.49,
+        rev_threshold: float = 6.1,
+    ) -> Dict[str, Any]:
+        """
+        Build ISO Mon–Sun weekly weighted EI breakdown per entity (`dexter`, `source_dc`,
+        `al`, or `cl`) from `e2e_dexter_task_per_1k`, including breach-week counts,
+        WoW EI deltas, and partial-week day counts (`days_count` / `calendar_days`).
+        """
+        valid_dims = ("dexter", "source_dc", "al", "cl")
+        dim = (dimension or "dexter").strip().lower()
+        if dim not in valid_dims:
+            raise ValueError(
+                f"Unsupported weekly dimension {dimension!r}; expected one of {valid_dims}"
+            )
+
+        clean_filters = self._clean_filters_dict(filters)
+        if not self.is_configured():
+            return {
+                "success": False,
+                "dimension": dim,
+                "filters": clean_filters,
+                "weeks": [],
+                "summary": self._empty_escalation_summary_kpis(),
+                "rows": [],
+            }
+
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
+        cache_key = (
+            "get_escalation_hub_weekly",
+            dim,
+            s_iso,
+            e_iso,
+            self._cache_filters_key(clean_filters),
+            round(float(fwd_threshold), 4),
+            round(float(rev_threshold), 4),
+        )
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+
+        leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
+        leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
+
+        dexter_rows, _, _, _ = self._load_scoped_dexter_and_cat3(
+            start_date=start_date,
+            end_date=end_date,
+            clean_filters=clean_filters,
+            leg_filter=leg_filter,
+            fetch_cat3=False,
+        )
+
+        week_meta: Dict[str, Dict[str, Any]] = {}
+        entity_buckets: Dict[str, Dict[str, Any]] = {}
+
+        for r in dexter_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if not d_iso:
+                continue
+            d_obj = date.fromisoformat(d_iso)
+            monday = d_obj - timedelta(days=d_obj.weekday())
+            sunday = monday + timedelta(days=6)
+            iso_year, iso_week, _ = d_obj.isocalendar()
+            week_key = f"{iso_year}-W{iso_week:02d}"
+            if monday.month == sunday.month:
+                span = f"{monday.strftime('%b %d')}–{sunday.strftime('%d')}"
+            else:
+                span = f"{monday.strftime('%b %d')}–{sunday.strftime('%b %d')}"
+            week_label = f"W{iso_week:02d} ({span})"
+
+            wm = week_meta.setdefault(
+                week_key,
+                {
+                    "week_key": week_key,
+                    "week_label": week_label,
+                    "short_label": f"W{iso_week:02d}",
+                    "start_date": monday.isoformat(),
+                    "end_date": sunday.isoformat(),
+                    "_dates": set(),
+                    "calendar_days": 7,
+                },
+            )
+            wm["_dates"].add(d_iso)
+
+            reg = _to_clean_str(r.get("region")) or "Unassigned"
+            city = _to_clean_str(r.get("city")) or ""
+            src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
+            al = _to_clean_str(r.get("al")) or "Unassigned"
+            cl = _to_clean_str(r.get("cl")) or "Unassigned"
+            dex = _to_clean_str(r.get("dexter")) or "Unassigned"
+            data_status = _to_clean_str(r.get("data_status")) or ""
+
+            if dim == "dexter":
+                entity = dex
+            elif dim == "source_dc":
+                entity = src_dc
+            elif dim == "al":
+                entity = al
+            else:
+                entity = cl
+
+            ofd, fwd, ofp, rev = self._leg_task_counts(r, leg_filter)
+            eb = entity_buckets.setdefault(
+                entity,
+                {
+                    "entity": entity,
+                    "dexter": dex if dim == "dexter" else "",
+                    "source_dc": src_dc if dim in ("dexter", "source_dc") else "",
+                    "region": reg,
+                    "city": city if dim == "dexter" else "",
+                    "al": al if dim in ("dexter", "source_dc", "al") else "",
+                    "cl": cl,
+                    "data_status": data_status if dim == "dexter" else "",
+                    "_regions": set(),
+                    "_dexters": set(),
+                    "_dcs": set(),
+                    "total_ofd": 0,
+                    "total_forward_task": 0,
+                    "total_ofp": 0,
+                    "total_reverse_task": 0,
+                    "_weeks": {},
+                },
+            )
+            if reg and reg != "Unassigned":
+                eb["_regions"].add(reg)
+            if eb["region"] == "Unassigned" and reg != "Unassigned":
+                eb["region"] = reg
+            if eb["cl"] == "Unassigned" and cl != "Unassigned":
+                eb["cl"] = cl
+            if dim in ("dexter", "source_dc", "al") and eb["al"] == "Unassigned" and al != "Unassigned":
+                eb["al"] = al
+            if dim == "dexter":
+                if not eb["city"] and city:
+                    eb["city"] = city
+                if not eb["data_status"] and data_status:
+                    eb["data_status"] = data_status
+            if dex and dex != "Unassigned":
+                eb["_dexters"].add(dex)
+            if src_dc and src_dc != "Unassigned":
+                eb["_dcs"].add(src_dc)
+
+            eb["total_ofd"] += ofd
+            eb["total_forward_task"] += fwd
+            eb["total_ofp"] += ofp
+            eb["total_reverse_task"] += rev
+
+            wb = eb["_weeks"].setdefault(
+                week_key,
+                {"ofd": 0, "forward_task": 0, "ofp": 0, "reverse_task": 0},
+            )
+            wb["ofd"] += ofd
+            wb["forward_task"] += fwd
+            wb["ofp"] += ofp
+            wb["reverse_task"] += rev
+
+        weeks = []
+        for wk in sorted(week_meta.keys()):
+            wm = week_meta[wk]
+            weeks.append(
+                {
+                    "week_key": wm["week_key"],
+                    "week_label": wm["week_label"],
+                    "short_label": wm["short_label"],
+                    "start_date": wm["start_date"],
+                    "end_date": wm["end_date"],
+                    "days_count": len(wm["_dates"]),
+                    "calendar_days": 7,
+                }
+            )
+        week_keys = [w["week_key"] for w in weeks]
+
+        def _ei_or_none(tasks: int, vol: int) -> Optional[float]:
+            return round((tasks / vol) * 1000.0, 2) if vol > 0 else None
+
+        rows: List[Dict[str, Any]] = []
+        for eb in entity_buckets.values():
+            weeks_out: Dict[str, Dict[str, Any]] = {}
+            fwd_breach_weeks = 0
+            rev_breach_weeks = 0
+            any_breach_weeks = 0
+            breach_flags: List[bool] = []
+            fwd_series: List[Optional[float]] = []
+            rev_series: List[Optional[float]] = []
+
+            for wk in week_keys:
+                wb = eb["_weeks"].get(wk)
+                if wb:
+                    f_ei = _ei_or_none(wb["forward_task"], wb["ofd"])
+                    r_ei = _ei_or_none(wb["reverse_task"], wb["ofp"])
+                    fb = bool(f_ei is not None and f_ei > fwd_threshold and leg_filter != "REVERSE")
+                    rb = bool(r_ei is not None and r_ei > rev_threshold and leg_filter != "FORWARD")
+                    tot = wb["forward_task"] + wb["reverse_task"]
+                    weeks_out[wk] = {
+                        "ofd": wb["ofd"],
+                        "forward_task": wb["forward_task"],
+                        "fwd_task_per_1k": f_ei,
+                        "ofp": wb["ofp"],
+                        "reverse_task": wb["reverse_task"],
+                        "rev_task_per_1k": r_ei,
+                        "total_tasks": tot,
+                        "fwd_breach": fb,
+                        "rev_breach": rb,
+                    }
+                    if fb:
+                        fwd_breach_weeks += 1
+                    if rb:
+                        rev_breach_weeks += 1
+                    if fb or rb:
+                        any_breach_weeks += 1
+                    breach_flags.append(fb or rb)
+                    fwd_series.append(f_ei)
+                    rev_series.append(r_ei)
+                else:
+                    breach_flags.append(False)
+                    fwd_series.append(None)
+                    rev_series.append(None)
+
+            wow_fwd_delta: Optional[float] = None
+            wow_rev_delta: Optional[float] = None
+            trend_dir = "single_week"
+            breach_status = "ok"
+
+            if len(week_keys) >= 2:
+                prev_f, last_f = fwd_series[-2], fwd_series[-1]
+                prev_r, last_r = rev_series[-2], rev_series[-1]
+                if prev_f is not None and last_f is not None:
+                    wow_fwd_delta = round(last_f - prev_f, 2)
+                if prev_r is not None and last_r is not None:
+                    wow_rev_delta = round(last_r - prev_r, 2)
+
+                active_delta = (
+                    wow_rev_delta
+                    if leg_filter == "REVERSE"
+                    else (
+                        wow_fwd_delta
+                        if leg_filter == "FORWARD"
+                        else (wow_fwd_delta if wow_fwd_delta is not None else wow_rev_delta)
+                    )
+                )
+                if active_delta is None:
+                    trend_dir = "no_data"
+                elif active_delta > 0.15 or (wow_rev_delta is not None and leg_filter != "FORWARD" and wow_rev_delta > 0.35):
+                    trend_dir = "worsening"
+                elif active_delta < -0.15 or (wow_rev_delta is not None and leg_filter != "FORWARD" and wow_rev_delta < -0.35):
+                    trend_dir = "improving"
+                else:
+                    trend_dir = "stable"
+
+                prev_b, last_b = breach_flags[-2], breach_flags[-1]
+                if any_breach_weeks >= 2:
+                    breach_status = "chronic"
+                elif last_b and not prev_b:
+                    breach_status = "new_breach"
+                elif prev_b and not last_b:
+                    breach_status = "recovered"
+                elif any_breach_weeks == 1:
+                    breach_status = "watch"
+            elif any_breach_weeks >= 1:
+                breach_status = "new_breach"
+
+            tot_tasks = eb["total_forward_task"] + eb["total_reverse_task"]
+            rows.append(
+                {
+                    "entity": eb["entity"],
+                    "dexter": eb["dexter"],
+                    "source_dc": eb["source_dc"],
+                    "region": eb["region"],
+                    "regions": sorted(eb["_regions"]),
+                    "city": eb["city"],
+                    "al": eb["al"],
+                    "cl": eb["cl"],
+                    "data_status": eb["data_status"],
+                    "source_dc_count": len(eb["_dcs"]),
+                    "dexter_count": len(eb["_dexters"]),
+                    "total_ofd": eb["total_ofd"],
+                    "total_forward_task": eb["total_forward_task"],
+                    "total_fwd_ei": _ei_or_none(eb["total_forward_task"], eb["total_ofd"]),
+                    "total_ofp": eb["total_ofp"],
+                    "total_reverse_task": eb["total_reverse_task"],
+                    "total_rev_ei": _ei_or_none(eb["total_reverse_task"], eb["total_ofp"]),
+                    "total_tasks": tot_tasks,
+                    "fwd_breach_weeks": fwd_breach_weeks,
+                    "rev_breach_weeks": rev_breach_weeks,
+                    "breach_weeks": any_breach_weeks,
+                    "wow_fwd_delta": wow_fwd_delta,
+                    "wow_rev_delta": wow_rev_delta,
+                    "trend_dir": trend_dir,
+                    "breach_status": breach_status,
+                    "weeks": weeks_out,
+                }
+            )
+
+        rows.sort(key=lambda x: (-x["breach_weeks"], -x["total_tasks"], x["entity"]))
+        summary = self._build_kpi_summary(dexter_rows, dexter_rows, [], leg_filter)
+
+        return self._cache_set(
+            cache_key,
+            {
+                "success": True,
+                "dimension": dim,
+                "filters": clean_filters,
+                "weeks": weeks,
+                "summary": summary,
+                "rows": rows,
+            },
+        )
+
     _CLOSED_STATUS_KEYS: Set[str] = {"closed", "resolved"}
     _REOPENED_STATUS_KEYS: Set[str] = {"re-opened", "reopened", "re-open", "reopen"}
     _OPEN_LIKE_STATUS_KEYS: Set[str] = {

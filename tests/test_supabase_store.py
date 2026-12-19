@@ -2456,4 +2456,95 @@ def test_raw_search_case_insensitive_category_3_and_al_cl_pushdown(monkeypatch):
     assert ("source_dc", "in.(GUR)") in raw_requests[0]
 
 
+def test_escalation_hub_weekly_dimensions_and_wow_deltas(monkeypatch):
+    dc_mapping_data = [
+        {"dc_code": "H-CHRON", "source_dc": "GUR", "mensa_al": "AL_A", "mensa_cl": "CL_1", "zone": "North"},
+        {"dc_code": "H-NEW", "source_dc": "GUR", "mensa_al": "AL_A", "mensa_cl": "CL_1", "zone": "North"},
+        {"dc_code": "H-REC", "source_dc": "BLR", "mensa_al": "AL_B", "mensa_cl": "CL_1", "zone": "South"},
+        {"dc_code": "H-ZERO", "source_dc": "BLR", "mensa_al": "AL_B", "mensa_cl": "CL_1", "zone": "South"},
+    ]
+    dexter_rows = [
+        # W50 (2026-12-07..13) — 2 days
+        {"report_date": "2026-12-08", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "H-CHRON", "ofd": 1000, "forward_task": 3, "ofp": 200, "reverse_task": 2, "data_status": "OK"},
+        {"report_date": "2026-12-09", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "H-CHRON", "ofd": 1000, "forward_task": 5, "ofp": 300, "reverse_task": 1, "data_status": "OK"},
+        {"report_date": "2026-12-08", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "H-NEW", "ofd": 1000, "forward_task": 1, "ofp": 200, "reverse_task": 0, "data_status": "OK"},
+        {"report_date": "2026-12-08", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "H-REC", "ofd": 1000, "forward_task": 4, "ofp": 200, "reverse_task": 0, "data_status": "OK"},
+        {"report_date": "2026-12-08", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "H-ZERO", "ofd": 0, "forward_task": 0, "ofp": 0, "reverse_task": 0, "data_status": "Zero OFD & OFP"},
+        # W51 (2026-12-14..20) — 1 day
+        {"report_date": "2026-12-18", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "H-CHRON", "ofd": 1000, "forward_task": 5, "ofp": 200, "reverse_task": 2, "data_status": "OK"},
+        {"report_date": "2026-12-18", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "H-NEW", "ofd": 1000, "forward_task": 4, "ofp": 200, "reverse_task": 0, "data_status": "OK"},
+        {"report_date": "2026-12-18", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "H-REC", "ofd": 1000, "forward_task": 1, "ofp": 200, "reverse_task": 0, "data_status": "OK"},
+        {"report_date": "2026-12-18", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "H-ZERO", "ofd": 0, "forward_task": 0, "ofp": 0, "reverse_task": 0, "data_status": "Zero OFD & OFP"},
+    ]
+
+    def fake_request(self, method, url, params=None, json=None, headers=None, timeout=None):
+        if method == "GET" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResponse(200, list(dc_mapping_data))
+        if method == "GET" and url.endswith("/rest/v1/e2e_dexter_task_per_1k"):
+            return _FakeResponse(200, list(dexter_rows))
+        return _FakeResponse(200, [])
+
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+    monkeypatch.setattr(requests.Session, "request", fake_request)
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+    res = store.get_escalation_hub_weekly(
+        dimension="dexter", start_date="2026-12-07", end_date="2026-12-20"
+    )
+    assert res["success"] is True
+    assert [w["week_key"] for w in res["weeks"]] == ["2026-W50", "2026-W51"]
+    assert res["weeks"][0]["days_count"] == 2
+    assert res["weeks"][0]["calendar_days"] == 7
+    assert res["weeks"][1]["days_count"] == 1
+
+    by_hub = {r["entity"]: r for r in res["rows"]}
+    chron = by_hub["H-CHRON"]
+    # Weighted W50 Fwd EI = (3+5)/(1000+1000)*1000 = 4.0, W51 = 5.0 -> delta +1.0
+    assert chron["weeks"]["2026-W50"]["fwd_task_per_1k"] == 4.0
+    assert chron["weeks"]["2026-W51"]["fwd_task_per_1k"] == 5.0
+    assert chron["wow_fwd_delta"] == 1.0
+    assert chron["breach_status"] == "chronic"
+    assert chron["trend_dir"] == "worsening"
+    assert chron["breach_weeks"] == 2
+
+    new_b = by_hub["H-NEW"]
+    assert new_b["breach_status"] == "new_breach"
+    assert new_b["wow_fwd_delta"] == 3.0
+
+    rec = by_hub["H-REC"]
+    assert rec["breach_status"] == "recovered"
+    assert rec["trend_dir"] == "improving"
+    assert rec["wow_fwd_delta"] == -3.0
+
+    zero = by_hub["H-ZERO"]
+    assert zero["total_fwd_ei"] is None
+    assert zero["weeks"]["2026-W50"]["fwd_task_per_1k"] is None
+    assert zero["wow_fwd_delta"] is None
+    assert zero["trend_dir"] == "no_data"
+
+    # AL rollup dimension
+    res_al = store.get_escalation_hub_weekly(
+        dimension="al", start_date="2026-12-07", end_date="2026-12-20"
+    )
+    assert {r["entity"] for r in res_al["rows"]} == {"AL_A", "AL_B"}
+    al_a = {r["entity"]: r for r in res_al["rows"]}["AL_A"]
+    assert al_a["source_dc_count"] == 1
+    assert al_a["dexter_count"] == 2
+
+    # FastAPI route auth + invalid dimension + happy path
+    app = create_app()
+    client = TestClient(app)
+    headers = {"X-API-KEY": REQUIRED_API_KEY}
+    assert client.get("/e2e-task/escalation-hub-weekly").status_code == 403
+    assert client.get("/e2e-task/escalation-hub-weekly?dimension=bad", headers=headers).status_code == 400
+    r_ok = client.get(
+        "/e2e-task/escalation-hub-weekly?dimension=source_dc&start_date=2026-12-07&end_date=2026-12-20",
+        headers=headers,
+    )
+    assert r_ok.status_code == 200
+    assert {r["entity"] for r in r_ok.json()["rows"]} == {"GUR", "BLR"}
+
+
+
 

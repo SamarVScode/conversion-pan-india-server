@@ -873,6 +873,46 @@ async def get_e2e_escalation_trend(
     )
 
 
+@router.get("/e2e-task/escalation-hub-weekly")
+async def get_e2e_escalation_hub_weekly(
+    dimension: str = Query("dexter"),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    city: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    data_status: Optional[str] = Query(None),
+    leg: Optional[str] = Query(None),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    clean_filters = _clean_route_filters(
+        {
+            "region": region,
+            "city": city,
+            "al": al,
+            "cl": cl,
+            "source_dc": source_dc,
+            "dexter": dexter,
+            "data_status": data_status,
+            "leg": leg,
+        }
+    )
+    try:
+        return await _run_supabase_async(
+            store.get_escalation_hub_weekly,
+            dimension=dimension,
+            start_date=start_date,
+            end_date=end_date,
+            filters=clean_filters,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @router.get("/e2e-task/escalation-backlog")
 async def get_e2e_escalation_backlog(
     start_date: Optional[str] = Query(None),
