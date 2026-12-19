@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -2088,5 +2089,349 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     assert r_backlog.status_code == 200
     assert r_backlog.json()["total_open"] == 3
     assert r_backlog.json()["total_mrp_at_risk"] == pytest.approx(4700.5)
+
+
+def test_ttl_cache_hit_invalidation_and_singleton_store(monkeypatch):
+    from core.supabase_store import get_supabase_store
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+    assert store._analytics_cache_ttl == 300.0
+    https_adapter = store._session.get_adapter("https://demo.supabase.co")
+    assert https_adapter._pool_connections == 16
+    assert https_adapter._pool_maxsize == 16
+
+    state = {
+        "mapping": [
+            {"dc_code": "GRM-BDS", "source_dc": "GUR", "mensa_al": "AL_One", "mensa_cl": "CL_One", "zone": "North"}
+        ],
+        "dexter": [
+            {"report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "ofd": 1000, "forward_task": 2, "ofp": 200, "reverse_task": 1, "data_status": "OK"}
+        ],
+        "task_1k": [
+            {"report_date": "2026-12-14", "source_dc": "GUR", "ofd": 1000, "forward_task": 2, "ofp": 200, "reverse_task": 1}
+        ],
+        "cat3": [
+            {"report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "FWD_Alpha", "task_count": 2}
+        ],
+        "raw": [
+            {"id": 1, "report_date": "2026-12-14", "region": "North", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "FWD_Alpha", "leg_flag": "FORWARD", "status_status": "Open", "cts_cohort": "D0", "item_mrp_value": 500.0, "final_tracking_no": "TRK-1"}
+        ],
+        "get_calls": 0,
+    }
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=None):
+        if method == "GET":
+            state["get_calls"] += 1
+            if url.endswith("/rest/v1/dc_mapping"):
+                return _FakeResponse(200, list(state["mapping"]))
+            if url.endswith("/rest/v1/e2e_task_per_1k"):
+                return _FakeResponse(200, list(state["task_1k"]))
+            if url.endswith("/rest/v1/e2e_dexter_task_per_1k"):
+                return _FakeResponse(200, list(state["dexter"]))
+            if url.endswith("/rest/v1/e2e_dexter_category_3"):
+                return _FakeResponse(200, list(state["cat3"]))
+            if url.endswith("/rest/v1/e2e_raw_data"):
+                return _FakeResponse(200, list(state["raw"]))
+        return _FakeResponse(200, [], headers={"Content-Range": "*/1"})
+
+    monkeypatch.setattr(store._session, "request", fake_request)
+
+    # 1. Repeat calls hit 300s TTL cache (0 extra GETs), including normalized date aliases
+    f1 = store.get_e2e_filters("14-12-2026", "14-12-2026")
+    calls_after_first_filters = state["get_calls"]
+    f2 = store.get_e2e_filters("2026-12-14", "2026-12-14")
+    assert f1 == f2
+    assert state["get_calls"] == calls_after_first_filters
+
+    s1 = store.get_escalation_summary("2026-12-14", "2026-12-14")
+    m1 = store.get_escalation_matrix("region", "2026-12-14", "2026-12-14")
+    t1 = store.get_escalation_trend("2026-12-14", "2026-12-14")
+    b1 = store.get_escalation_backlog("2026-12-14", "2026-12-14")
+    calls_before_repeat = state["get_calls"]
+
+    assert store.get_escalation_summary("14-12-2026", "14-12-2026") == s1
+    assert store.get_escalation_matrix("region", "14-12-2026", "14-12-2026") == m1
+    assert store.get_escalation_trend("14-12-2026", "14-12-2026") == t1
+    assert store.get_escalation_backlog("14-12-2026", "14-12-2026") == b1
+    assert state["get_calls"] == calls_before_repeat
+
+    # 2. Mutating data + calling clear_analytics_cache() / sync_dc_mapping() / record_ingest_run() invalidates immediately
+    state["task_1k"][0]["forward_task"] = 9
+    assert store.get_escalation_summary("2026-12-14", "2026-12-14")["summary"]["total_forward_task"] == 2
+    store.clear_analytics_cache()
+    assert store.get_escalation_summary("2026-12-14", "2026-12-14")["summary"]["total_forward_task"] == 9
+
+    state["mapping"][0]["mensa_al"] = "AL_Updated"
+    store.sync_dc_mapping(
+        [{"dc_code": "GRM-BDS", "source_dc": "GUR", "mensa_al": "AL_Updated", "mensa_cl": "CL_One", "zone": "North"}],
+        replace_all=False,
+    )
+    assert store.get_e2e_filters("2026-12-14", "2026-12-14")["als"] == ["AL_Updated"]
+
+    state["task_1k"][0]["forward_task"] = 12
+    store.record_ingest_run("2026-12-14", {"task_per_1k": 1})
+    assert store.get_escalation_summary("2026-12-14", "2026-12-14")["summary"]["total_forward_task"] == 12
+
+    # 3. Routes singleton reuse, env-change invalidation, and /l4d/mapping/sync + /clear-cache invalidation
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+    monkeypatch.setattr(requests.Session, "request", lambda self, *a, **kw: fake_request(*a, **kw))
+
+    app = create_app()
+    client = TestClient(app)
+    headers = {"X-API-KEY": REQUIRED_API_KEY}
+
+    singleton_a = get_supabase_store()
+    assert get_supabase_store() is singleton_a
+
+    r1 = client.get("/e2e-task/escalation-summary?start_date=2026-12-14&end_date=2026-12-14", headers=headers)
+    assert r1.status_code == 200
+    assert r1.json()["summary"]["total_forward_task"] == 12
+    route_calls_1 = state["get_calls"]
+
+    state["task_1k"][0]["forward_task"] = 15
+    r2 = client.get("/e2e-task/escalation-summary?start_date=2026-12-14&end_date=2026-12-14", headers=headers)
+    assert r2.status_code == 200
+    assert r2.json()["summary"]["total_forward_task"] == 12  # served from singleton TTL cache
+    assert state["get_calls"] == route_calls_1
+
+    # POST /l4d/mapping/sync invalidates singleton cache
+    r_sync = client.post(
+        "/l4d/mapping/sync",
+        headers=headers,
+        json={"rows": [{"dc_code": "GRM-BDS", "source_dc": "GUR", "mensa_al": "AL_Updated", "mensa_cl": "CL_One"}], "replace_all": False},
+    )
+    assert r_sync.status_code == 200
+    r3 = client.get("/e2e-task/escalation-summary?start_date=2026-12-14&end_date=2026-12-14", headers=headers)
+    assert r3.json()["summary"]["total_forward_task"] == 15
+
+    # POST /clear-cache invalidates singleton cache
+    state["task_1k"][0]["forward_task"] = 21
+    assert client.post("/clear-cache", headers=headers).status_code == 200
+    r4 = client.get("/e2e-task/escalation-summary?start_date=2026-12-14&end_date=2026-12-14", headers=headers)
+    assert r4.json()["summary"]["total_forward_task"] == 21
+
+    # Env change recreates singleton cleanly
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://other.supabase.co")
+    singleton_b = get_supabase_store()
+    assert singleton_b is not singleton_a
+    assert singleton_b.url == "https://other.supabase.co"
+
+
+def test_parallel_paginated_get_ordering_and_wave_fallback(monkeypatch):
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+    all_rows = [{"id": i, "seq": i} for i in range(3250)]
+
+    seen_offsets: List[Tuple[int, int, Optional[str]]] = []
+
+    def fake_request_exact(method, url, params=None, json=None, headers=None, timeout=None):
+        p = dict(params or [])
+        off = int(p["offset"])
+        lim = int(p["limit"])
+        prefer = (headers or {}).get("Prefer")
+        seen_offsets.append((off, lim, prefer))
+        # Simulate slight out-of-order network latency for higher offsets
+        if off == 1000:
+            time.sleep(0.03)
+        elif off == 2000:
+            time.sleep(0.01)
+        page = all_rows[off : off + lim]
+        resp_headers = {}
+        if prefer and "count=exact" in prefer:
+            resp_headers["Content-Range"] = f"{off}-{off + len(page) - 1}/{len(all_rows)}"
+        return _FakeResponse(200, page, headers=resp_headers)
+
+    monkeypatch.setattr(store._session, "request", fake_request_exact)
+    fetched = store._paginated_get("e2e_raw_data", params=[("select", "id,seq")], limit=10000, offset=0)
+    assert len(fetched) == 3250
+    assert [r["seq"] for r in fetched] == list(range(3250))
+    assert seen_offsets[0] == (0, 1000, "count=exact")
+    assert {off for off, _, _ in seen_offsets} == {0, 1000, 2000, 3000}
+
+    # Without Content-Range total: parallel waves of 6 stop cleanly on partial page
+    wave_rows = [{"id": i, "seq": i} for i in range(2400)]
+    wave_offsets: List[int] = []
+
+    def fake_request_no_count(method, url, params=None, json=None, headers=None, timeout=None):
+        p = dict(params or [])
+        off = int(p["offset"])
+        lim = int(p["limit"])
+        wave_offsets.append(off)
+        if off == 1000:
+            time.sleep(0.02)
+        return _FakeResponse(200, wave_rows[off : off + lim])
+
+    monkeypatch.setattr(store._session, "request", fake_request_no_count)
+    fetched_wave = store._paginated_get("e2e_raw_data", params=[("select", "id,seq")], limit=10000, offset=0)
+    assert [r["seq"] for r in fetched_wave] == list(range(2400))
+    assert wave_offsets[0] == 0
+    assert 1000 in wave_offsets and 2000 in wave_offsets
+
+
+def test_raw_search_case_insensitive_category_3_and_al_cl_pushdown(monkeypatch):
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+
+    dc_mapping_data = [
+        {"dc_code": "GRM-BDS", "source_dc": "GUR", "mensa_al": "AL_North", "mensa_cl": "CL_North", "zone": "North"},
+        {"dc_code": "BLR-DEX", "source_dc": "BLR", "mensa_al": "AL_South", "mensa_cl": "CL_South", "zone": "South"},
+    ]
+
+    # 5,500 newer AL_South rows + 2 older AL_North rows (one with underscore category_3, one with slash category_3)
+    raw_rows: List[Dict[str, Any]] = [
+        {
+            "id": 10000 - i,
+            "report_date": "2026-12-16",
+            "source_dc": "BLR",
+            "dexter": "BLR-DEX",
+            "category_3": "FWDXAlpha" if i == 0 else "Other Cat",
+            "leg_flag": "FORWARD",
+            "final_tracking_no": f"TRK-S-{i}",
+        }
+        for i in range(5500)
+    ]
+    raw_rows.extend(
+        [
+            {
+                "id": 2,
+                "report_date": "2026-12-10",
+                "source_dc": "GUR",
+                "dexter": "GRM-BDS",
+                "category_3": "FWD_Alpha",
+                "leg_flag": "FORWARD",
+                "final_tracking_no": "TRK-N-2",
+            },
+            {
+                "id": 1,
+                "report_date": "2026-12-09",
+                "source_dc": "GUR",
+                "dexter": "GRM-BDS",
+                "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret",
+                "leg_flag": "FORWARD",
+                "final_tracking_no": "TRK-N-1",
+            },
+        ]
+    )
+
+    def _ilike_to_regex(pattern: str) -> re.Pattern:
+        # Simulate Postgres ILIKE with '\' escape and PostgREST '*' -> '%'
+        p = pattern.replace("*", "%")
+        regex_parts: List[str] = ["^"]
+        idx = 0
+        while idx < len(p):
+            ch = p[idx]
+            if ch == "\\" and idx + 1 < len(p):
+                regex_parts.append(re.escape(p[idx + 1]))
+                idx += 2
+            elif ch == "%":
+                regex_parts.append(".*")
+                idx += 1
+            elif ch == "_":
+                regex_parts.append(".")
+                idx += 1
+            else:
+                regex_parts.append(re.escape(ch))
+                idx += 1
+        regex_parts.append("$")
+        return re.compile("".join(regex_parts), re.IGNORECASE)
+
+    def _split_or_clauses(expr: str) -> List[str]:
+        clauses: List[str] = []
+        buf: List[str] = []
+        in_quotes = False
+        esc = False
+        for ch in expr:
+            if esc:
+                buf.append(ch)
+                esc = False
+            elif in_quotes and ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quotes = not in_quotes
+            elif ch == "," and not in_quotes:
+                clauses.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            clauses.append("".join(buf))
+        return clauses
+
+    raw_requests: List[List[Tuple[str, str]]] = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=None):
+        if method == "GET" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResponse(200, list(dc_mapping_data))
+        if method == "GET" and url.endswith("/rest/v1/e2e_raw_data"):
+            p_list = list(params or [])
+            raw_requests.append(p_list)
+            out = list(raw_rows)
+            limit_val = None
+            offset_val = 0
+            for k, v in p_list:
+                if k == "select":
+                    continue
+                elif k == "order":
+                    continue
+                elif k == "limit":
+                    limit_val = int(v)
+                elif k == "offset":
+                    offset_val = int(v)
+                elif k == "or" and v.startswith("(") and v.endswith(")"):
+                    clauses = _split_or_clauses(v[1:-1])
+                    matched = []
+                    for r in out:
+                        hit = False
+                        for cl in clauses:
+                            col, op_val = cl.split(".", 1)
+                            if op_val.startswith("ilike."):
+                                rx = _ilike_to_regex(op_val[6:])
+                                if rx.match(str(r.get(col) or "")):
+                                    hit = True
+                                    break
+                        if hit:
+                            matched.append(r)
+                    out = matched
+                elif v.startswith("ilike."):
+                    rx = _ilike_to_regex(v[6:])
+                    out = [r for r in out if rx.match(str(r.get(k) or ""))]
+                elif v.startswith("eq."):
+                    out = [r for r in out if str(r.get(k) or "") == v[3:]]
+                elif v.startswith("neq."):
+                    out = [r for r in out if str(r.get(k) or "") != v[4:]]
+                elif v.startswith("in.(") and v.endswith(")"):
+                    items = set(v[4:-1].split(","))
+                    out = [r for r in out if str(r.get(k) or "") in items]
+            total = len(out)
+            if limit_val is not None:
+                out = out[offset_val : offset_val + limit_val]
+            resp_headers = {}
+            if headers and "count=exact" in headers.get("Prefer", ""):
+                resp_headers["Content-Range"] = f"0-{max(0, len(out) - 1)}/{total}"
+            return _FakeResponse(200, out, headers=resp_headers)
+        return _FakeResponse(200, [])
+
+    monkeypatch.setattr(store._session, "request", fake_request)
+
+    # 1. Case-insensitive single category_3 with '_' escaping (must match FWD_Alpha, NOT FWDXAlpha!)
+    rows_cat_single, tot_cat_single = store.query_raw_search_with_count(
+        filters={"category_3": "eq.fwd_alpha"}
+    )
+    assert tot_cat_single == 1
+    assert [r["final_tracking_no"] for r in rows_cat_single] == ["TRK-N-2"]
+
+    # 2. Case-insensitive multi-value category_3
+    rows_cat_multi, tot_cat_multi = store.query_raw_search_with_count(
+        filters={"category_3": ["fwd_alpha", "prepaid order/tips/octrai/change not ret"]}
+    )
+    assert tot_cat_multi == 2
+    assert {r["final_tracking_no"] for r in rows_cat_multi} == {"TRK-N-2", "TRK-N-1"}
+
+    # 3. AL pushdown finds older tickets beyond newest 5,000 rows & reports exact total_count
+    raw_requests.clear()
+    rows_al, tot_al = store.query_raw_search_with_count(filters={"al": "al_north"})
+    assert tot_al == 2
+    assert [r["final_tracking_no"] for r in rows_al] == ["TRK-N-2", "TRK-N-1"]
+    assert ("source_dc", "in.(GUR)") in raw_requests[0]
+
 
 

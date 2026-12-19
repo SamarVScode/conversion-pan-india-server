@@ -28,7 +28,7 @@ from core.logger import (
     print_job_error,
     log_job_message,
 )
-from core.supabase_store import SupabaseStore
+from core.supabase_store import SupabaseStore, clear_shared_analytics_cache
 from generators import (
     generate_conversion_report,
     extract_report_date_from_agent_view,
@@ -841,6 +841,7 @@ def background_e2e_task_job(
                             log.warning(f"l4d_agent_cache refresh failed for {report_date_iso}: {cache_err}")
                     job["supabase_status"] = "saved"
                     job["supabase_counts"] = supabase_counts
+                    clear_shared_analytics_cache()
                     log_job_message(job_id, f"Supabase sync saved ({report_date_iso}): {supabase_counts}")
                 except Exception as rec_err:
                     log.warning(f"Supabase record_ingest_run failed for {report_date_iso}: {rec_err}")

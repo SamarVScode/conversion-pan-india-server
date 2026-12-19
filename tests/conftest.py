@@ -24,4 +24,6 @@ def isolate_supabase_env(monkeypatch):
     monkeypatch.setattr(settings, "SUPABASE_SERVICE_ROLE_KEY", "")
     monkeypatch.setattr(supabase_store_mod, "SUPABASE_URL", "")
     monkeypatch.setattr(supabase_store_mod, "SUPABASE_SERVICE_ROLE_KEY", "")
+    supabase_store_mod.reset_shared_supabase_store()
     yield
+    supabase_store_mod.reset_shared_supabase_store()

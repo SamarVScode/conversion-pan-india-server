@@ -8,8 +8,12 @@ persist and query conversion / E2E task reports in Supabase PostgreSQL.
 import gc
 import logging
 import math
+import os
 import re
+import threading
+import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
@@ -107,6 +111,9 @@ _POSTGREST_OPS = (
 )
 
 _PAGE_SIZE = 1000
+_PAGINATED_MAX_WORKERS = 6
+_ANALYTICS_CACHE_TTL_SECONDS = 300.0
+_RAW_AL_CL_SCAN_CAP = 50000
 
 _DELAYED_CATEGORY_KEYS: Set[str] = {
     "promise date crossed reached dc",
@@ -366,6 +373,7 @@ class SupabaseStore:
         service_role_key: Optional[str] = None,
         batch_size: Optional[int] = None,
         timeout: int = 30,
+        analytics_cache_ttl: float = _ANALYTICS_CACHE_TTL_SECONDS,
     ) -> None:
         raw_url = url if url is not None else SUPABASE_URL
         raw_key = (
@@ -375,9 +383,12 @@ class SupabaseStore:
         self.service_role_key = normalize_supabase_key(raw_key)
         self.batch_size = max(1, int(batch_size if batch_size is not None else SUPABASE_BATCH_SIZE))
         self.timeout = timeout
+        self._analytics_cache_ttl = max(0.0, float(analytics_cache_ttl))
+        self._cache_lock = threading.RLock()
+        self._analytics_cache: Dict[Tuple[Any, ...], Tuple[float, Any]] = {}
 
         self._session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=10, pool_maxsize=20)
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
         self._session.mount("https://", adapter)
         self._session.mount("http://", adapter)
         if self.service_role_key:
@@ -389,6 +400,43 @@ class SupabaseStore:
             if not self.service_role_key.startswith("sb_secret_"):
                 headers["Authorization"] = f"Bearer {self.service_role_key}"
             self._session.headers.update(headers)
+
+    def clear_analytics_cache(self) -> None:
+        """Clear the short-TTL in-memory analytics cache on this store instance."""
+        with self._cache_lock:
+            self._analytics_cache.clear()
+
+    def _cache_get(self, key: Tuple[Any, ...]) -> Tuple[bool, Any]:
+        if self._analytics_cache_ttl <= 0:
+            return False, None
+        now = time.monotonic()
+        with self._cache_lock:
+            entry = self._analytics_cache.get(key)
+            if entry is not None:
+                expires_at, value = entry
+                if now < expires_at:
+                    return True, value
+                self._analytics_cache.pop(key, None)
+        return False, None
+
+    def _cache_set(self, key: Tuple[Any, ...], value: Any) -> Any:
+        if self._analytics_cache_ttl <= 0:
+            return value
+        expires_at = time.monotonic() + self._analytics_cache_ttl
+        with self._cache_lock:
+            self._analytics_cache[key] = (expires_at, value)
+        return value
+
+    @staticmethod
+    def _cache_filters_key(clean_filters: Dict[str, Any]) -> Tuple[Tuple[str, Any], ...]:
+        items: List[Tuple[str, Any]] = []
+        for k in sorted(clean_filters.keys()):
+            v = clean_filters[k]
+            if isinstance(v, (list, tuple, set)):
+                items.append((k, tuple(sorted(str(x) for x in v))))
+            else:
+                items.append((k, str(v)))
+        return tuple(items)
 
     @property
     def supabase_url(self) -> str:
@@ -549,10 +597,13 @@ class SupabaseStore:
         if df is None or df.empty:
             if db_table == "e2e_raw_data":
                 self._delete_where("e2e_raw_data", [("report_date", f"eq.{iso_date}")])
+                self.clear_analytics_cache()
             return 0
 
         if db_table == "e2e_raw_data":
-            return self._persist_raw_data(df, iso_date)
+            inserted = self._persist_raw_data(df, iso_date)
+            self.clear_analytics_cache()
+            return inserted
         if db_table == "dc_hierarchy":
             records = self._build_dc_hierarchy_records(df)
             return self._post_chunks(db_table, records, conflict_cols=conflict_cols)
@@ -568,7 +619,9 @@ class SupabaseStore:
         records = builders[db_table](df, iso_date)
         if not records:
             return 0
-        return self._post_chunks(db_table, records, conflict_cols=conflict_cols)
+        persisted = self._post_chunks(db_table, records, conflict_cols=conflict_cols)
+        self.clear_analytics_cache()
+        return persisted
 
     def _build_dc_view_records(self, df: pd.DataFrame, iso_date: str) -> List[Dict[str, Any]]:
         cmap = _build_col_index_map(df.columns)
@@ -1013,6 +1066,7 @@ class SupabaseStore:
             "gsheet_url": _to_clean_str(gsheet_url),
         }
         self._post_chunks("e2e_ingest_runs", [payload], conflict_cols="report_date")
+        self.clear_analytics_cache()
         return payload
 
     def prune_expired_data(self, reference_date_iso: Any = None) -> Dict[str, Any]:
@@ -1047,6 +1101,7 @@ class SupabaseStore:
         deleted["fake_activations_audit"] = self._delete_where(
             "fake_activations_audit", [("snapshot_date", f"lt.{summary_cutoff}")]
         )
+        self.clear_analytics_cache()
 
         return {
             "reference_date": ref_date.isoformat(),
@@ -1084,41 +1139,127 @@ class SupabaseStore:
         offset: int = 0,
         extra_headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[List[Dict[str, Any]], Optional[int]]:
-        """Fetch rows from PostgREST across pages up to `limit`, optionally capturing `Content-Range` total."""
+        """Fetch rows from PostgREST across pages up to `limit`, using parallel workers after page 0."""
         target_limit = max(0, int(limit))
         if target_limit == 0:
             return [], None
 
-        results: List[Dict[str, Any]] = []
-        curr_offset = max(0, int(offset))
-        exact_total: Optional[int] = None
+        start_offset = max(0, int(offset))
 
-        while len(results) < target_limit:
-            page_limit = min(_PAGE_SIZE, target_limit - len(results))
+        def _fetch_page(
+            page_offset: int,
+            page_limit: int,
+            headers_override: Optional[Dict[str, str]],
+        ) -> Tuple[List[Dict[str, Any]], Optional[int]]:
             req_params = list(params)
             if order:
                 req_params.append(("order", order))
             req_params.append(("limit", str(page_limit)))
-            req_params.append(("offset", str(curr_offset)))
+            req_params.append(("offset", str(page_offset)))
 
             resp = self._request(
                 "GET",
                 f"/rest/v1/{db_table}",
                 params=req_params,
-                extra_headers=extra_headers,
+                extra_headers=headers_override,
                 context=f"query {db_table}",
             )
-            if exact_total is None and extra_headers:
-                exact_total = self._parse_content_range_total(resp)
+            page_total = self._parse_content_range_total(resp)
             batch = resp.json()
-            if not isinstance(batch, list) or not batch:
-                break
-            results.extend(batch)
-            if len(batch) < page_limit:
-                break
-            curr_offset += len(batch)
+            if not isinstance(batch, list):
+                return [], page_total
+            return batch, page_total
 
-        return results, exact_total
+        first_headers = dict(extra_headers) if extra_headers else {}
+        prefer_val = first_headers.get("Prefer", "")
+        if "count=" not in prefer_val:
+            first_headers["Prefer"] = f"{prefer_val},count=exact" if prefer_val else "count=exact"
+
+        first_limit = min(_PAGE_SIZE, target_limit)
+        first_batch, exact_total = _fetch_page(start_offset, first_limit, first_headers)
+        if not first_batch or len(first_batch) < first_limit or len(first_batch) >= target_limit:
+            return first_batch[:target_limit], exact_total
+
+        results: List[Dict[str, Any]] = list(first_batch)
+        next_offset = start_offset + len(first_batch)
+        remaining = target_limit - len(results)
+
+        if exact_total is not None:
+            available_after = max(0, exact_total - next_offset)
+            remaining_to_fetch = min(remaining, available_after)
+            if remaining_to_fetch <= 0:
+                return results, exact_total
+
+            page_specs: List[Tuple[int, int]] = []
+            pos = next_offset
+            rem = remaining_to_fetch
+            while rem > 0:
+                pl = min(_PAGE_SIZE, rem)
+                page_specs.append((pos, pl))
+                pos += pl
+                rem -= pl
+
+            if len(page_specs) == 1:
+                batch, _ = _fetch_page(page_specs[0][0], page_specs[0][1], extra_headers)
+                if batch:
+                    results.extend(batch[:remaining])
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=min(_PAGINATED_MAX_WORKERS, len(page_specs))
+                ) as executor:
+                    futures = [
+                        executor.submit(_fetch_page, off, pl, extra_headers)
+                        for off, pl in page_specs
+                    ]
+                    for (_, pl), fut in zip(page_specs, futures):
+                        batch, _ = fut.result()
+                        if not batch:
+                            break
+                        results.extend(batch)
+                        if len(batch) < pl:
+                            break
+            return results[:target_limit], exact_total
+
+        # Fallback when Content-Range total is unavailable: fetch in parallel waves
+        while remaining > 0:
+            wave_specs: List[Tuple[int, int]] = []
+            pos = next_offset
+            rem = remaining
+            while rem > 0 and len(wave_specs) < _PAGINATED_MAX_WORKERS:
+                pl = min(_PAGE_SIZE, rem)
+                wave_specs.append((pos, pl))
+                pos += pl
+                rem -= pl
+            if not wave_specs:
+                break
+
+            if len(wave_specs) == 1:
+                wave_batches = [_fetch_page(wave_specs[0][0], wave_specs[0][1], extra_headers)[0]]
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=min(_PAGINATED_MAX_WORKERS, len(wave_specs))
+                ) as executor:
+                    futures = [
+                        executor.submit(_fetch_page, off, pl, extra_headers)
+                        for off, pl in wave_specs
+                    ]
+                    wave_batches = [fut.result()[0] for fut in futures]
+
+            done = False
+            for (off, pl), batch in zip(wave_specs, wave_batches):
+                if not batch:
+                    done = True
+                    break
+                results.extend(batch)
+                next_offset = off + len(batch)
+                remaining = target_limit - len(results)
+                if len(batch) < pl or remaining <= 0:
+                    done = True
+                    break
+            if done:
+                break
+
+        return results[:target_limit], exact_total
 
     def _paginated_get(
         self,
@@ -1214,6 +1355,27 @@ class SupabaseStore:
             clauses = ",".join(f"{col}.ilike.*{clean}*" for col in columns)
             params.append(("or", f"({clauses})"))
 
+    @staticmethod
+    def _escape_ilike_literal(val: str) -> str:
+        return (
+            val.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+            .replace("*", "%")
+        )
+
+    @classmethod
+    def _format_or_ilike_exact(cls, col: str, values: Sequence[str]) -> str:
+        clauses: List[str] = []
+        for val in values:
+            escaped = cls._escape_ilike_literal(val)
+            if re.search(r'[,\s()"\\]', escaped):
+                quoted = escaped.replace("\\", "\\\\").replace('"', '\\"')
+                clauses.append(f'{col}.ilike."{quoted}"')
+            else:
+                clauses.append(f"{col}.ilike.{escaped}")
+        return f"({','.join(clauses)})"
+
     def _execute_raw_search(
         self,
         start_date: Any = None,
@@ -1246,9 +1408,97 @@ class SupabaseStore:
         if exclude_delayed and "leg_flag" not in db_filters:
             db_filters["leg_flag"] = "neq.DELAYED_DELIVERY"
 
+        # Case-insensitive matching for category_3 when eq./in./bare value(s) are passed
+        cat3_allowed_cf: Optional[Set[str]] = None
+        extra_or_clauses: List[str] = []
+        if "category_3" in db_filters:
+            raw_cat3 = db_filters["category_3"]
+            if isinstance(raw_cat3, (list, tuple, set)):
+                vals = [str(v).strip() for v in raw_cat3 if v is not None and str(v).strip()]
+                db_filters.pop("category_3", None)
+                if vals:
+                    cat3_allowed_cf = {v.casefold() for v in vals}
+                    if len(vals) == 1:
+                        db_filters["category_3"] = f"ilike.{self._escape_ilike_literal(vals[0])}"
+                    else:
+                        extra_or_clauses.append(self._format_or_ilike_exact("category_3", vals))
+            else:
+                cat3_str = str(raw_cat3).strip()
+                if cat3_str.startswith("in.(") and cat3_str.endswith(")"):
+                    vals_set = self._parse_filter_values(cat3_str)
+                    db_filters.pop("category_3", None)
+                    if vals_set:
+                        sorted_vals = sorted(vals_set)
+                        cat3_allowed_cf = {v.casefold() for v in sorted_vals}
+                        if len(sorted_vals) == 1:
+                            db_filters["category_3"] = (
+                                f"ilike.{self._escape_ilike_literal(sorted_vals[0])}"
+                            )
+                        else:
+                            extra_or_clauses.append(
+                                self._format_or_ilike_exact("category_3", sorted_vals)
+                            )
+                elif cat3_str.startswith("eq.") or not any(
+                    cat3_str.startswith(op) for op in _POSTGREST_OPS
+                ):
+                    val = cat3_str[3:].strip() if cat3_str.startswith("eq.") else cat3_str
+                    if val:
+                        cat3_allowed_cf = {val.casefold()}
+                        db_filters["category_3"] = f"ilike.{self._escape_ilike_literal(val)}"
+                    else:
+                        db_filters.pop("category_3", None)
+
+        needs_al_cl_filter = al_allowed_cf is not None or cl_allowed_cf is not None
+        by_dexter: Dict[str, Tuple[str, str]] = {}
+        by_source_dc: Dict[str, Tuple[str, str]] = {}
+
+        if needs_al_cl_filter:
+            by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
+            wants_unassigned = (
+                (al_allowed_cf is not None and "unassigned" in al_allowed_cf)
+                or (cl_allowed_cf is not None and "unassigned" in cl_allowed_cf)
+            )
+
+            def _pair_matches_al_cl(pair: Tuple[str, str]) -> bool:
+                p_al, p_cl = pair[0].casefold(), pair[1].casefold()
+                if al_allowed_cf is not None and p_al not in al_allowed_cf:
+                    return False
+                if cl_allowed_cf is not None and p_cl not in cl_allowed_cf:
+                    return False
+                return True
+
+            if not wants_unassigned and "source_dc" not in db_filters and "dexter" not in db_filters:
+                dex_orig_map, src_orig_map, dex_to_src_orig = self._get_dc_mapping_code_maps()
+                matched_dexters: Set[str] = set()
+                matched_source_dcs: Set[str] = set()
+                missing_src_for_dex = False
+
+                for dex_k, pair in by_dexter.items():
+                    if _pair_matches_al_cl(pair):
+                        matched_dexters.add(dex_orig_map.get(dex_k, dex_k.upper()))
+                        src_v = dex_to_src_orig.get(dex_k)
+                        if src_v:
+                            matched_source_dcs.add(src_v)
+                        else:
+                            missing_src_for_dex = True
+
+                for src_k, pair in by_source_dc.items():
+                    if _pair_matches_al_cl(pair):
+                        matched_source_dcs.add(src_orig_map.get(src_k, src_k.upper()))
+
+                if not matched_dexters and not matched_source_dcs:
+                    return [], 0
+
+                if not missing_src_for_dex and 0 < len(matched_source_dcs) <= 150:
+                    db_filters["source_dc"] = self._format_in_filter(sorted(matched_source_dcs))
+                elif 0 < len(matched_dexters) <= 150 and not matched_source_dcs:
+                    db_filters["dexter"] = self._format_in_filter(sorted(matched_dexters))
+
         params = self._build_query_params(
             start_date=start_date, end_date=end_date, filters=db_filters or None
         )
+        for or_clause in extra_or_clauses:
+            params.append(("or", or_clause))
         self._append_or_ilike_param(
             params,
             tracking_no,
@@ -1272,8 +1522,7 @@ class SupabaseStore:
         sort_key = (_to_clean_str(sort_by) or "report_date").lower()
         order_clause = self._RAW_SORT_ORDERS.get(sort_key, "report_date.desc,id.desc")
 
-        needs_al_cl_filter = al_allowed_cf is not None or cl_allowed_cf is not None
-        fetch_limit = max(limit + offset, 5000) if needs_al_cl_filter else limit
+        fetch_limit = max(limit + offset, _RAW_AL_CL_SCAN_CAP) if needs_al_cl_filter else limit
         fetch_offset = 0 if needs_al_cl_filter else offset
         req_headers = (
             {"Prefer": "count=exact"} if (include_total and not needs_al_cl_filter) else None
@@ -1297,8 +1546,14 @@ class SupabaseStore:
                 and not _is_delayed_category3(r.get("category_3"))
             ]
 
+        if cat3_allowed_cf is not None:
+            rows = [
+                r
+                for r in rows
+                if (_to_clean_str(r.get("category_3")) or "").casefold() in cat3_allowed_cf
+            ]
+
         if needs_al_cl_filter:
-            by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
             rows = self._enrich_al_cl_rows(rows, by_dexter, by_source_dc)
             al_cl_filters = {
                 k: v
@@ -1313,9 +1568,9 @@ class SupabaseStore:
             return rows[offset : offset + limit], len(rows)
 
         if include_total:
-            dropped_delayed = raw_fetched_len - len(rows)
+            dropped = raw_fetched_len - len(rows)
             if exact_total is not None:
-                total_count = max(len(rows), exact_total - dropped_delayed)
+                total_count = max(len(rows), exact_total - dropped)
             else:
                 total_count = (offset + len(rows)) if rows else 0
         else:
@@ -1564,6 +1819,7 @@ class SupabaseStore:
             counts[db_table] = self.persist_table(table_key, df, iso_date)
 
         self.record_ingest_run(iso_date, counts=counts, gsheet_url=gsheet_url)
+        self.clear_analytics_cache()
         return {
             "success": True,
             "report_date": iso_date,
@@ -1776,6 +2032,7 @@ class SupabaseStore:
         if replace_all:
             deleted = self._delete_stale_keys("dc_mapping", "dc_code", set(dedup.keys()))
 
+        self.clear_analytics_cache()
         return {"upserted": upserted, "deleted": deleted}
 
     def get_dc_mapping(self) -> List[Dict[str, Any]]:
@@ -1950,6 +2207,7 @@ class SupabaseStore:
         rows = resp.json() if resp.text else []
         if not isinstance(rows, list):
             rows = []
+        self.clear_analytics_cache()
         return {
             "success": True,
             "report_date": iso_date,
@@ -1958,10 +2216,25 @@ class SupabaseStore:
             "rows": rows,
         }
 
+    def _get_dc_mapping_code_maps(
+        self,
+    ) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, str]]:
+        hit, cached = self._cache_get(("_dc_mapping_code_maps",))
+        if hit:
+            return cached
+        return {}, {}, {}
+
     def _load_dc_mapping_al_cl(
         self,
     ) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, Tuple[str, str]]]:
         """Build lowercased `dexter -> (mensa_al, mensa_cl)` and `source_dc -> (mensa_al, mensa_cl)` lookups."""
+        if not self.is_configured():
+            return {}, {}
+        cache_key = ("_load_dc_mapping_al_cl",)
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+
         mapping_rows = self.get_dc_mapping()
         al_canon = _build_case_canonical_map(
             (v, 1)
@@ -1978,6 +2251,9 @@ class SupabaseStore:
 
         by_dexter: Dict[str, Tuple[str, str]] = {}
         by_source_dc: Dict[str, Tuple[str, str]] = {}
+        dexter_orig_by_lower: Dict[str, str] = {}
+        src_orig_by_lower: Dict[str, str] = {}
+        dexter_to_src_orig: Dict[str, str] = {}
 
         for m in mapping_rows:
             raw_al = _to_clean_str(m.get("mensa_al"))
@@ -1994,15 +2270,21 @@ class SupabaseStore:
             )
             pair = (al, cl)
 
-            dex_key = (_to_clean_str(m.get("dc_code")) or "").lower()
+            raw_dex = _to_clean_str(m.get("dc_code")) or ""
+            dex_key = raw_dex.lower()
+            raw_src = _to_clean_str(m.get("source_dc")) or ""
             if dex_key:
                 by_dexter[dex_key] = pair
+                dexter_orig_by_lower[dex_key] = raw_dex
+                if raw_src:
+                    dexter_to_src_orig[dex_key] = raw_src
 
-            raw_src = _to_clean_str(m.get("source_dc")) or ""
             if raw_src:
-                for src_key in {raw_src.lower(), normalize_dc_code(raw_src).lower()}:
+                for src_orig in (raw_src, normalize_dc_code(raw_src)):
+                    src_key = src_orig.lower()
                     if not src_key:
                         continue
+                    src_orig_by_lower.setdefault(src_key, src_orig)
                     existing = by_source_dc.get(src_key)
                     if existing is None or (
                         existing == ("Unassigned", "Unassigned")
@@ -2010,7 +2292,11 @@ class SupabaseStore:
                     ):
                         by_source_dc[src_key] = pair
 
-        return by_dexter, by_source_dc
+        self._cache_set(
+            ("_dc_mapping_code_maps",),
+            (dexter_orig_by_lower, src_orig_by_lower, dexter_to_src_orig),
+        )
+        return self._cache_set(cache_key, (by_dexter, by_source_dc))
 
     @staticmethod
     def _resolve_al_cl(
@@ -2516,6 +2802,10 @@ class SupabaseStore:
 
         s_iso = normalize_iso_date(start_date) if start_date is not None else None
         e_iso = normalize_iso_date(end_date) if end_date is not None else None
+        cache_key = ("get_e2e_filters", s_iso, e_iso)
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
 
         def _date_params(select_cols: str) -> List[Tuple[str, str]]:
             params: List[Tuple[str, str]] = [("select", select_cols)]
@@ -2609,7 +2899,7 @@ class SupabaseStore:
             ),
         )
 
-        return {k: sorted(v) for k, v in sets.items()}
+        return self._cache_set(cache_key, {k: sorted(v) for k, v in sets.items()})
 
     def get_escalation_summary(
         self,
@@ -2642,7 +2932,18 @@ class SupabaseStore:
                 "cat3_daily_trend": [],
             }
 
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
         clean_filters = self._clean_filters_dict(filters)
+        cache_key = (
+            "get_escalation_summary",
+            s_iso,
+            e_iso,
+            self._cache_filters_key(clean_filters),
+        )
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
         leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
         leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
 
@@ -3047,21 +3348,24 @@ class SupabaseStore:
             }
             cat3_daily_trend.append({"report_date": d_iso, "counts": ordered_counts})
 
-        return {
-            "success": True,
-            "summary": summary,
-            "by_region": by_region,
-            "by_cl": by_cl,
-            "by_al": by_al,
-            "by_source_dc": by_source_dc,
-            "by_dexter": by_dexter,
-            "by_category_3": by_category_3,
-            "daily_trend": daily_trend,
-            "weekly_trend": weekly_trend,
-            "monthly_trend": monthly_trend,
-            "region_daily_trend": region_daily_trend,
-            "cat3_daily_trend": cat3_daily_trend,
-        }
+        return self._cache_set(
+            cache_key,
+            {
+                "success": True,
+                "summary": summary,
+                "by_region": by_region,
+                "by_cl": by_cl,
+                "by_al": by_al,
+                "by_source_dc": by_source_dc,
+                "by_dexter": by_dexter,
+                "by_category_3": by_category_3,
+                "daily_trend": daily_trend,
+                "weekly_trend": weekly_trend,
+                "monthly_trend": monthly_trend,
+                "region_daily_trend": region_daily_trend,
+                "cat3_daily_trend": cat3_daily_trend,
+            },
+        )
 
     def get_escalation_matrix(
         self,
@@ -3092,7 +3396,19 @@ class SupabaseStore:
                 "grand_total": 0,
             }
 
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
         clean_filters = self._clean_filters_dict(filters)
+        cache_key = (
+            "get_escalation_matrix",
+            dim,
+            s_iso,
+            e_iso,
+            self._cache_filters_key(clean_filters),
+        )
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
         leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
         leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
 
@@ -3226,14 +3542,17 @@ class SupabaseStore:
             )
         rows.sort(key=lambda x: (-x["total"], x["entity"]))
 
-        return {
-            "success": True,
-            "dimension": dim,
-            "columns": columns,
-            "rows": rows,
-            "col_totals": col_totals,
-            "grand_total": grand_total,
-        }
+        return self._cache_set(
+            cache_key,
+            {
+                "success": True,
+                "dimension": dim,
+                "columns": columns,
+                "rows": rows,
+                "col_totals": col_totals,
+                "grand_total": grand_total,
+            },
+        )
 
     def get_escalation_hub_detail(
         self,
@@ -3367,6 +3686,19 @@ class SupabaseStore:
                 "by_category_3": [],
             }
 
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
+        cache_key = (
+            "get_escalation_trend",
+            s_iso,
+            e_iso,
+            self._cache_filters_key(clean_filters),
+            bool(include_cat3),
+        )
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+
         leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
         leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
 
@@ -3419,15 +3751,18 @@ class SupabaseStore:
             else []
         )
 
-        return {
-            "success": True,
-            "filters": clean_filters,
-            "summary": summary,
-            "daily_trend": daily_trend,
-            "weekly_trend": weekly_trend,
-            "monthly_trend": monthly_trend,
-            "by_category_3": by_category_3,
-        }
+        return self._cache_set(
+            cache_key,
+            {
+                "success": True,
+                "filters": clean_filters,
+                "summary": summary,
+                "daily_trend": daily_trend,
+                "weekly_trend": weekly_trend,
+                "monthly_trend": monthly_trend,
+                "by_category_3": by_category_3,
+            },
+        )
 
     _CLOSED_STATUS_KEYS: Set[str] = {"closed", "resolved"}
     _REOPENED_STATUS_KEYS: Set[str] = {"re-opened", "reopened", "re-open", "reopen"}
@@ -3481,7 +3816,18 @@ class SupabaseStore:
         if not self.is_configured():
             return empty_resp
 
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
         clean_filters = self._clean_filters_dict(filters)
+        cache_key = (
+            "get_escalation_backlog",
+            s_iso,
+            e_iso,
+            self._cache_filters_key(clean_filters),
+        )
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
         cat_vals = self._parse_filter_values_cf(clean_filters.get("category_3"))
         leg_vals = self._parse_filter_values_cf(clean_filters.get("leg_flag"))
         if (cat_vals and all(c in _DELAYED_CATEGORY_KEYS for c in cat_vals)) or (
@@ -3708,17 +4054,59 @@ class SupabaseStore:
             key=lambda x: (-x["open_count"], -x["total"], x["category_3"])
         )
 
-        return {
-            "success": True,
-            "total_rows": total_rows,
-            "total_open": total_open,
-            "total_reopened": total_reopened,
-            "total_closed": total_closed,
-            "open_pct": _pct(total_open, total_rows),
-            "total_mrp_at_risk": round(total_mrp_at_risk, 2),
-            "by_status": by_status,
-            "by_cohort": by_cohort,
-            "by_al_backlog": by_al_backlog,
-            "by_source_dc_backlog": by_source_dc_backlog,
-            "by_category_3_backlog": by_category_3_backlog,
-        }
+        return self._cache_set(
+            cache_key,
+            {
+                "success": True,
+                "total_rows": total_rows,
+                "total_open": total_open,
+                "total_reopened": total_reopened,
+                "total_closed": total_closed,
+                "open_pct": _pct(total_open, total_rows),
+                "total_mrp_at_risk": round(total_mrp_at_risk, 2),
+                "by_status": by_status,
+                "by_cohort": by_cohort,
+                "by_al_backlog": by_al_backlog,
+                "by_source_dc_backlog": by_source_dc_backlog,
+                "by_category_3_backlog": by_category_3_backlog,
+            },
+        )
+
+
+_SHARED_STORE_LOCK = threading.Lock()
+_SHARED_STORE: Optional[SupabaseStore] = None
+_SHARED_STORE_CREDS: Optional[Tuple[str, str]] = None
+
+
+def _effective_supabase_credentials() -> Tuple[str, str]:
+    raw_url = SUPABASE_URL or os.environ.get("SUPABASE_URL", "")
+    raw_key = SUPABASE_SERVICE_ROLE_KEY or os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+    return normalize_supabase_url(raw_url), normalize_supabase_key(raw_key)
+
+
+def get_supabase_store() -> SupabaseStore:
+    """Return a thread-safe singleton SupabaseStore, recreating cleanly if credentials change."""
+    global _SHARED_STORE, _SHARED_STORE_CREDS
+    creds = _effective_supabase_credentials()
+    with _SHARED_STORE_LOCK:
+        if _SHARED_STORE is None or _SHARED_STORE_CREDS != creds:
+            _SHARED_STORE = SupabaseStore(url=creds[0], service_role_key=creds[1])
+            _SHARED_STORE_CREDS = creds
+        return _SHARED_STORE
+
+
+def clear_shared_analytics_cache() -> None:
+    """Clear the TTL analytics cache on the shared SupabaseStore singleton if initialized."""
+    with _SHARED_STORE_LOCK:
+        if _SHARED_STORE is not None:
+            _SHARED_STORE.clear_analytics_cache()
+
+
+def reset_shared_supabase_store() -> None:
+    """Drop the shared SupabaseStore singleton (for clean test isolation)."""
+    global _SHARED_STORE, _SHARED_STORE_CREDS
+    with _SHARED_STORE_LOCK:
+        if _SHARED_STORE is not None:
+            _SHARED_STORE.clear_analytics_cache()
+        _SHARED_STORE = None
+        _SHARED_STORE_CREDS = None

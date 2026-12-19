@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, Query, File, Form, UploadFile, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from config.settings import CACHE_DIR, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, UPLOAD_CHUNK_BYTES
 from core.auth import verify_api_key
@@ -19,7 +20,11 @@ from core.jobs import (
     active_jobs,
 )
 from core.logger import get_job_log_lines
-from core.supabase_store import SupabaseStore
+from core.supabase_store import (
+    SupabaseStore,
+    clear_shared_analytics_cache,
+    get_supabase_store,
+)
 from generators.l4d_dashboard_engine import (
     build_mapping_index,
     compute_l4d_dashboard,
@@ -70,7 +75,7 @@ class L4DDashboardComputeRequest(BaseModel):
 
 
 def _get_configured_supabase_store() -> SupabaseStore:
-    store = SupabaseStore()
+    store = get_supabase_store()
     if not store.is_configured():
         raise HTTPException(
             status_code=503,
@@ -88,7 +93,12 @@ def _run_supabase(fn, *args, **kwargs):
         raise HTTPException(status_code=502, detail=str(exc))
 
 
-def _query_supabase_table(
+async def _run_supabase_async(fn, *args, **kwargs):
+    """Execute a blocking Supabase call in a worker thread without blocking the event loop."""
+    return await run_in_threadpool(_run_supabase, fn, *args, **kwargs)
+
+
+async def _query_supabase_table(
     table_key: str,
     *,
     start_date: Optional[str] = None,
@@ -105,7 +115,7 @@ def _query_supabase_table(
     clean_filters = {
         k: v for k, v in (filters or {}).items() if v is not None and str(v).strip() != ""
     }
-    rows = _run_supabase(
+    rows = await _run_supabase_async(
         store.query_rows,
         table_key,
         start_date=eff_start,
@@ -190,7 +200,7 @@ async def root():
 @router.get("/health")
 async def health(x_api_key: Optional[str] = Depends(verify_api_key)):
     active_count = sum(1 for j in active_jobs.values() if j.get("status") == "processing")
-    store = SupabaseStore()
+    store = get_supabase_store()
     configured = store.is_configured()
     return {
         "status": "ok",
@@ -448,7 +458,7 @@ async def get_l4d_baseline_from_db_route(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    return _run_supabase(store.get_l4d_baseline_from_db, days=days)
+    return await _run_supabase_async(store.get_l4d_baseline_from_db, days=days)
 
 
 @router.get("/e2e-task/dates")
@@ -457,7 +467,7 @@ async def get_e2e_task_dates(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    dates = _run_supabase(store.list_ingested_dates, limit=limit)
+    dates = await _run_supabase_async(store.list_ingested_dates, limit=limit)
     return {"success": True, "count": len(dates), "dates": dates}
 
 
@@ -471,7 +481,7 @@ async def get_e2e_task_dc_view(
     offset: int = Query(0, ge=0),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
-    return _query_supabase_table(
+    return await _query_supabase_table(
         "dc_view",
         start_date=start_date,
         end_date=end_date,
@@ -494,7 +504,7 @@ async def get_e2e_task_dexter_view(
     offset: int = Query(0, ge=0),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
-    return _query_supabase_table(
+    return await _query_supabase_table(
         "dexter_view",
         start_date=start_date,
         end_date=end_date,
@@ -516,7 +526,7 @@ async def get_e2e_task_per_1k(
     offset: int = Query(0, ge=0),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
-    return _query_supabase_table(
+    return await _query_supabase_table(
         "task_per_1k",
         start_date=start_date,
         end_date=end_date,
@@ -544,7 +554,7 @@ async def get_e2e_dexter_task_per_1k(
     offset: int = Query(0, ge=0),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
-    return _query_supabase_table(
+    return await _query_supabase_table(
         "dexter_task_per_1k",
         start_date=start_date,
         end_date=end_date,
@@ -580,7 +590,7 @@ async def get_e2e_dexter_category_3(
     offset: int = Query(0, ge=0),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
-    return _query_supabase_table(
+    return await _query_supabase_table(
         "dexter_category_3",
         start_date=start_date,
         end_date=end_date,
@@ -647,7 +657,7 @@ async def search_e2e_raw_data(
             "status_status": status_status,
         }
     )
-    rows, total_count = _run_supabase(
+    rows, total_count = await _run_supabase_async(
         store.query_raw_search_with_count,
         start_date=eff_start,
         end_date=eff_end,
@@ -683,7 +693,7 @@ async def recover_e2e_task_date(
 ):
     store = _get_configured_supabase_store()
     try:
-        return _run_supabase(
+        return await _run_supabase_async(
             store.recover_date_payload,
             payload.report_date,
             payload.tables,
@@ -700,7 +710,7 @@ async def update_e2e_gsheet_url(
 ):
     store = _get_configured_supabase_store()
     try:
-        return _run_supabase(
+        return await _run_supabase_async(
             store.update_ingest_gsheet_url,
             payload.report_date,
             payload.gsheet_url,
@@ -716,7 +726,7 @@ async def get_e2e_task_filters(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    filters_data = _run_supabase(
+    filters_data = await _run_supabase_async(
         store.get_e2e_filters,
         start_date=start_date,
         end_date=end_date,
@@ -753,7 +763,7 @@ async def get_e2e_escalation_summary(
             "leg": leg,
         }
     )
-    return _run_supabase(
+    return await _run_supabase_async(
         store.get_escalation_summary,
         start_date=start_date,
         end_date=end_date,
@@ -792,7 +802,7 @@ async def get_e2e_escalation_matrix(
         }
     )
     try:
-        return _run_supabase(
+        return await _run_supabase_async(
             store.get_escalation_matrix,
             dimension=dimension,
             start_date=start_date,
@@ -813,7 +823,7 @@ async def get_e2e_escalation_hub_detail(
 ):
     store = _get_configured_supabase_store()
     try:
-        return _run_supabase(
+        return await _run_supabase_async(
             store.get_escalation_hub_detail,
             dexter=dexter,
             start_date=start_date,
@@ -852,7 +862,7 @@ async def get_e2e_escalation_trend(
             "leg": leg,
         }
     )
-    return _run_supabase(
+    return await _run_supabase_async(
         store.get_escalation_trend,
         start_date=start_date,
         end_date=end_date,
@@ -886,7 +896,7 @@ async def get_e2e_escalation_backlog(
             "leg_flag": leg_flag,
         }
     )
-    return _run_supabase(
+    return await _run_supabase_async(
         store.get_escalation_backlog,
         start_date=start_date,
         end_date=end_date,
@@ -899,8 +909,8 @@ async def get_l4d_mapping(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    rows = _run_supabase(store.get_dc_mapping)
-    mapping_list, _, _ = build_mapping_index(rows)
+    rows = await _run_supabase_async(store.get_dc_mapping)
+    mapping_list, _, _ = await run_in_threadpool(build_mapping_index, rows)
     return {"success": True, "count": len(rows), "mapping": mapping_list, "rows": rows}
 
 
@@ -910,7 +920,8 @@ async def sync_l4d_mapping(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    res = _run_supabase(store.sync_dc_mapping, payload.rows, replace_all=payload.replace_all)
+    res = await _run_supabase_async(store.sync_dc_mapping, payload.rows, replace_all=payload.replace_all)
+    store.clear_analytics_cache()
     return {"success": True, **res}
 
 
@@ -921,7 +932,7 @@ async def get_l4d_fake_audit(
 ):
     store = _get_configured_supabase_store()
     try:
-        return _run_supabase(store.get_fake_activations_audit, snapshot_date_iso=snapshot_date)
+        return await _run_supabase_async(store.get_fake_activations_audit, snapshot_date_iso=snapshot_date)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -933,7 +944,7 @@ async def save_l4d_fake_audit(
 ):
     store = _get_configured_supabase_store()
     try:
-        saved = _run_supabase(
+        saved = await _run_supabase_async(
             store.save_fake_activations_audit,
             payload.snapshot_date,
             payload.agents,
@@ -955,7 +966,7 @@ async def refresh_l4d_cache(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    res = _run_supabase(store.refresh_l4d_agent_cache, days=days)
+    res = await _run_supabase_async(store.refresh_l4d_agent_cache, days=days)
     return {k: v for k, v in res.items() if k != "rows"}
 
 
@@ -965,7 +976,7 @@ async def compute_l4d_dashboard_route(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    res = _run_supabase(
+    res = await _run_supabase_async(
         compute_l4d_dashboard,
         same_day_rows=payload.same_day_rows,
         same_day_report=payload.same_day_meta,
@@ -989,7 +1000,8 @@ async def get_l4d_session_agents(
     search: str = Query(""),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
-    res = query_session_agents(
+    res = await run_in_threadpool(
+        query_session_agents,
         session_id,
         scope=scope,
         value=value,
@@ -1010,7 +1022,8 @@ async def get_l4d_session_fake_agents(
     search: str = Query(""),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
-    res = query_session_fake_agents(
+    res = await run_in_threadpool(
+        query_session_fake_agents,
         session_id,
         category=category,
         page=page,
@@ -1028,7 +1041,8 @@ async def export_l4d_session_agents(
     filter: str = Query("ALL"),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
-    res = export_session_agents(
+    res = await run_in_threadpool(
+        export_session_agents,
         session_id,
         scope=scope,
         value=value,
@@ -1040,7 +1054,7 @@ async def export_l4d_session_agents(
 @router.post("/clear-cache")
 @router.get("/clear-cache")
 async def clear_cache_endpoint(x_api_key: Optional[str] = Depends(verify_api_key)):
-    """Wipes all cached jobs and temporary report files from disk."""
+    """Wipes all cached jobs, analytics TTL cache, and temporary report files from disk."""
     patterns = [
         "JOB_*.json",
         "L4D_BASELINE_*.json",
@@ -1063,5 +1077,6 @@ async def clear_cache_endpoint(x_api_key: Optional[str] = Depends(verify_api_key
             except Exception:
                 pass
     active_jobs.clear()
+    clear_shared_analytics_cache()
     log.info(f"Full cache wipe executed: deleted {deleted} files.")
     return {"status": "ok", "deleted_files": deleted, "cache_dir": str(CACHE_DIR)}
