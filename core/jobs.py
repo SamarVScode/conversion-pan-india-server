@@ -756,6 +756,8 @@ def background_e2e_task_job(
         store = SupabaseStore()
         table_sink = None
         dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None
+        dc_view_fallback = None
+        dexter_view_fallback = None
         supabase_counts: Dict[str, int] = {}
         supabase_errors: List[str] = []
         should_persist_supabase = False
@@ -793,6 +795,22 @@ def background_e2e_task_job(
                 except Exception as hier_err:
                     log.warning(f"Could not load dc_hierarchy fallback from Supabase: {hier_err}")
 
+                if conv_path is None and report_date_iso:
+                    try:
+                        import pandas as pd
+                        dc_rows = store.query_rows(
+                            "d1_dc_view", start_date=report_date_iso, end_date=report_date_iso, limit=5000
+                        )
+                        if dc_rows:
+                            dc_view_fallback = pd.DataFrame(dc_rows)
+                        dex_rows = store.query_rows(
+                            "d1_dexter_view", start_date=report_date_iso, end_date=report_date_iso, limit=5000
+                        )
+                        if dex_rows:
+                            dexter_view_fallback = pd.DataFrame(dex_rows)
+                    except Exception as fb_err:
+                        log.warning(f"Could not load cached DC/Dexter views for {report_date_iso}: {fb_err}")
+
                 def _sink(table_key: str, df: Any) -> None:
                     try:
                         supabase_counts[table_key] = store.persist_table(table_key, df, report_date_iso)
@@ -816,6 +834,8 @@ def background_e2e_task_job(
             sub_type=effective_sub,
             table_sink=table_sink,
             dc_hierarchy_fallback=dc_hierarchy_fallback,
+            dc_view_fallback=dc_view_fallback,
+            dexter_view_fallback=dexter_view_fallback,
         )
 
         if should_persist_supabase and report_date_iso:

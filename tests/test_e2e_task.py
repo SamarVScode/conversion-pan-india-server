@@ -15,10 +15,12 @@ from app import create_app
 from config.settings import CACHE_DIR, REQUIRED_API_KEY
 from generators.conversion_report_generator import generate_conversion_report
 from generators.e2e_task_generator import (
+    DC_TASK_PER_1K_COLUMNS,
     DEXTER_TASK_PER_1K_COLUMNS,
     RAW_REQUIRED_COLUMNS,
     build_dexter_category_3,
     build_dexter_task_per_1k,
+    build_source_dc_task_per_1k,
     extract_e2e_task_report_date,
     extract_filtered_raw_data,
     generate_e2e_task_report,
@@ -644,3 +646,146 @@ def test_e2e_task_upload_size_limit_cleanup(monkeypatch):
         assert set(CACHE_DIR.glob("upload_*")) == before_uploads
     finally:
         client.post("/clear-cache", headers=headers)
+
+
+def test_raw_only_sheet_synonyms_fuzzy_headers_and_source_dc_ei(tmp_path):
+    """
+    Verify:
+    - Sheet names like 'raw data', 'RAW', and arbitrary 'Daily_Tickets' work with no 'task_per_1k' sheet.
+    - Heterogeneous header variants ('source dc', 'SourceDC', 'category 3', 'created date', 'leg', 'mini dc', 'mrp', 'awb')
+      map cleanly to the 19 RAW_REQUIRED_COLUMNS.
+    - build_source_dc_task_per_1k builds Source_DC EI directly from raw_data + DC_View while strictly excluding
+      both DELAYED_DELIVERY leg rows and 'Promise Date Crossed Reached DC' category_3 rows.
+    """
+    fuzzy_headers = [
+        "cat 3",
+        "Created Date",
+        "leg",
+        "rev_awb",
+        "fwd_awb",
+        "ticket status",
+        "source dc",
+        "Region",
+        "mgr",
+        "City",
+        "GM",
+        "area lead",
+        "cluster lead",
+        "Cluster",
+        "cts cohort",
+        "mrp",
+        "awb",
+        "mini dc",
+        "city fk",
+    ]
+    fuzzy_rows = [
+        fuzzy_headers,
+        ["Incorrectly Marked Delivered", "2026-12-18 09:00:00", "FORWARD", None, "F1", "OPEN", "GUR", "North", "M1", "Gurgaon", "G1", "AL1", "CL1", "C1", "D0", 300, "F1", "GRM-BDS", "Gurgaon"],
+        # Second Forward ticket on GUR
+        ["Disputing delivery attempt", "2026-12-18 10:00:00", "FORWARD", None, "F2", "OPEN", "GUR", "North", "M1", "Gurgaon", "G1", "AL1", "CL1", "C1", "D0", 250, "F2", "GRM-BDS", "Gurgaon"],
+        # Must be excluded because category_3 is delayed even though leg_flag says FORWARD
+        ["Promise Date Crossed Reached DC", "2026-12-18 11:00:00", "FORWARD", None, "F3", "OPEN", "GUR", "North", "M1", "Gurgaon", "G1", "AL1", "CL1", "C1", "D0", 200, "F3", "GRM-BDS", "Gurgaon"],
+        # Must be excluded because leg_flag is DELAYED_DELIVERY
+        ["DEL_Omega", "2026-12-18 11:30:00", "DELAYED_DELIVERY", None, "F4", "OPEN", "GUR", "North", "M1", "Gurgaon", "G1", "AL1", "CL1", "C1", "D0", 100, "F4", "GRM-BDS", "Gurgaon"],
+        # Reverse row on GUR
+        ["Disputing pick up attempt", "2026-12-18 12:00:00", "REVERSE", "R1", None, "OPEN", "GUR", "North", "M1", "Gurgaon", "G1", "AL1", "CL1", "C1", "D0", 500, "R1", "GRM-BDS", "Gurgaon"],
+        # GUI row with Zero OFP
+        ["Incorrectly Marked Delivered", "2026-12-18 13:00:00", "FORWARD", None, "F5", "OPEN", "GUI", "West", "M2", "Gandhidham", "G2", "AL2", "CL2", "C2", "D0", 150, "F5", "GUI-DEX", "Gandhidham"],
+        # CAR and CAR-KHR remain strictly separate Source DCs
+        ["Incorrectly Marked Delivered", "2026-12-18 13:30:00", "FORWARD", None, "F5C", "OPEN", "CAR", "West", "M2", "Pune", "G2", "AL2", "CL2", "C2", "D0", 180, "F5C", "CAR", "Pune"],
+        ["Disputing pick up attempt", "2026-12-18 13:45:00", "REVERSE", "R2", None, "OPEN", "CAR-KHR", "West", "M2", "Kharadi", "G2", "AL2", "CL2", "C2", "D0", 220, "R2", "CAR-KHR", "Pune"],
+        # Missing in DC_View/Dexter_View -> 0 OFD/OFP with None rates
+        ["Incorrectly Marked Delivered", "2026-12-18 14:00:00", "FORWARD", None, "F6", "OPEN", "ORPHAN-DC", "East", "M3", "Patna", "G3", "AL3", "CL3", "C3", "D0", 99, "F6", "ORPHAN-DEX", "Patna"],
+    ]
+
+    # 1. Test 'raw data' sheet name (space instead of underscore) & NO task_per_1k tab
+    task_space_path = _write_workbook(tmp_path / "raw_space.xlsx", {"raw data": fuzzy_rows})
+    assert extract_e2e_task_report_date(task_space_path) == "18-12-2026"
+    raw_df = extract_filtered_raw_data(task_space_path)
+    assert list(raw_df.columns) == RAW_REQUIRED_COLUMNS
+    assert len(raw_df) == 9
+    assert raw_df.iloc[0]["Source_DC"] == "GUR"
+    assert raw_df.iloc[0]["Dexter"] == "GRM-BDS"
+    assert raw_df.iloc[0]["Final_Tracking_No"] == "F1"
+
+    # 2. Test arbitrary sheet name resolved by fuzzy raw headers
+    task_hdr_path = _write_workbook(tmp_path / "custom_sheet.xlsx", {"Daily_Tickets": fuzzy_rows})
+    raw_hdr_df = extract_filtered_raw_data(task_hdr_path)
+    assert len(raw_hdr_df) == 9
+
+    # 3. Direct build_source_dc_task_per_1k + build_dexter_task_per_1k (aligned 8 cols, CAR != CAR-KHR)
+    import pandas as pd
+
+    dc_df = pd.DataFrame(
+        [
+            {"Source_DC": "GUR", "OFD": 500, "OFP": 200},
+            {"Source_DC": "GUI", "OFD": 250, "OFP": 0},
+            {"Source_DC": "CAR", "OFD": 1100, "OFP": 400},
+        ]
+    )
+    dexter_df = pd.DataFrame(
+        [
+            {"Source_DC": "GUR", "DC": "GRM-BDS", "OFD": 500, "OFP": 200},
+            {"Source_DC": "GUI", "DC": "GUI-DEX", "OFD": 250, "OFP": 0},
+            {"Source_DC": "CAR", "DC": "CAR", "OFD": 1000, "OFP": 350},
+            {"Source_DC": "CAR-KHR", "DC": "CAR-KHR", "OFD": 100, "OFP": 50},
+        ]
+    )
+
+    df_src_1k = build_source_dc_task_per_1k(raw_df, dc_df, dexter_df=dexter_df, report_date="18-12-2026")
+    assert DC_TASK_PER_1K_COLUMNS == [
+        "Date", "Source_DC", "OFD", "Forward_Task", "Fwd_Task_per_1k", "OFP", "Reverse_Task", "Rev_Task_per_1k"
+    ]
+    assert list(df_src_1k.columns) == DC_TASK_PER_1K_COLUMNS
+    by_src = df_src_1k.set_index("Source_DC").to_dict(orient="index")
+    assert set(by_src.keys()) == {"GUR", "GUI", "CAR", "CAR-KHR", "ORPHAN-DC"}
+
+    # GUR gets 2 Forward (Promise Date Crossed + DEL_Omega excluded!) and 1 Reverse
+    assert by_src["GUR"]["Forward_Task"] == 2
+    assert by_src["GUR"]["Reverse_Task"] == 1
+    assert by_src["GUR"]["Fwd_Task_per_1k"] == pytest.approx(4.0)
+    assert by_src["GUR"]["Rev_Task_per_1k"] == pytest.approx(5.0)
+
+    assert by_src["GUI"]["Forward_Task"] == 1
+    assert by_src["GUI"]["Rev_Task_per_1k"] is None
+
+    # CAR and CAR-KHR remain unmerged with exact separate OFD/OFP/task counts
+    assert by_src["CAR"]["OFD"] == 1000
+    assert by_src["CAR"]["Forward_Task"] == 1
+    assert by_src["CAR"]["Fwd_Task_per_1k"] == pytest.approx(1.0)
+    assert by_src["CAR-KHR"]["OFD"] == 100
+    assert by_src["CAR-KHR"]["Reverse_Task"] == 1
+    assert by_src["CAR-KHR"]["Rev_Task_per_1k"] == pytest.approx(20.0)
+
+    assert by_src["ORPHAN-DC"]["Forward_Task"] == 1
+    assert by_src["ORPHAN-DC"]["Fwd_Task_per_1k"] is None
+
+    # Dexter EI also excludes 'Promise Date Crossed Reached DC'
+    df_dex_1k = build_dexter_task_per_1k(raw_df, dexter_df, "18-12-2026")
+    by_dex = df_dex_1k.set_index("Dexter").to_dict(orient="index")
+    assert by_dex["GRM-BDS"]["Forward_Task"] == 2
+    assert by_dex["GRM-BDS"]["Reverse_Task"] == 1
+
+    # 4. End-to-end raw-only workbook (NO task_per_1k sheet!) + conversion tracker
+    conv_path = _write_workbook(tmp_path / "conv.xlsx", _build_synthetic_conversion_tracker_sheets())
+    out_raw_only = tmp_path / "out_raw_only.xlsx"
+    generate_e2e_task_report(task_space_path, out_raw_only, conversion_file=conv_path, sub_type="d-1")
+    wb = openpyxl.load_workbook(out_raw_only)
+    assert wb.sheetnames == [
+        "D-1 DC_View",
+        "D-1 Agent_View",
+        "D-1 Dexter_View",
+        "task_per_1k",
+        "dexter_task_per_1k",
+        "dexter_category_3",
+        "raw_data",
+    ]
+    ws_t1k = wb["task_per_1k"]
+    t1k_headers = [c.value for c in ws_t1k[1]]
+    assert t1k_headers == DC_TASK_PER_1K_COLUMNS
+    src_idx = t1k_headers.index("Source_DC") + 1
+    fwd_idx = t1k_headers.index("Forward_Task") + 1
+    t1k_map = {ws_t1k.cell(row=r, column=src_idx).value: ws_t1k.cell(row=r, column=fwd_idx).value for r in range(2, ws_t1k.max_row + 1)}
+    assert t1k_map["GUR"] == 2
+    assert t1k_map["GUI"] == 1
+    wb.close()

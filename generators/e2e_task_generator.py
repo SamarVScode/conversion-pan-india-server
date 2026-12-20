@@ -70,6 +70,17 @@ RAW_REQUIRED_COLUMNS: List[str] = [
     "city_name_fk",
 ]
 
+DC_TASK_PER_1K_COLUMNS: List[str] = [
+    "Date",
+    "Source_DC",
+    "OFD",
+    "Forward_Task",
+    "Fwd_Task_per_1k",
+    "OFP",
+    "Reverse_Task",
+    "Rev_Task_per_1k",
+]
+
 DEXTER_TASK_PER_1K_COLUMNS: List[str] = [
     "Date",
     "Region",
@@ -84,6 +95,66 @@ DEXTER_TASK_PER_1K_COLUMNS: List[str] = [
     "Rev_Task_per_1k",
     "Data_Status",
 ]
+
+# Fuzzy/synonym header candidates matched via _clean_key() (strips spaces/underscores/hyphens)
+RAW_COLUMN_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "category_3": ("category_3", "category 3", "category3", "cat_3", "cat 3", "cat3", "esc_category", "escalation_category", "issue_category"),
+    "t_created_date": ("t_created_date", "t created date", "created_date", "ticket_created_date", "created_at", "t_created_at", "ticket_date", "report_date", "date"),
+    "leg_flag": ("leg_flag", "leg flag", "legflag", "leg", "trip_leg", "movement_leg"),
+    "rev_tracking_no": ("rev_tracking_no", "rev tracking no", "reverse_tracking_no", "rev_awb", "rev_tracking", "r_tracking_no"),
+    "fwd_tracking_no": ("fwd_tracking_no", "fwd tracking no", "forward_tracking_no", "fwd_awb", "fwd_tracking", "f_tracking_no"),
+    "status_status": ("status_status", "status status", "status", "ticket_status", "current_status"),
+    "Source_DC": ("Source_DC", "source dc", "source_dc", "SourceDC", "src_dc", "src dc", "parent_dc", "parent dc", "dc_code"),
+    "Region": ("Region", "region", "zone"),
+    "Manager": ("Manager", "manager", "mgr", "dc_manager"),
+    "City": ("City", "city", "city_name"),
+    "GM": ("GM", "gm", "general_manager"),
+    "AL": ("AL", "al", "area_lead", "area lead", "area_leader", "arealead"),
+    "CL": ("CL", "cl", "cluster_lead", "cluster lead", "cluster_leader", "clusterlead"),
+    "Cluster": ("Cluster", "cluster", "sub_region"),
+    "cts_cohort": ("cts_cohort", "cts cohort", "ctscohort", "cohort", "age_cohort", "aging_cohort"),
+    "item_mrp_value": ("item_mrp_value", "item mrp value", "item_mrp", "mrp_value", "mrp", "item_value"),
+    "Final_Tracking_No": ("Final_Tracking_No", "final tracking no", "final_tracking_no", "tracking_no", "tracking_id", "awb", "awb_no", "waybill"),
+    "Dexter": ("Dexter", "dexter", "dexter_dc", "dexter dc", "dexter_hub", "dexter hub", "mini_dc", "mini dc", "minidc", "hub", "dc"),
+    "city_name_fk": ("city_name_fk", "city name fk", "citynamefk", "city_fk"),
+}
+
+_RAW_SHEET_CLEAN_SYNONYMS = {
+    "rawdata",
+    "raw",
+    "rawsheet",
+    "rawtickets",
+    "rawticket",
+    "rawexport",
+    "taskraw",
+    "e2erawdata",
+    "escalationsraw",
+    "rawdataexport",
+    "rawescalation",
+    "rawescalations",
+}
+
+_NON_RAW_SUMMARY_SHEETS = {
+    "taskper1k",
+    "dcview",
+    "agentview",
+    "dexterview",
+    "dextertaskper1k",
+    "dextercategory3",
+    "d1dcview",
+    "d1agentview",
+    "d1dexterview",
+    "samedaydcview",
+    "samedayagentview",
+    "samedaydexterview",
+}
+
+_DELAYED_CAT3_CLEAN_KEYS = {
+    "promise date crossed reached dc",
+    "promise date crossed not reached dc",
+    "delayed_delivery",
+    "delayed delivery",
+}
 
 _LEG_ORDER: Dict[str, int] = {
     "FORWARD": 0,
@@ -184,6 +255,14 @@ def _format_e2e_date(val: Any) -> Optional[str]:
     return None
 
 
+def _is_delayed_task_row(cat_val: Any, leg_val: Any) -> bool:
+    leg_str = _clean_str(leg_val).upper()
+    if leg_str in ("DELAYED_DELIVERY", "DELAYED DELIVERY"):
+        return True
+    cat_norm = " ".join(_clean_str(cat_val).split()).lower()
+    return bool(cat_norm) and cat_norm in _DELAYED_CAT3_CLEAN_KEYS
+
+
 def _find_task_per_1k_sheet(file_path: Path) -> str:
     sheet_names = get_sheet_names(file_path)
     for name in sheet_names:
@@ -195,16 +274,94 @@ def _find_task_per_1k_sheet(file_path: Path) -> str:
     )
 
 
+def _resolve_raw_column_indices(headers: List[Any]) -> List[Optional[int]]:
+    """
+    Resolve RAW_REQUIRED_COLUMNS indices across heterogeneous Excel header styles
+    ('Source DC', 'source_dc', 'SourceDC', synonyms) without column stealing.
+    """
+    clean_to_indices: Dict[str, List[int]] = defaultdict(list)
+    lower_to_idx: Dict[str, int] = {}
+    for idx, h in enumerate(headers or []):
+        if h is None:
+            continue
+        h_str = str(h).strip()
+        if not h_str:
+            continue
+        h_lower = h_str.lower()
+        if h_lower not in lower_to_idx:
+            lower_to_idx[h_lower] = idx
+        ck = _clean_key(h_str)
+        if ck:
+            clean_to_indices[ck].append(idx)
+
+    resolved: List[Optional[int]] = [None] * len(RAW_REQUIRED_COLUMNS)
+    claimed_indices: set = set()
+
+    # Pass 1: exact canonical header match (either raw lowercase or stripped _clean_key)
+    for pos, req_col in enumerate(RAW_REQUIRED_COLUMNS):
+        idx = lower_to_idx.get(req_col.lower())
+        if idx is None:
+            candidates = clean_to_indices.get(_clean_key(req_col), [])
+            idx = candidates[0] if candidates else None
+        if idx is not None and idx not in claimed_indices:
+            resolved[pos] = idx
+            claimed_indices.add(idx)
+
+    # Pass 2: synonym / alias exact _clean_key match for any remaining columns
+    for pos, req_col in enumerate(RAW_REQUIRED_COLUMNS):
+        if resolved[pos] is not None:
+            continue
+        aliases = RAW_COLUMN_ALIASES.get(req_col, (req_col,))
+        for alias in aliases:
+            alias_ck = _clean_key(alias)
+            for idx in clean_to_indices.get(alias_ck, []):
+                if idx not in claimed_indices:
+                    resolved[pos] = idx
+                    claimed_indices.add(idx)
+                    break
+            if resolved[pos] is not None:
+                break
+
+    return resolved
+
+
 def _find_raw_data_sheet(file_path: Path) -> str:
     sheet_names = get_sheet_names(file_path)
+    # 1. Exact synonym match ("raw_data", "raw data", "raw", "Raw_Export", etc.)
     for name in sheet_names:
-        if _normalize_sheet_name(name) == "raw_data" or _clean_key(name) == "rawdata":
+        if _clean_key(name) in _RAW_SHEET_CLEAN_SYNONYMS:
             return name
+    # 2. Substring match on "raw" or "escalat"
     for name in sheet_names:
-        if "raw" in str(name).lower():
-            return name
+        name_low = str(name).lower()
+        name_ck = _clean_key(name)
+        if "raw" in name_low or "escalat" in name_ck:
+            if name_ck not in _NON_RAW_SUMMARY_SHEETS:
+                return name
+    # 3. Header-based detection on non-summary sheets (supports Sheet1, Data, etc.)
+    best_sheet: Optional[str] = None
+    best_score = 0
+    core_positions = {
+        RAW_REQUIRED_COLUMNS.index(col)
+        for col in ("category_3", "Source_DC", "Dexter", "leg_flag", "Final_Tracking_No", "t_created_date")
+    }
+    for name in sheet_names:
+        if _clean_key(name) in _NON_RAW_SUMMARY_SHEETS:
+            continue
+        try:
+            with open_stream_reader(file_path, sheet_name=name) as (headers, _):
+                indices = _resolve_raw_column_indices(headers)
+                score = sum(1 for i in indices if i is not None)
+                core_hits = sum(1 for pos in core_positions if indices[pos] is not None)
+                if core_hits >= 2 and score >= 3 and score > best_score:
+                    best_score = score
+                    best_sheet = name
+        except Exception:
+            continue
+    if best_sheet is not None:
+        return best_sheet
     raise ValueError(
-        f"Required sheet 'raw_data' (or sheet containing 'raw') not found in {Path(file_path).name}. "
+        f"Required raw data sheet ('raw_data', 'raw data', 'raw', etc.) not found in {Path(file_path).name}. "
         f"Available sheets: {sheet_names}"
     )
 
@@ -229,34 +386,14 @@ def extract_task_per_1k(task_file: Path) -> pd.DataFrame:
 
 def extract_filtered_raw_data(task_file: Path) -> pd.DataFrame:
     """
-    Stream 'raw_data' (or first sheet containing 'raw') and keep only the
-    exact 19 RAW_REQUIRED_COLUMNS in order, filtering columns at stream time.
+    Stream the raw data sheet (handling raw_data / raw data / raw / header-matched tabs)
+    and keep only the exact 19 RAW_REQUIRED_COLUMNS with fuzzy header matching.
     """
     task_path = Path(task_file)
     matched_sheet = _find_raw_data_sheet(task_path)
 
     with open_stream_reader(task_path, sheet_name=matched_sheet) as (headers, row_iter):
-        lower_to_idx: Dict[str, int] = {}
-        clean_to_idx: Dict[str, int] = {}
-        for idx, h in enumerate(headers):
-            if h is None:
-                continue
-            h_str = str(h).strip()
-            if not h_str:
-                continue
-            h_lower = h_str.lower()
-            if h_lower not in lower_to_idx:
-                lower_to_idx[h_lower] = idx
-            h_clean = _clean_key(h_str)
-            if h_clean and h_clean not in clean_to_idx:
-                clean_to_idx[h_clean] = idx
-
-        target_indices: List[Optional[int]] = []
-        for req_col in RAW_REQUIRED_COLUMNS:
-            idx = lower_to_idx.get(req_col.lower())
-            if idx is None:
-                idx = clean_to_idx.get(_clean_key(req_col))
-            target_indices.append(idx)
+        target_indices = _resolve_raw_column_indices(headers)
 
         rows: List[List[Any]] = []
         for r in row_iter:
@@ -288,37 +425,10 @@ def _extract_date_from_df(df: Optional[pd.DataFrame], candidates: Tuple[str, ...
 
 def extract_e2e_task_report_date(task_file: Path) -> Optional[str]:
     """
-    Extract normalized report date (DD-MM-YYYY) from 'task_per_1k' Date column,
-    falling back to 't_created_date' in the raw sheet.
+    Extract normalized report date (DD-MM-YYYY) strictly from the raw data sheet
+    ('t_created_date' or date-like column).
     """
     task_path = Path(task_file)
-    try:
-        task_sheet = _find_task_per_1k_sheet(task_path)
-    except ValueError:
-        task_sheet = None
-
-    if task_sheet:
-        try:
-            with open_stream_reader(task_path, sheet_name=task_sheet) as (headers, row_iter):
-                date_idx = None
-                for idx, h in enumerate(headers):
-                    if h is not None and str(h).strip().lower() == "date":
-                        date_idx = idx
-                        break
-                if date_idx is None:
-                    for idx, h in enumerate(headers):
-                        if h is not None and "date" in str(h).strip().lower():
-                            date_idx = idx
-                            break
-                if date_idx is not None:
-                    for r in row_iter:
-                        if len(r) > date_idx:
-                            parsed = _format_e2e_date(r[date_idx])
-                            if parsed:
-                                return parsed
-        except Exception as exc:
-            log.warning(f"Failed to read Date from '{task_sheet}': {exc}")
-
     try:
         raw_sheet = _find_raw_data_sheet(task_path)
     except ValueError:
@@ -327,11 +437,14 @@ def extract_e2e_task_report_date(task_file: Path) -> Optional[str]:
     if raw_sheet:
         try:
             with open_stream_reader(task_path, sheet_name=raw_sheet) as (headers, row_iter):
-                date_idx = None
-                for idx, h in enumerate(headers):
-                    if h is not None and str(h).strip().lower() == "t_created_date":
-                        date_idx = idx
-                        break
+                indices = _resolve_raw_column_indices(headers)
+                date_pos = RAW_REQUIRED_COLUMNS.index("t_created_date")
+                date_idx = indices[date_pos]
+                if date_idx is None:
+                    for idx, h in enumerate(headers):
+                        if h is not None and "date" in str(h).strip().lower():
+                            date_idx = idx
+                            break
                 if date_idx is not None:
                     for r in row_iter:
                         if len(r) > date_idx:
@@ -508,9 +621,12 @@ def build_dexter_task_per_1k(
 
     if raw_df is not None and not raw_df.empty and "Dexter" in raw_df.columns:
         leg_vals = raw_df["leg_flag"].tolist() if "leg_flag" in raw_df.columns else [None] * len(raw_df)
-        for dex_v, leg_v in zip(raw_df["Dexter"].tolist(), leg_vals):
+        cat_vals = raw_df["category_3"].tolist() if "category_3" in raw_df.columns else [None] * len(raw_df)
+        for dex_v, leg_v, cat_v in zip(raw_df["Dexter"].tolist(), leg_vals, cat_vals):
             dex_str = _clean_str(dex_v)
             if not dex_str:
+                continue
+            if _is_delayed_task_row(cat_v, leg_v):
                 continue
             dex_key = dex_str.upper()
             leg_str = _clean_str(leg_v).upper()
@@ -577,6 +693,136 @@ def build_dexter_task_per_1k(
         [r["Rev_Task_per_1k"] for r in records], dtype=object
     )
     return df_out
+
+
+def _collect_dc_denominators(
+    df: Optional[pd.DataFrame],
+    dc_info: Dict[str, Dict[str, Any]],
+    covered_norm_keys: set,
+    skip_covered: bool = False,
+) -> None:
+    """Aggregate OFD/OFP by exact uppercased Source_DC (preserving CAR vs CAR-KHR)."""
+    if df is None or df.empty:
+        return
+    src_col = _find_col(df.columns, ("source_dc", "source dc", "sourcedc", "dc", "dc_code"))
+    if not src_col:
+        return
+    ofd_col = _find_col(df.columns, ("ofd",))
+    ofp_col = _find_col(df.columns, ("ofp",))
+
+    s_vals = df[src_col].tolist()
+    ofd_vals = df[ofd_col].tolist() if ofd_col else [0] * len(df)
+    ofp_vals = df[ofp_col].tolist() if ofp_col else [0] * len(df)
+
+    for s_v, ofd_v, ofp_v in zip(s_vals, ofd_vals, ofp_vals):
+        src_str = _clean_str(s_v)
+        if not src_str:
+            continue
+        src_key = src_str.upper()
+        norm_key = normalize_dc_code(src_str)
+        if skip_covered and (src_key in dc_info or (norm_key and norm_key in covered_norm_keys)):
+            continue
+        if norm_key and not skip_covered:
+            covered_norm_keys.add(norm_key)
+        entry = dc_info.get(src_key)
+        if entry is None:
+            dc_info[src_key] = {
+                "display": src_str,
+                "ofd": _to_number(ofd_v),
+                "ofp": _to_number(ofp_v),
+            }
+        else:
+            entry["ofd"] += _to_number(ofd_v)
+            entry["ofp"] += _to_number(ofp_v)
+
+
+def build_source_dc_task_per_1k(
+    raw_df: Optional[pd.DataFrame],
+    dc_df: Optional[pd.DataFrame],
+    dexter_df: Optional[pd.DataFrame] = None,
+    report_date: Optional[str] = None,
+    dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None,
+) -> pd.DataFrame:
+    """
+    Build the Source_DC task_per_1k summary DataFrame aligned to e2e_task_per_1k
+    (8 columns: Date, Source_DC, OFD, Forward_Task, Fwd_Task_per_1k, OFP,
+    Reverse_Task, Rev_Task_per_1k). Counts raw_data by Source_DC without alias
+    collapsing (keeping CAR-KHR separate) and prefers Dexter_View grouped by
+    Source_DC for unmerged OFD/OFP denominators, falling back to DC_View.
+    """
+    dc_info: Dict[str, Dict[str, Any]] = {}
+    covered_norm_keys: set = set()
+
+    # 1. Prefer Dexter_View grouped by exact Source_DC (preserves CAR vs CAR-KHR)
+    has_dexter_denom = dexter_df is not None and not dexter_df.empty
+    _collect_dc_denominators(dexter_df, dc_info, covered_norm_keys, skip_covered=False)
+    # 2. Fill any remaining DCs (or all DCs when dexter_df is absent) from DC_View
+    _collect_dc_denominators(dc_df, dc_info, covered_norm_keys, skip_covered=has_dexter_denom)
+
+    raw_display: Dict[str, str] = {}
+    fwd_counts: Counter = Counter()
+    rev_counts: Counter = Counter()
+
+    if raw_df is not None and not raw_df.empty:
+        src_vals = raw_df["Source_DC"].tolist() if "Source_DC" in raw_df.columns else [None] * len(raw_df)
+        leg_vals = raw_df["leg_flag"].tolist() if "leg_flag" in raw_df.columns else [None] * len(raw_df)
+        cat_vals = raw_df["category_3"].tolist() if "category_3" in raw_df.columns else [None] * len(raw_df)
+
+        for src_v, leg_v, cat_v in zip(src_vals, leg_vals, cat_vals):
+            src_str = _clean_str(src_v)
+            if not src_str:
+                continue
+            src_key = src_str.upper()
+            if src_key not in raw_display:
+                raw_display[src_key] = dc_info[src_key]["display"] if src_key in dc_info else src_str
+
+            if _is_delayed_task_row(cat_v, leg_v):
+                continue
+            leg_str = _clean_str(leg_v).upper()
+            if leg_str == "FORWARD":
+                fwd_counts[src_key] += 1
+            elif leg_str == "REVERSE":
+                rev_counts[src_key] += 1
+
+    all_dcs = set(raw_display.keys()) | set(dc_info.keys())
+    if not all_dcs:
+        return pd.DataFrame(columns=DC_TASK_PER_1K_COLUMNS)
+
+    date_str = report_date if report_date else ""
+    records: List[Dict[str, Any]] = []
+
+    for src_key in all_dcs:
+        info = dc_info.get(src_key)
+        display_name = (info["display"] if info else "") or raw_display.get(src_key, src_key)
+        ofd_raw = info["ofd"] if info else 0.0
+        ofp_raw = info["ofp"] if info else 0.0
+        fwd_tasks = int(fwd_counts.get(src_key, 0))
+        rev_tasks = int(rev_counts.get(src_key, 0))
+
+        fwd_rate = round(fwd_tasks / ofd_raw * 1000.0, 2) if ofd_raw > 0 else None
+        rev_rate = round(rev_tasks / ofp_raw * 1000.0, 2) if ofp_raw > 0 else None
+
+        records.append(
+            {
+                "Date": date_str,
+                "Source_DC": display_name,
+                "OFD": _to_clean_int_or_float(ofd_raw),
+                "Forward_Task": fwd_tasks,
+                "Fwd_Task_per_1k": fwd_rate,
+                "OFP": _to_clean_int_or_float(ofp_raw),
+                "Reverse_Task": rev_tasks,
+                "Rev_Task_per_1k": rev_rate,
+            }
+        )
+
+    records.sort(key=lambda r: r["Source_DC"])
+    df_out = pd.DataFrame(records, columns=DC_TASK_PER_1K_COLUMNS)
+    df_out["Fwd_Task_per_1k"] = pd.Series([r["Fwd_Task_per_1k"] for r in records], dtype=object)
+    df_out["Rev_Task_per_1k"] = pd.Series([r["Rev_Task_per_1k"] for r in records], dtype=object)
+    return df_out
+
+
+build_task_per_1k = build_source_dc_task_per_1k
 
 
 def build_dexter_category_3(
@@ -818,6 +1064,8 @@ def generate_e2e_task_report(
     sub_type: str = "d-1",
     table_sink: Optional[Callable[[str, pd.DataFrame], None]] = None,
     dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None,
+    dc_view_fallback: Optional[pd.DataFrame] = None,
+    dexter_view_fallback: Optional[pd.DataFrame] = None,
 ) -> Path:
     """
     Generate the E2E Task Report workbook.
@@ -825,6 +1073,8 @@ def generate_e2e_task_report(
       {prefix} Dexter_View, task_per_1k, dexter_task_per_1k, dexter_category_3, raw_data).
     - Without conversion_file: writes 4 tabs (task_per_1k, dexter_task_per_1k,
       dexter_category_3, raw_data).
+    Builds BOTH Source_DC (task_per_1k) and Dexter (dexter_task_per_1k) directly
+    from the raw data sheet + Conversion summary views (with optional Supabase fallback).
     """
     task_path = Path(task_file)
     out_path = Path(output_file)
@@ -833,10 +1083,15 @@ def generate_e2e_task_report(
     log.info(f"Generating {prefix} E2E Task Report for: {task_path.name}")
 
     wb = Workbook(write_only=True)
-    df_dexter: Optional[pd.DataFrame] = None
+    df_dc: Optional[pd.DataFrame] = dc_view_fallback
+    df_dexter: Optional[pd.DataFrame] = dexter_view_fallback
 
     if conversion_file is not None:
-        df_dc, df_agent, df_dexter = _load_conversion_views(Path(conversion_file), prefix)
+        conv_dc, df_agent, conv_dexter = _load_conversion_views(Path(conversion_file), prefix)
+        if conv_dc is not None:
+            df_dc = conv_dc
+        if conv_dexter is not None:
+            df_dexter = conv_dexter
 
         if df_dc is not None:
             _write_df_to_write_only_sheet(
@@ -844,8 +1099,6 @@ def generate_e2e_task_report(
             )
             if table_sink is not None:
                 table_sink("dc_view", df_dc)
-            del df_dc
-            gc.collect()
 
         if df_agent is not None:
             _write_df_to_write_only_sheet(
@@ -863,17 +1116,27 @@ def generate_e2e_task_report(
             if table_sink is not None:
                 table_sink("dexter_view", df_dexter)
 
-    task_df = extract_task_per_1k(task_path)
-    report_date = _extract_date_from_df(task_df, ("date",))
+    raw_df = extract_filtered_raw_data(task_path)
+    report_date = extract_e2e_task_report_date(task_path) or _extract_date_from_df(
+        raw_df, ("t_created_date", "date")
+    )
+
+    task_df = build_source_dc_task_per_1k(
+        raw_df,
+        df_dc,
+        dexter_df=df_dexter,
+        report_date=report_date,
+        dc_hierarchy_fallback=dc_hierarchy_fallback,
+    )
+    if df_dc is not None:
+        del df_dc
+        gc.collect()
+
     _write_df_to_write_only_sheet(wb, "task_per_1k", task_df)
     if table_sink is not None:
         table_sink("task_per_1k", task_df)
     del task_df
     gc.collect()
-
-    raw_df = extract_filtered_raw_data(task_path)
-    if not report_date:
-        report_date = _extract_date_from_df(raw_df, ("t_created_date", "date"))
 
     df_dexter_1k = build_dexter_task_per_1k(
         raw_df, df_dexter, report_date, dc_hierarchy_fallback=dc_hierarchy_fallback

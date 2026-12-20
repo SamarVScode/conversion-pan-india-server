@@ -596,7 +596,7 @@ def test_e2e_task_job_supabase_wiring_duplicate_skip_and_force(monkeypatch):
             "dc_view": 2,
             "agent_view": 2,
             "dexter_view": 2,
-            "task_per_1k": 1,
+            "task_per_1k": 2,
             "dexter_task_per_1k": 2,
             "dexter_category_3": 2,
             "raw_data": 2,
