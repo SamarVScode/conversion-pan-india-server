@@ -1055,8 +1055,8 @@ def enrich_raw_with_agent_lookup(
 ) -> pd.DataFrame:
     """
     Append `Agent_Name` and `Casper_FHR_ID` columns to raw_df using
-    `agent_lookup` (`{tracking_id: (agent_name, casper_fhr_id)}`).
-    Checks `Final_Tracking_No`, then `fwd_tracking_no`, then `rev_tracking_no`.
+    `agent_lookup` (`{shipment_id: (agent_name, casper_fhr_id)}`),
+    matching strictly on `Final_Tracking_No`.
     """
     if raw_df is None or len(raw_df) == 0:
         out = raw_df.copy()
@@ -1067,22 +1067,13 @@ def enrich_raw_with_agent_lookup(
     out = raw_df.copy()
     cols_lower = {str(c).strip().lower(): c for c in out.columns}
     col_final = cols_lower.get("final_tracking_no")
-    col_fwd = cols_lower.get("fwd_tracking_no")
-    col_rev = cols_lower.get("rev_tracking_no")
-
     finals = out[col_final].tolist() if col_final else [""] * len(out)
-    fwds = out[col_fwd].tolist() if col_fwd else [""] * len(out)
-    revs = out[col_rev].tolist() if col_rev else [""] * len(out)
 
     agents: List[str] = []
     fhrs: List[str] = []
-    for f_v, fw_v, rv_v in zip(finals, fwds, revs):
-        hit = None
-        for cand in (f_v, fw_v, rv_v):
-            s = str(cand or "").strip()
-            if s and s.lower() not in ("nan", "none") and s in agent_lookup:
-                hit = agent_lookup[s]
-                break
+    for f_v in finals:
+        s = str(f_v or "").strip()
+        hit = agent_lookup.get(s) if (s and s.lower() not in ("nan", "none")) else None
         if hit:
             agents.append(hit[0] or "NA")
             fhrs.append(hit[1] or "NA")
@@ -1202,10 +1193,8 @@ def generate_e2e_task_report(
         cols_lower = {str(c).strip().lower(): c for c in raw_df.columns}
         seen_trks: List[str] = []
         seen_set = set()
-        for col_key in ("final_tracking_no", "fwd_tracking_no", "rev_tracking_no"):
-            c_name = cols_lower.get(col_key)
-            if not c_name:
-                continue
+        c_name = cols_lower.get("final_tracking_no")
+        if c_name:
             for v in raw_df[c_name].tolist():
                 s = str(v or "").strip()
                 if s and s.lower() not in ("nan", "none") and s not in seen_set:

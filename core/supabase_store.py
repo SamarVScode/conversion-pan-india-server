@@ -1130,7 +1130,7 @@ class SupabaseStore:
         page_size = 1000
         while True:
             params: List[Tuple[str, str]] = [
-                ("select", "id,report_date,final_tracking_no,fwd_tracking_no,rev_tracking_no,agent_name"),
+                ("select", "id,report_date,final_tracking_no,agent_name"),
                 ("report_date", f"gte.{cutoff_iso}"),
                 ("order", "id.asc"),
                 ("limit", str(page_size)),
@@ -1163,11 +1163,10 @@ class SupabaseStore:
         trk_set: List[str] = []
         seen = set()
         for row in rows:
-            for k in ("final_tracking_no", "fwd_tracking_no", "rev_tracking_no"):
-                v = (row.get(k) or "").strip()
-                if v and v not in seen:
-                    seen.add(v)
-                    trk_set.append(v)
+            v = (row.get("final_tracking_no") or "").strip()
+            if v and v not in seen:
+                seen.add(v)
+                trk_set.append(v)
 
         agent_map = snapshot_store.match_tracking_ids(trk_set, only_dates=snapshot_dates)
 
@@ -1176,12 +1175,8 @@ class SupabaseStore:
         for row in rows:
             if row.get("id") is None:
                 continue
-            hit = None
-            for k in ("final_tracking_no", "fwd_tracking_no", "rev_tracking_no"):
-                v = (row.get(k) or "").strip()
-                if v and v in agent_map:
-                    hit = agent_map[v]
-                    break
+            v = (row.get("final_tracking_no") or "").strip()
+            hit = agent_map.get(v) if v else None
             if hit:
                 matched_rows += 1
                 key_pair = (hit[0] or "NA", hit[1] or "NA")

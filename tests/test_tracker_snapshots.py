@@ -133,7 +133,7 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
             "raw_data": [
                 raw_headers,
                 ["Incorrectly Marked Delivered", "2026-12-20 09:00:00", "FORWARD", None, "TRK_HIT", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 499, "TRK_HIT", "GRM-BDS"],
-                ["Disputing pick up attempt", "2026-12-20 10:00:00", "REVERSE", "TRK_MISS", None, "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 299, "TRK_MISS", "GRM-BDS"],
+                ["Disputing pick up attempt", "2026-12-20 10:00:00", "REVERSE", "TRK_REV_OTHER", "TRK_FWD_OTHER", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 299, "TRK_MISS", "GRM-BDS"],
             ],
         },
     )
@@ -153,7 +153,7 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
         conversion_file=conv_wb,
         sub_type="d-1",
         table_sink=lambda k, df: sunk.__setitem__(k, df.copy()),
-        agent_lookup_fn=lambda ids: {"TRK_HIT": ("Aman Singh", "778899")},
+        agent_lookup_fn=lambda ids: {"TRK_HIT": ("Aman Singh", "778899"), "TRK_REV_OTHER": ("Wrong Rev Agent", "111"), "TRK_FWD_OTHER": ("Wrong Fwd Agent", "222")},
     )
 
     wb = openpyxl.load_workbook(out_path)
