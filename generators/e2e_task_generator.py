@@ -1049,6 +1049,52 @@ def _load_conversion_views(
     return df_dc, df_agent, df_dexter
 
 
+def enrich_raw_with_agent_lookup(
+    raw_df: pd.DataFrame,
+    agent_lookup: Dict[str, Tuple[str, str]],
+) -> pd.DataFrame:
+    """
+    Append `Agent_Name` and `Casper_FHR_ID` columns to raw_df using
+    `agent_lookup` (`{tracking_id: (agent_name, casper_fhr_id)}`).
+    Checks `Final_Tracking_No`, then `fwd_tracking_no`, then `rev_tracking_no`.
+    """
+    if raw_df is None or len(raw_df) == 0:
+        out = raw_df.copy()
+        out["Agent_Name"] = pd.Series(dtype="object")
+        out["Casper_FHR_ID"] = pd.Series(dtype="object")
+        return out
+
+    out = raw_df.copy()
+    cols_lower = {str(c).strip().lower(): c for c in out.columns}
+    col_final = cols_lower.get("final_tracking_no")
+    col_fwd = cols_lower.get("fwd_tracking_no")
+    col_rev = cols_lower.get("rev_tracking_no")
+
+    finals = out[col_final].tolist() if col_final else [""] * len(out)
+    fwds = out[col_fwd].tolist() if col_fwd else [""] * len(out)
+    revs = out[col_rev].tolist() if col_rev else [""] * len(out)
+
+    agents: List[str] = []
+    fhrs: List[str] = []
+    for f_v, fw_v, rv_v in zip(finals, fwds, revs):
+        hit = None
+        for cand in (f_v, fw_v, rv_v):
+            s = str(cand or "").strip()
+            if s and s.lower() not in ("nan", "none") and s in agent_lookup:
+                hit = agent_lookup[s]
+                break
+        if hit:
+            agents.append(hit[0] or "NA")
+            fhrs.append(hit[1] or "NA")
+        else:
+            agents.append("NA")
+            fhrs.append("NA")
+
+    out["Agent_Name"] = agents
+    out["Casper_FHR_ID"] = fhrs
+    return out
+
+
 def generate_e2e_task_report(
     task_file: Path,
     output_file: Path,
@@ -1058,6 +1104,7 @@ def generate_e2e_task_report(
     dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None,
     dc_view_fallback: Optional[pd.DataFrame] = None,
     dexter_view_fallback: Optional[pd.DataFrame] = None,
+    agent_lookup_fn: Optional[Callable[[List[str]], Dict[str, Tuple[str, str]]]] = None,
 ) -> Path:
     """
     Generate the E2E Task Report workbook.
@@ -1150,6 +1197,28 @@ def generate_e2e_task_report(
         table_sink("dexter_category_3", df_dexter_cat3)
     del df_dexter_cat3
     gc.collect()
+
+    if agent_lookup_fn is not None and len(raw_df) > 0:
+        cols_lower = {str(c).strip().lower(): c for c in raw_df.columns}
+        seen_trks: List[str] = []
+        seen_set = set()
+        for col_key in ("final_tracking_no", "fwd_tracking_no", "rev_tracking_no"):
+            c_name = cols_lower.get(col_key)
+            if not c_name:
+                continue
+            for v in raw_df[c_name].tolist():
+                s = str(v or "").strip()
+                if s and s.lower() not in ("nan", "none") and s not in seen_set:
+                    seen_set.add(s)
+                    seen_trks.append(s)
+        try:
+            agent_map = agent_lookup_fn(seen_trks) if seen_trks else {}
+        except Exception as lookup_err:
+            log.warning(f"Agent snapshot lookup failed (continuing without enrichment): {lookup_err}")
+            agent_map = {}
+        raw_df = enrich_raw_with_agent_lookup(raw_df, agent_map or {})
+    elif agent_lookup_fn is not None:
+        raw_df = enrich_raw_with_agent_lookup(raw_df, {})
 
     _write_df_to_write_only_sheet(wb, "raw_data", raw_df)
     if table_sink is not None:

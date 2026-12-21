@@ -1,0 +1,217 @@
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+import openpyxl
+import pandas as pd
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from core.supabase_store import SupabaseStore
+from core.tracker_snapshots import TrackerSnapshotStore, has_regional_tracker_tabs
+from generators.e2e_task_generator import RAW_REQUIRED_COLUMNS, generate_e2e_task_report
+
+
+class _FakeResp:
+    def __init__(self, status_code: int, json_data: Any = None, content: bytes = b""):
+        self.status_code = status_code
+        self.ok = 200 <= status_code < 400
+        self._json = json_data
+        self.content = content
+        self.text = "" if json_data is None else str(json_data)
+        self.headers = {}
+
+    def json(self):
+        return self._json
+
+    def iter_content(self, chunk_size=65536):
+        if self.content:
+            for i in range(0, len(self.content), chunk_size):
+                yield self.content[i : i + chunk_size]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _write_xlsx(path: Path, sheets: Dict[str, List[List[Any]]]) -> Path:
+    wb = openpyxl.Workbook()
+    first = True
+    for name, rows in sheets.items():
+        ws = wb.active if first else wb.create_sheet(title=name)
+        ws.title = name
+        first = False
+        for r in rows:
+            ws.append(r)
+    wb.save(path)
+    wb.close()
+    return path
+
+
+def test_tracker_snapshot_extract_upload_and_newest_wins_lookup(tmp_path, monkeypatch):
+    remote_objects: Dict[str, bytes] = {}
+
+    def fake_request(self, method, url, params=None, json=None, data=None, headers=None, stream=False, timeout=None, **kwargs):
+        if method == "GET" and "/storage/v1/bucket/" in url:
+            return _FakeResp(200, {"id": "tracker-agent-map"})
+        if method == "POST" and "/storage/v1/object/list/" in url:
+            return _FakeResp(200, [{"name": k} for k in sorted(remote_objects.keys(), reverse=True)])
+        if method == "POST" and "/storage/v1/object/tracker-agent-map/" in url:
+            fname = url.rsplit("/", 1)[-1]
+            remote_objects[fname] = data.read() if hasattr(data, "read") else bytes(data or b"")
+            return _FakeResp(200, {"Key": fname})
+        if method == "GET" and "/storage/v1/object/tracker-agent-map/" in url:
+            fname = url.rsplit("/", 1)[-1]
+            if fname in remote_objects:
+                return _FakeResp(200, content=remote_objects[fname])
+            return _FakeResp(404, {"error": "not found"})
+        if method == "DELETE" and "/storage/v1/object/tracker-agent-map/" in url:
+            fname = url.rsplit("/", 1)[-1]
+            remote_objects.pop(fname, None)
+            return _FakeResp(200, {})
+        return _FakeResp(404, {})
+
+    monkeypatch.setattr(requests.Session, "request", fake_request)
+
+    wb_17 = _write_xlsx(
+        tmp_path / "tracker_17.xlsx",
+        {
+            "E2E_DC": [["Source_DC", "OFD"], ["GUR", 100]],
+            "North": [
+                ["ShipmentId", "LatestShipmentStatus", "AgentName", "CasperFHRID", "DC", "Source_DC"],
+                ["TRK_REPEAT", "Undelivered", "Older Agent", 11111, "GUR-A", "GUR"],
+                ["TRK_DAY17_ONLY", "Undelivered", "Only 17 Agent", 22222, "GUR-B", "GUR"],
+            ],
+            "South": [
+                ["ShipmentId", "AgentName", "CasperFHRID", "DC", "Source_DC"],
+                ["TRK_SOUTH", "South Agent", 33333, "BLR-1", "BLR"],
+            ],
+        },
+    )
+    wb_19 = _write_xlsx(
+        tmp_path / "tracker_19.xlsx",
+        {
+            "North": [
+                ["ShipmentId", "AgentName", "CasperFHRID", "DC", "Source_DC"],
+                ["TRK_REPEAT", "Newest Agent 19", 99999, "GUR-A", "GUR"],
+            ],
+        },
+    )
+
+    assert has_regional_tracker_tabs(wb_17) is True
+    store = TrackerSnapshotStore(
+        url="https://demo.supabase.co",
+        service_role_key="service-key",
+        cache_dir=tmp_path / "snap_cache",
+    )
+
+    res17 = store.extract_and_upload_from_workbook(wb_17, "2026-12-17", prune_old=False)
+    res19 = store.extract_and_upload_from_workbook(wb_19, "2026-12-19", prune_old=False)
+    assert res17["rows_written"] == 3 and res17["uploaded"] is True
+    assert res19["rows_written"] == 1 and res19["uploaded"] is True
+    assert "2026-12-17.tsv.gz" in remote_objects and "2026-12-19.tsv.gz" in remote_objects
+
+    # Delete local cache for 2026-12-17 to verify transparent download + local caching from remote
+    (tmp_path / "snap_cache" / "2026-12-17.tsv.gz").unlink()
+
+    matched = store.match_tracking_ids(["TRK_REPEAT", "TRK_DAY17_ONLY", "TRK_SOUTH", "TRK_MISSING"])
+    assert matched["TRK_REPEAT"] == ("Newest Agent 19", "99999")
+    assert matched["TRK_DAY17_ONLY"] == ("Only 17 Agent", "22222")
+    assert matched["TRK_SOUTH"] == ("South Agent", "33333")
+    assert "TRK_MISSING" not in matched
+    assert (tmp_path / "snap_cache" / "2026-12-17.tsv.gz").exists()
+
+
+def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tmp_path):
+    raw_headers = list(RAW_REQUIRED_COLUMNS)
+    task_wb = _write_xlsx(
+        tmp_path / "task.xlsx",
+        {
+            "raw_data": [
+                raw_headers,
+                ["Incorrectly Marked Delivered", "2026-12-20 09:00:00", "FORWARD", None, "TRK_HIT", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 499, "TRK_HIT", "GRM-BDS"],
+                ["Disputing pick up attempt", "2026-12-20 10:00:00", "REVERSE", "TRK_MISS", None, "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 299, "TRK_MISS", "GRM-BDS"],
+            ],
+        },
+    )
+    conv_wb = _write_xlsx(
+        tmp_path / "conv.xlsx",
+        {
+            "E2E_DC": [["Source_DC", "OFD", "OFP", "Succ_del%"], ["GUR", 1000, 200, 0.9]],
+            "Agent_view": [["Date", "CasperFHRID", "AgentName", "Source_DC", "OFP", "OFD", "del_update", "Picked-up", "DC", "REV %", "FWD %"], ["20-12-2026", "555", "Ramesh", "GUR", 200, 1000, 900, 180, "GRM-BDS", 0.9, 0.9]],
+        },
+    )
+
+    sunk: Dict[str, pd.DataFrame] = {}
+    out_path = tmp_path / "out.xlsx"
+    generate_e2e_task_report(
+        task_wb,
+        out_path,
+        conversion_file=conv_wb,
+        sub_type="d-1",
+        table_sink=lambda k, df: sunk.__setitem__(k, df.copy()),
+        agent_lookup_fn=lambda ids: {"TRK_HIT": ("Aman Singh", "778899")},
+    )
+
+    wb = openpyxl.load_workbook(out_path)
+    ws_raw = wb["raw_data"]
+    hdrs = [c.value for c in ws_raw[1]]
+    assert hdrs == list(RAW_REQUIRED_COLUMNS) + ["Agent_Name", "Casper_FHR_ID"]
+    assert ws_raw.cell(2, hdrs.index("Agent_Name") + 1).value == "Aman Singh"
+    assert ws_raw.cell(2, hdrs.index("Casper_FHR_ID") + 1).value == "778899"
+    assert ws_raw.cell(3, hdrs.index("Agent_Name") + 1).value == "NA"
+    assert ws_raw.cell(3, hdrs.index("Casper_FHR_ID") + 1).value == "NA"
+    wb.close()
+
+    assert list(sunk["raw_data"]["Agent_Name"]) == ["Aman Singh", "NA"]
+    assert list(sunk["raw_data"]["Casper_FHR_ID"]) == ["778899", "NA"]
+
+
+def test_backfill_raw_agents_last_7_days_and_marks_older_na(monkeypatch):
+    rows_db = [
+        # Older than 7 days (anchor=2026-12-20, cutoff=2026-12-14)
+        {"id": 10, "report_date": "2026-12-10", "final_tracking_no": "T_OLD", "fwd_tracking_no": "T_OLD", "rev_tracking_no": "", "agent_name": None, "casper_fhr_id": None},
+        # Within last 7 days - matches snapshot
+        {"id": 11, "report_date": "2026-12-18", "final_tracking_no": "T_MATCH", "fwd_tracking_no": "T_MATCH", "rev_tracking_no": "", "agent_name": None, "casper_fhr_id": None},
+        # Within last 7 days - unmatched -> NA
+        {"id": 12, "report_date": "2026-12-20", "final_tracking_no": "T_NONE", "fwd_tracking_no": "T_NONE", "rev_tracking_no": "", "agent_name": None, "casper_fhr_id": None},
+    ]
+    patches: List[Any] = []
+
+    def fake_request(self, method, url, params=None, json=None, headers=None, timeout=None, **kwargs):
+        p_dict = dict(params or [])
+        if method == "GET" and url.endswith("/rest/v1/e2e_raw_data"):
+            if p_dict.get("limit") == "0":
+                return _FakeResp(200, [])
+            if p_dict.get("limit") == "1" and p_dict.get("order") == "report_date.desc":
+                return _FakeResp(200, [{"report_date": "2026-12-20"}])
+            # Filter >= cutoff
+            cutoff = [v[4:] for k, v in (params or []) if k == "report_date" and v.startswith("gte.")]
+            filtered = [r for r in rows_db if not cutoff or r["report_date"] >= cutoff[0]]
+            return _FakeResp(200, filtered)
+        if method == "PATCH" and url.endswith("/rest/v1/e2e_raw_data"):
+            patches.append((params, json))
+            return _FakeResp(200, [{"id": 10}] if any(v.startswith("lt.") for _, v in (params or [])) else [])
+        return _FakeResp(200, [])
+
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+    monkeypatch.setattr(requests.Session, "request", fake_request)
+
+    class _FakeSnapStore:
+        def match_tracking_ids(self, ids, only_dates=None):
+            return {"T_MATCH": ("Karan", "4242")}
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+    res = store.backfill_raw_agents(_FakeSnapStore(), days=7)
+    assert res["success"] is True
+    assert res["anchor_date"] == "2026-12-20"
+    assert res["cutoff_date"] == "2026-12-14"
+    assert res["older_marked_na"] == 1
+    assert res["matched_rows"] == 1
+    assert res["updated_rows"] == 2
+    assert any(j == {"agent_name": "Karan", "casper_fhr_id": "4242"} for _, j in patches)
+    assert any(j == {"agent_name": "NA", "casper_fhr_id": "NA"} for _, j in patches)

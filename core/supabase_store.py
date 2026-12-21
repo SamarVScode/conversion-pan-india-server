@@ -966,6 +966,19 @@ class SupabaseStore:
                         existing[k] = v
         return list(hierarchy.values())
 
+    def _raw_supports_agent_cols(self) -> bool:
+        """Return True if live e2e_raw_data table already has agent_name & casper_fhr_id columns."""
+        try:
+            r = self._request(
+                "GET",
+                "/rest/v1/e2e_raw_data",
+                params={"select": "agent_name,casper_fhr_id", "limit": "0"},
+                context="probe_raw_agent_cols",
+            )
+            return r.status_code == 200
+        except Exception:
+            return False
+
     def _persist_raw_data(self, df: pd.DataFrame, iso_date: str) -> int:
         # Forced re-run safety: clear prior rows for report_date before inserting.
         self._delete_where("e2e_raw_data", [("report_date", f"eq.{iso_date}")])
@@ -986,6 +999,18 @@ class SupabaseStore:
         idx_mrp = _find_col_idx(cmap, "item_mrp_value")
         idx_final_trk = _find_col_idx(cmap, "Final_Tracking_No", "final_tracking_no")
         idx_dex = _find_col_idx(cmap, "Dexter", "dexter")
+        idx_agent_name = _find_col_idx(cmap, "Agent_Name", "agent_name", "AgentName")
+        idx_casper = _find_col_idx(cmap, "Casper_FHR_ID", "casper_fhr_id", "CasperFHRID")
+
+        include_agent_cols = (
+            (idx_agent_name is not None or idx_casper is not None)
+            and self._raw_supports_agent_cols()
+        )
+        if (idx_agent_name is not None or idx_casper is not None) and not include_agent_cols:
+            log.warning(
+                "e2e_raw_data in Supabase does not yet have agent_name/casper_fhr_id columns; "
+                "run supabase_schema.sql ALTER TABLE migration to persist them."
+            )
 
         now_iso = datetime.now(timezone.utc).isoformat()
         hierarchy: Dict[str, Dict[str, Any]] = {}
@@ -1019,7 +1044,7 @@ class SupabaseStore:
                             if not existing[k] and v:
                                 existing[k] = v
 
-                yield {
+                rec: Dict[str, Any] = {
                     "report_date": iso_date,
                     "category_3": _to_clean_str(_row_val(row, idx_cat3)),
                     "t_created_date": _to_clean_str(_row_val(row, idx_tdate)),
@@ -1037,12 +1062,164 @@ class SupabaseStore:
                     "final_tracking_no": _to_clean_str(_row_val(row, idx_final_trk)),
                     "dexter": _to_clean_str(_row_val(row, idx_dex)),
                 }
+                if include_agent_cols:
+                    rec["agent_name"] = _to_clean_str(_row_val(row, idx_agent_name)) if idx_agent_name is not None else ""
+                    rec["casper_fhr_id"] = _to_clean_str(_row_val(row, idx_casper)) if idx_casper is not None else ""
+                yield rec
 
         inserted = self._post_chunks("e2e_raw_data", _raw_iter(), conflict_cols=None)
         if hierarchy:
             self._post_chunks("dc_hierarchy", hierarchy.values(), conflict_cols="source_dc")
         gc.collect()
         return inserted
+
+    def backfill_raw_agents(
+        self,
+        snapshot_store: Any,
+        *,
+        days: int = 7,
+        snapshot_dates: Optional[Sequence[str]] = None,
+        overwrite: bool = False,
+        mark_older_na: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Backfill `agent_name` and `casper_fhr_id` on existing `e2e_raw_data` rows
+        for the latest `days` (anchored to max report_date in `e2e_raw_data`),
+        and mark older rows (< cutoff) + unmatched rows with `'NA'`.
+        """
+        self._require_configured()
+        if not self._raw_supports_agent_cols():
+            return {
+                "success": False,
+                "reason": "e2e_raw_data missing agent_name/casper_fhr_id columns (run ALTER TABLE first).",
+                "updated_rows": 0,
+            }
+
+        # Anchor window to newest ingested date in e2e_raw_data so historical runs behave accurately.
+        latest_r = self._request(
+            "GET",
+            "/rest/v1/e2e_raw_data",
+            params={"select": "report_date", "order": "report_date.desc", "limit": "1"},
+            context="backfill_max_date",
+        )
+        latest_rows = (latest_r.json() or []) if latest_r.status_code == 200 else []
+        anchor_iso = normalize_iso_date(latest_rows[0]["report_date"]) if latest_rows else date.today().isoformat()
+        cutoff_iso = (date.fromisoformat(anchor_iso) - timedelta(days=max(1, int(days)) - 1)).isoformat()
+
+        older_marked_na = 0
+        if mark_older_na:
+            pr_old = self._request(
+                "PATCH",
+                "/rest/v1/e2e_raw_data",
+                params=[
+                    ("report_date", f"lt.{cutoff_iso}"),
+                    ("or", "(agent_name.is.null,agent_name.eq.)"),
+                ],
+                json_body={"agent_name": "NA", "casper_fhr_id": "NA"},
+                extra_headers={"Prefer": "return=representation"},
+                context="backfill_mark_older_na",
+            )
+            if pr_old.status_code in (200, 204):
+                try:
+                    older_marked_na = len(pr_old.json() or [])
+                except Exception:
+                    older_marked_na = 0
+
+        rows: List[Dict[str, Any]] = []
+        offset = 0
+        page_size = 1000
+        while True:
+            params: List[Tuple[str, str]] = [
+                ("select", "id,report_date,final_tracking_no,fwd_tracking_no,rev_tracking_no,agent_name"),
+                ("report_date", f"gte.{cutoff_iso}"),
+                ("order", "id.asc"),
+                ("limit", str(page_size)),
+                ("offset", str(offset)),
+            ]
+            if not overwrite:
+                params.append(("or", "(agent_name.is.null,agent_name.eq.,agent_name.eq.NA)"))
+            r = self._request("GET", "/rest/v1/e2e_raw_data", params=params, context="backfill_fetch_raw")
+            if r.status_code != 200:
+                raise RuntimeError(f"backfill_fetch_raw HTTP {r.status_code}: {r.text[:250]}")
+            batch = r.json() or []
+            if not batch:
+                break
+            rows.extend(batch)
+            if len(batch) < page_size:
+                break
+            offset += page_size
+
+        if not rows:
+            return {
+                "success": True,
+                "anchor_date": anchor_iso,
+                "cutoff_date": cutoff_iso,
+                "older_marked_na": older_marked_na,
+                "scanned_rows": 0,
+                "matched_rows": 0,
+                "updated_rows": 0,
+            }
+
+        trk_set: List[str] = []
+        seen = set()
+        for row in rows:
+            for k in ("final_tracking_no", "fwd_tracking_no", "rev_tracking_no"):
+                v = (row.get(k) or "").strip()
+                if v and v not in seen:
+                    seen.add(v)
+                    trk_set.append(v)
+
+        agent_map = snapshot_store.match_tracking_ids(trk_set, only_dates=snapshot_dates)
+
+        grouped_ids: Dict[Tuple[str, str], List[int]] = {}
+        matched_rows = 0
+        for row in rows:
+            if row.get("id") is None:
+                continue
+            hit = None
+            for k in ("final_tracking_no", "fwd_tracking_no", "rev_tracking_no"):
+                v = (row.get(k) or "").strip()
+                if v and v in agent_map:
+                    hit = agent_map[v]
+                    break
+            if hit:
+                matched_rows += 1
+                key_pair = (hit[0] or "NA", hit[1] or "NA")
+                grouped_ids.setdefault(key_pair, []).append(int(row["id"]))
+            elif snapshot_dates is None:
+                # Only mark unmatched rows as "NA" on full window pass (not single-snapshot incremental pass)
+                cur_agent = (row.get("agent_name") or "").strip()
+                if cur_agent != "NA":
+                    grouped_ids.setdefault(("NA", "NA"), []).append(int(row["id"]))
+
+        updated_rows = 0
+        for (agent_v, fhr_v), id_list in grouped_ids.items():
+            for i in range(0, len(id_list), 200):
+                id_chunk = id_list[i : i + 200]
+                id_filter = "in.(" + ",".join(str(x) for x in id_chunk) + ")"
+                pr = self._request(
+                    "PATCH",
+                    "/rest/v1/e2e_raw_data",
+                    params=[("id", id_filter)],
+                    json_body={"agent_name": agent_v, "casper_fhr_id": fhr_v},
+                    extra_headers={"Prefer": "return=minimal"},
+                    context="backfill_patch_raw_agents",
+                )
+                if pr.status_code not in (200, 204):
+                    log.warning("backfill PATCH HTTP %s: %s", pr.status_code, pr.text[:200])
+                else:
+                    updated_rows += len(id_chunk)
+
+        self.clear_analytics_cache()
+        return {
+            "success": True,
+            "anchor_date": anchor_iso,
+            "cutoff_date": cutoff_iso,
+            "older_marked_na": older_marked_na,
+            "scanned_rows": len(rows),
+            "matched_rows": matched_rows,
+            "updated_rows": updated_rows,
+        }
 
     def record_ingest_run(
         self,
@@ -1555,6 +1732,8 @@ class SupabaseStore:
                 "dexter",
                 "source_dc",
                 "city",
+                "agent_name",
+                "casper_fhr_id",
             ),
         )
 

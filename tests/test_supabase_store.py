@@ -2051,7 +2051,7 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     assert rows_q[0]["final_tracking_no"] == "TRK-A2"  # 3200.5 > 1500.0
     assert raw_requests[-1][1] == {"Prefer": "count=exact"}
     assert dict(raw_requests[-1][0])["order"] == "item_mrp_value.desc.nullslast,report_date.desc"
-    assert ("or", "(final_tracking_no.ilike.*gurgaon*,fwd_tracking_no.ilike.*gurgaon*,rev_tracking_no.ilike.*gurgaon*,category_3.ilike.*gurgaon*,dexter.ilike.*gurgaon*,source_dc.ilike.*gurgaon*,city.ilike.*gurgaon*)") in raw_requests[-1][0]
+    assert ("or", "(final_tracking_no.ilike.*gurgaon*,fwd_tracking_no.ilike.*gurgaon*,rev_tracking_no.ilike.*gurgaon*,category_3.ilike.*gurgaon*,dexter.ilike.*gurgaon*,source_dc.ilike.*gurgaon*,city.ilike.*gurgaon*,agent_name.ilike.*gurgaon*,casper_fhr_id.ilike.*gurgaon*)") in raw_requests[-1][0]
 
     # Nulls last when sorting by item_mrp_value
     rows_mrp = store.query_raw_search(

@@ -93,6 +93,8 @@ _SAFETY_RE = re.compile(
 _TICKET_COLS: List[Tuple[str, str, int]] = [
     ("Date", "report_date", 12),
     ("Tracking No", "final_tracking_no", 18),
+    ("Agent Name", "agent_name", 20),
+    ("Casper FHR ID", "casper_fhr_id", 15),
     ("Fwd Tracking", "fwd_tracking_no", 18),
     ("Rev Tracking", "rev_tracking_no", 18),
     ("Leg", "leg_flag", 18),

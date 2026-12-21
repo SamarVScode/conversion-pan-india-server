@@ -29,6 +29,7 @@ from core.logger import (
     log_job_message,
 )
 from core.supabase_store import SupabaseStore, clear_shared_analytics_cache
+from core.tracker_snapshots import TrackerSnapshotStore, has_regional_tracker_tabs
 from generators import (
     generate_conversion_report,
     extract_report_date_from_agent_view,
@@ -299,6 +300,31 @@ def background_report_job(job_id: str, file_id: str, output_path: Path) -> None:
             log.warning(f"Could not inspect output tabs: {tab_err}")
 
         if tmp_input and tmp_input.exists():
+            try:
+                snap_iso = SupabaseStore.normalize_iso_date(report_date)
+                snap_store = TrackerSnapshotStore()
+                if snap_store.is_configured() and snap_iso and has_regional_tracker_tabs(tmp_input):
+                    snap_res = snap_store.extract_and_upload_from_workbook(tmp_input, snap_iso)
+                    if snap_res:
+                        log_job_message(
+                            job_id,
+                            f"Tracker snapshot {snap_iso}.tsv.gz: {snap_res.get('rows_written', 0)} rows ({snap_res.get('size_mb', 0)} MB, uploaded={snap_res.get('uploaded')}).",
+                        )
+                        try:
+                            store = SupabaseStore()
+                            if store.is_configured():
+                                bf = store.backfill_raw_agents(
+                                    snap_store,
+                                    days=7,
+                                    snapshot_dates=[snap_iso],
+                                    mark_older_na=False,
+                                )
+                                log_job_message(job_id, f"Backfilled e2e_raw_data from {snap_iso}: {bf}")
+                        except Exception as bf_err:
+                            log.warning(f"Late backfill from {snap_iso} warning: {bf_err}")
+            except Exception as snap_err:
+                log.warning(f"Tracker snapshot extraction warning (non-fatal): {snap_err}")
+
             try:
                 tmp_input.unlink()
                 log_job_message(job_id, f"Disk Reclaimed: Temporary raw input file deleted ({tmp_input.name})")
@@ -822,6 +848,35 @@ def background_e2e_task_job(
         else:
             job["supabase_status"] = "disabled" if not save_to_supabase else "not_configured"
 
+        snap_store = TrackerSnapshotStore()
+        captured_snap_iso: Optional[str] = None
+        if should_persist_supabase and snap_store.is_configured() and conv_path is not None and conv_path.exists() and has_regional_tracker_tabs(conv_path):
+            try:
+                conv_snap_date = report_date_iso
+                try:
+                    conv_snap_date = SupabaseStore.normalize_iso_date(
+                        extract_report_date_from_agent_view(conv_path)
+                    ) or report_date_iso
+                except Exception:
+                    pass
+                if conv_snap_date:
+                    snap_res = snap_store.extract_and_upload_from_workbook(conv_path, conv_snap_date)
+                    if snap_res and (snap_res.get("rows_written") or 0) > 0:
+                        captured_snap_iso = conv_snap_date
+                        log_job_message(
+                            job_id,
+                            f"Tracker snapshot {conv_snap_date}.tsv.gz: {snap_res['rows_written']} rows ({snap_res.get('size_mb', 0)} MB, uploaded={snap_res.get('uploaded')}).",
+                        )
+            except Exception as snap_err:
+                log.warning(f"Tracker snapshot extraction warning (non-fatal): {snap_err}")
+
+        def _agent_lookup_cb(tracking_ids: List[str]) -> Dict[str, Tuple[str, str]]:
+            if not tracking_ids:
+                return {}
+            return snap_store.match_tracking_ids(tracking_ids)
+
+        agent_cb = _agent_lookup_cb if snap_store.is_configured() else None
+
         job["progress"] = "Generating E2E Task Report..."
         _set_job(job_id, job)
 
@@ -836,7 +891,20 @@ def background_e2e_task_job(
             dc_hierarchy_fallback=dc_hierarchy_fallback,
             dc_view_fallback=dc_view_fallback,
             dexter_view_fallback=dexter_view_fallback,
+            agent_lookup_fn=agent_cb,
         )
+
+        if should_persist_supabase and report_date_iso and not supabase_errors and captured_snap_iso:
+            try:
+                bf = store.backfill_raw_agents(
+                    snap_store,
+                    days=7,
+                    snapshot_dates=[captured_snap_iso],
+                    mark_older_na=False,
+                )
+                log_job_message(job_id, f"Backfilled recent e2e_raw_data from {captured_snap_iso}: {bf}")
+            except Exception as bf_err:
+                log.warning(f"Incremental agent backfill warning: {bf_err}")
 
         if should_persist_supabase and report_date_iso:
             if supabase_errors:

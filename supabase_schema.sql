@@ -162,14 +162,21 @@ CREATE TABLE IF NOT EXISTS e2e_raw_data (
     cts_cohort TEXT,
     item_mrp_value NUMERIC,
     final_tracking_no TEXT,
-    dexter TEXT
+    dexter TEXT,
+    agent_name TEXT,
+    casper_fhr_id TEXT
 );
 
 ALTER TABLE e2e_raw_data
     DROP COLUMN IF EXISTS manager,
     DROP COLUMN IF EXISTS gm,
     DROP COLUMN IF EXISTS cluster,
-    DROP COLUMN IF EXISTS city_name_fk;
+    DROP COLUMN IF EXISTS city_name_fk,
+    ADD COLUMN IF NOT EXISTS agent_name TEXT,
+    ADD COLUMN IF NOT EXISTS casper_fhr_id TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_e2e_raw_data_agent_name
+    ON e2e_raw_data (agent_name);
 
 CREATE INDEX IF NOT EXISTS idx_e2e_raw_data_report_date
     ON e2e_raw_data (report_date);
