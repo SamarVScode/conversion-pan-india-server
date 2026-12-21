@@ -184,7 +184,7 @@ def _build_synthetic_conversion_tracker_sheets() -> dict:
     }
 
 
-def test_raw_keyword_sheet_discovery_and_19_col_filtering(tmp_path):
+def test_raw_keyword_sheet_discovery_and_15_col_filtering(tmp_path):
     task_path = _write_workbook(
         tmp_path / "task_raw_keyword.xlsx",
         _build_synthetic_task_sheets(raw_sheet_name="Raw_Export_Dec16"),
@@ -194,9 +194,11 @@ def test_raw_keyword_sheet_discovery_and_19_col_filtering(tmp_path):
 
     raw_df = extract_filtered_raw_data(task_path)
     assert list(raw_df.columns) == RAW_REQUIRED_COLUMNS
-    assert len(raw_df.columns) == 19
+    assert len(raw_df.columns) == 15
     assert "extra_col_before" not in raw_df.columns
     assert "extra_col_after" not in raw_df.columns
+    for removed_col in ("Manager", "GM", "Cluster", "city_name_fk"):
+        assert removed_col not in raw_df.columns
     assert len(raw_df) == 7
     assert raw_df.iloc[0]["category_3"] == "FWD_Alpha"
     assert raw_df.iloc[0]["Dexter"] == "GRM-BDS"

@@ -944,8 +944,6 @@ class SupabaseStore:
         idx_city = _find_col_idx(cmap, "City", "city")
         idx_al = _find_col_idx(cmap, "AL", "al")
         idx_cl = _find_col_idx(cmap, "CL", "cl")
-        idx_gm = _find_col_idx(cmap, "GM", "gm")
-        idx_cluster = _find_col_idx(cmap, "Cluster", "cluster")
 
         now_iso = datetime.now(timezone.utc).isoformat()
         hierarchy: Dict[str, Dict[str, Any]] = {}
@@ -959,8 +957,6 @@ class SupabaseStore:
                 "city": _to_clean_str(_row_val(row, idx_city)),
                 "al": _to_clean_str(_row_val(row, idx_al)),
                 "cl": _to_clean_str(_row_val(row, idx_cl)),
-                "gm": _to_clean_str(_row_val(row, idx_gm)),
-                "cluster": _to_clean_str(_row_val(row, idx_cluster)),
             }
             if existing is None:
                 hierarchy[src_dc] = {"source_dc": src_dc, **vals, "updated_at": now_iso}
@@ -983,17 +979,13 @@ class SupabaseStore:
         idx_status = _find_col_idx(cmap, "status_status")
         idx_src_dc = _find_col_idx(cmap, "Source_DC", "source_dc")
         idx_reg = _find_col_idx(cmap, "Region", "region")
-        idx_mgr = _find_col_idx(cmap, "Manager", "manager")
         idx_city = _find_col_idx(cmap, "City", "city")
-        idx_gm = _find_col_idx(cmap, "GM", "gm")
         idx_al = _find_col_idx(cmap, "AL", "al")
         idx_cl = _find_col_idx(cmap, "CL", "cl")
-        idx_cluster = _find_col_idx(cmap, "Cluster", "cluster")
         idx_cohort = _find_col_idx(cmap, "cts_cohort")
         idx_mrp = _find_col_idx(cmap, "item_mrp_value")
         idx_final_trk = _find_col_idx(cmap, "Final_Tracking_No", "final_tracking_no")
         idx_dex = _find_col_idx(cmap, "Dexter", "dexter")
-        idx_city_fk = _find_col_idx(cmap, "city_name_fk")
 
         now_iso = datetime.now(timezone.utc).isoformat()
         hierarchy: Dict[str, Dict[str, Any]] = {}
@@ -1005,8 +997,6 @@ class SupabaseStore:
                 city_v = _to_clean_str(_row_val(row, idx_city))
                 al_v = _to_clean_str(_row_val(row, idx_al))
                 cl_v = _to_clean_str(_row_val(row, idx_cl))
-                gm_v = _to_clean_str(_row_val(row, idx_gm))
-                cluster_v = _to_clean_str(_row_val(row, idx_cluster))
 
                 if src_dc:
                     existing = hierarchy.get(src_dc)
@@ -1017,8 +1007,6 @@ class SupabaseStore:
                             "city": city_v,
                             "al": al_v,
                             "cl": cl_v,
-                            "gm": gm_v,
-                            "cluster": cluster_v,
                             "updated_at": now_iso,
                         }
                     else:
@@ -1027,8 +1015,6 @@ class SupabaseStore:
                             ("city", city_v),
                             ("al", al_v),
                             ("cl", cl_v),
-                            ("gm", gm_v),
-                            ("cluster", cluster_v),
                         ):
                             if not existing[k] and v:
                                 existing[k] = v
@@ -1043,17 +1029,13 @@ class SupabaseStore:
                     "status_status": _to_clean_str(_row_val(row, idx_status)),
                     "source_dc": src_dc,
                     "region": reg_v,
-                    "manager": _to_clean_str(_row_val(row, idx_mgr)),
                     "city": city_v,
-                    "gm": gm_v,
                     "al": al_v,
                     "cl": cl_v,
-                    "cluster": cluster_v,
                     "cts_cohort": _to_clean_str(_row_val(row, idx_cohort)),
                     "item_mrp_value": _to_clean_float(_row_val(row, idx_mrp)),
                     "final_tracking_no": _to_clean_str(_row_val(row, idx_final_trk)),
                     "dexter": _to_clean_str(_row_val(row, idx_dex)),
-                    "city_name_fk": _to_clean_str(_row_val(row, idx_city_fk)),
                 }
 
         inserted = self._post_chunks("e2e_raw_data", _raw_iter(), conflict_cols=None)
@@ -1573,7 +1555,6 @@ class SupabaseStore:
                 "dexter",
                 "source_dc",
                 "city",
-                "manager",
             ),
         )
 
@@ -2716,21 +2697,28 @@ class SupabaseStore:
             )
         return daily_trend
 
+    @staticmethod
+    def _sun_sat_week_info(d_obj: date) -> Tuple[str, str, str, date, date]:
+        """Compute Sunday–Saturday week metadata: (week_key, week_label, short_label, sunday, saturday)."""
+        diff_to_sun = (d_obj.weekday() + 1) % 7
+        sunday = d_obj - timedelta(days=diff_to_sun)
+        saturday = sunday + timedelta(days=6)
+        iso_year, iso_week, _ = (sunday + timedelta(days=1)).isocalendar()
+        week_key = f"{iso_year}-W{iso_week:02d}"
+        if sunday.month == saturday.month:
+            span = f"{sunday.strftime('%b %d')}–{saturday.strftime('%d')}"
+        else:
+            span = f"{sunday.strftime('%b %d')}–{saturday.strftime('%b %d')}"
+        week_label = f"W{iso_week:02d} ({span})"
+        return week_key, week_label, f"W{iso_week:02d}", sunday, saturday
+
     @classmethod
     def _build_weekly_trend(cls, daily_trend: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         weekly_buckets: Dict[str, Dict[str, Any]] = {}
         for day_row in daily_trend:
             d_iso = day_row["report_date"]
             d_obj = date.fromisoformat(d_iso)
-            monday = d_obj - timedelta(days=d_obj.weekday())
-            sunday = monday + timedelta(days=6)
-            iso_year, iso_week, _ = d_obj.isocalendar()
-            week_key = f"{iso_year}-W{iso_week:02d}"
-            if monday.month == sunday.month:
-                span = f"{monday.strftime('%b %d')}–{sunday.strftime('%d')}"
-            else:
-                span = f"{monday.strftime('%b %d')}–{sunday.strftime('%b %d')}"
-            week_label = f"W{iso_week:02d} ({span})"
+            week_key, week_label, _, _, _ = cls._sun_sat_week_info(d_obj)
 
             b = weekly_buckets.setdefault(
                 week_key,
@@ -3862,7 +3850,7 @@ class SupabaseStore:
         rev_threshold: float = 6.1,
     ) -> Dict[str, Any]:
         """
-        Build ISO Mon–Sun weekly weighted EI breakdown per entity (`dexter`, `source_dc`,
+        Build Sun–Sat weekly weighted EI breakdown per entity (`dexter`, `source_dc`,
         `al`, or `cl`) from `e2e_dexter_task_per_1k`, including breach-week counts,
         WoW EI deltas, and partial-week day counts (`days_count` / `calendar_days`).
         """
@@ -3918,24 +3906,16 @@ class SupabaseStore:
             if not d_iso:
                 continue
             d_obj = date.fromisoformat(d_iso)
-            monday = d_obj - timedelta(days=d_obj.weekday())
-            sunday = monday + timedelta(days=6)
-            iso_year, iso_week, _ = d_obj.isocalendar()
-            week_key = f"{iso_year}-W{iso_week:02d}"
-            if monday.month == sunday.month:
-                span = f"{monday.strftime('%b %d')}–{sunday.strftime('%d')}"
-            else:
-                span = f"{monday.strftime('%b %d')}–{sunday.strftime('%b %d')}"
-            week_label = f"W{iso_week:02d} ({span})"
+            week_key, week_label, short_label, sunday, saturday = self._sun_sat_week_info(d_obj)
 
             wm = week_meta.setdefault(
                 week_key,
                 {
                     "week_key": week_key,
                     "week_label": week_label,
-                    "short_label": f"W{iso_week:02d}",
-                    "start_date": monday.isoformat(),
-                    "end_date": sunday.isoformat(),
+                    "short_label": short_label,
+                    "start_date": sunday.isoformat(),
+                    "end_date": saturday.isoformat(),
                     "_dates": set(),
                     "calendar_days": 7,
                 },

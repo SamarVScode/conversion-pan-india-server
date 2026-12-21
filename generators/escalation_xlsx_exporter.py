@@ -106,7 +106,6 @@ _TICKET_COLS: List[Tuple[str, str, int]] = [
     ("City", "city", 13),
     ("AL", "al", 14),
     ("CL", "cl", 15),
-    ("Manager", "manager", 16),
 ]
 
 
@@ -670,7 +669,7 @@ def _add_daily_weekly_sheets(
     weekly: Sequence[Dict[str, Any]],
     banner_sub: str,
 ) -> None:
-    """Create dedicated formula-backed `Daily_Trend` and `Weekly_Trend` (Mon–Sun) tabs."""
+    """Create dedicated formula-backed `Daily_Trend` and `Weekly_Trend` (Sun–Sat) tabs."""
     def _write_one(sheet_name: str, title: str, first_col: str, rows_src: Sequence[Dict[str, Any]], key_name: str, include_days: bool) -> None:
         ws = wb.create_sheet(title=sheet_name[:31])
         ws.cell(row=1, column=1, value=title).font = _F_TITLE
@@ -775,7 +774,7 @@ def _add_daily_weekly_sheets(
         ws.freeze_panes = f"A{hdr_row + 1}"
 
     _write_one("Daily_Trend", "Daily Escalation Trend (Weighted EI /1k)", "Date", daily, "report_date", include_days=False)
-    _write_one("Weekly_Trend", "Weekly Escalation Trend (Mon–Sun Weighted EI /1k)", "Week (Mon–Sun)", weekly, "week_label", include_days=True)
+    _write_one("Weekly_Trend", "Weekly Escalation Trend (Sun–Sat Weighted EI /1k)", "Week (Sun–Sat)", weekly, "week_label", include_days=True)
 
 
 def _add_trend_sheet(wb: Workbook, title: str, daily: Sequence[Dict[str, Any]], weekly: Sequence[Dict[str, Any]], monthly: Sequence[Dict[str, Any]]) -> None:
@@ -804,7 +803,7 @@ def _add_trend_sheet(wb: Workbook, title: str, daily: Sequence[Dict[str, Any]], 
                 _ei_num(int(r.get("reverse_task") or 0), int(r.get("ofp") or 0)),
                 int(r.get("total_tasks") or 0),
             ])
-    _write_generic_table_sheet(wb, title, headers, rows, banner_title="Daily / Weekly (Mon–Sun) / Monthly Trends", ei_cols={5: FWD_THRESHOLD, 8: REV_THRESHOLD})
+    _write_generic_table_sheet(wb, title, headers, rows, banner_title="Daily / Weekly (Sun–Sat) / Monthly Trends", ei_cols={5: FWD_THRESHOLD, 8: REV_THRESHOLD})
 
 
 def _add_matrix_sheet(wb: Workbook, title: str, mat: Dict[str, Any]) -> None:
@@ -886,7 +885,7 @@ def _add_weekly_matrix_sheet(wb: Workbook, title: str, wk_data: Dict[str, Any], 
 
     _write_generic_table_sheet(
         wb, title, headers, rows,
-        banner_title="Chronic Breachers (≥2 Weeks)" if only_chronic else f"Mon–Sun Weekly Analysis ({dim})",
+        banner_title="Chronic Breachers (≥2 Weeks)" if only_chronic else f"Sun–Sat Weekly Analysis ({dim})",
         banner_sub=" | ".join(w["week_label"] + f" [{w['days_count']}/7d]" for w in weeks) or "No weeks",
         ei_cols=ei_cols,
     )

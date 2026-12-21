@@ -25,10 +25,12 @@ CREATE TABLE IF NOT EXISTS dc_hierarchy (
     city TEXT,
     al TEXT,
     cl TEXT,
-    gm TEXT,
-    cluster TEXT,
     updated_at TIMESTAMPTZ DEFAULT now()
 );
+
+ALTER TABLE dc_hierarchy
+    DROP COLUMN IF EXISTS gm,
+    DROP COLUMN IF EXISTS cluster;
 
 CREATE TABLE IF NOT EXISTS d1_dc_view (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -154,18 +156,20 @@ CREATE TABLE IF NOT EXISTS e2e_raw_data (
     status_status TEXT,
     source_dc TEXT,
     region TEXT,
-    manager TEXT,
     city TEXT,
-    gm TEXT,
     al TEXT,
     cl TEXT,
-    cluster TEXT,
     cts_cohort TEXT,
     item_mrp_value NUMERIC,
     final_tracking_no TEXT,
-    dexter TEXT,
-    city_name_fk TEXT
+    dexter TEXT
 );
+
+ALTER TABLE e2e_raw_data
+    DROP COLUMN IF EXISTS manager,
+    DROP COLUMN IF EXISTS gm,
+    DROP COLUMN IF EXISTS cluster,
+    DROP COLUMN IF EXISTS city_name_fk;
 
 CREATE INDEX IF NOT EXISTS idx_e2e_raw_data_report_date
     ON e2e_raw_data (report_date);

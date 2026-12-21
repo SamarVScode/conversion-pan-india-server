@@ -57,17 +57,13 @@ RAW_REQUIRED_COLUMNS: List[str] = [
     "status_status",
     "Source_DC",
     "Region",
-    "Manager",
     "City",
-    "GM",
     "AL",
     "CL",
-    "Cluster",
     "cts_cohort",
     "item_mrp_value",
     "Final_Tracking_No",
     "Dexter",
-    "city_name_fk",
 ]
 
 DC_TASK_PER_1K_COLUMNS: List[str] = [
@@ -106,17 +102,13 @@ RAW_COLUMN_ALIASES: Dict[str, Tuple[str, ...]] = {
     "status_status": ("status_status", "status status", "status", "ticket_status", "current_status"),
     "Source_DC": ("Source_DC", "source dc", "source_dc", "SourceDC", "src_dc", "src dc", "parent_dc", "parent dc", "dc_code"),
     "Region": ("Region", "region", "zone"),
-    "Manager": ("Manager", "manager", "mgr", "dc_manager"),
     "City": ("City", "city", "city_name"),
-    "GM": ("GM", "gm", "general_manager"),
     "AL": ("AL", "al", "area_lead", "area lead", "area_leader", "arealead"),
     "CL": ("CL", "cl", "cluster_lead", "cluster lead", "cluster_leader", "clusterlead"),
-    "Cluster": ("Cluster", "cluster", "sub_region"),
     "cts_cohort": ("cts_cohort", "cts cohort", "ctscohort", "cohort", "age_cohort", "aging_cohort"),
     "item_mrp_value": ("item_mrp_value", "item mrp value", "item_mrp", "mrp_value", "mrp", "item_value"),
     "Final_Tracking_No": ("Final_Tracking_No", "final tracking no", "final_tracking_no", "tracking_no", "tracking_id", "awb", "awb_no", "waybill"),
     "Dexter": ("Dexter", "dexter", "dexter_dc", "dexter dc", "dexter_hub", "dexter hub", "mini_dc", "mini dc", "minidc", "hub", "dc"),
-    "city_name_fk": ("city_name_fk", "city name fk", "citynamefk", "city_fk"),
 }
 
 _RAW_SHEET_CLEAN_SYNONYMS = {

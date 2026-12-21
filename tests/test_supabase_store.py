@@ -610,6 +610,24 @@ def test_e2e_task_job_supabase_wiring_duplicate_skip_and_force(monkeypatch):
         jai_persisted = [row for row in dex1k_posts[0] if row["dexter"] == "JAI-DEX"][0]
         assert jai_persisted["city"] == "Jaipur"
 
+        raw_posts = [
+            j for m, u, _, j in state["requests"]
+            if m == "POST" and u.endswith("/rest/v1/e2e_raw_data")
+        ]
+        assert len(raw_posts) == 1
+        for row in raw_posts[0]:
+            for removed_col in ("manager", "gm", "cluster", "city_name_fk"):
+                assert removed_col not in row
+
+        hier_posts = [
+            j for m, u, _, j in state["requests"]
+            if m == "POST" and u.endswith("/rest/v1/dc_hierarchy")
+        ]
+        assert len(hier_posts) == 1
+        for row in hier_posts[0]:
+            assert "gm" not in row
+            assert "cluster" not in row
+
         ingest_posts = [
             j for m, u, _, j in state["requests"]
             if m == "POST" and u.endswith("/rest/v1/e2e_ingest_runs")
@@ -1699,6 +1717,7 @@ def test_escalation_intelligence_canonicalization_exclusion_trends_matrix_and_hu
     assert len(res["weekly_trend"]) == 2
     w50, w51 = res["weekly_trend"]
     assert w50["week_key"] == "2026-W50"
+    assert w50["week_label"] == "W50 (Dec 06–12)"
     assert w50["ofd"] == 1000 and w50["forward_task"] == 4
     assert w50["fwd_task_per_1k"] == 4.0
     assert w51["week_key"] == "2026-W51"
@@ -1865,12 +1884,12 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
         {"report_date": "2026-12-14", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "BLR-DEX", "category_3": "Picked Up Not Delivered To WH", "task_count": 2},
     ]
     raw_data = [
-        {"id": 1, "report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "manager": "Alice", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret", "leg_flag": "FORWARD", "status_status": "Open", "cts_cohort": "High Friction", "item_mrp_value": 1500.0, "final_tracking_no": "TRK-A1", "fwd_tracking_no": "FWD-1", "rev_tracking_no": ""},
-        {"id": 2, "report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "manager": "Alice", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Disputing Pick Up Attempt", "leg_flag": "REVERSE", "status_status": "Re-opened", "cts_cohort": "Trusted", "item_mrp_value": 3200.5, "final_tracking_no": "TRK-A2", "fwd_tracking_no": "", "rev_tracking_no": "REV-2"},
-        {"id": 3, "report_date": "2026-12-13", "region": "North", "city": "Gurgaon", "manager": "Bob", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret", "leg_flag": "FORWARD", "status_status": "Confirmation Pending", "cts_cohort": "Fair", "item_mrp_value": None, "final_tracking_no": "TRK-A3", "fwd_tracking_no": "FWD-3", "rev_tracking_no": ""},
-        {"id": 4, "report_date": "2026-12-13", "region": "South", "city": "Bangalore", "manager": "Charlie", "source_dc": "BLR", "dexter": "BLR-DEX", "category_3": "Picked Up Not Delivered To WH", "leg_flag": "REVERSE", "status_status": "Closed", "cts_cohort": "Low Friction", "item_mrp_value": 900.0, "final_tracking_no": "TRK-B4", "fwd_tracking_no": "", "rev_tracking_no": "REV-4"},
+        {"id": 1, "report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret", "leg_flag": "FORWARD", "status_status": "Open", "cts_cohort": "High Friction", "item_mrp_value": 1500.0, "final_tracking_no": "TRK-A1", "fwd_tracking_no": "FWD-1", "rev_tracking_no": ""},
+        {"id": 2, "report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Disputing Pick Up Attempt", "leg_flag": "REVERSE", "status_status": "Re-opened", "cts_cohort": "Trusted", "item_mrp_value": 3200.5, "final_tracking_no": "TRK-A2", "fwd_tracking_no": "", "rev_tracking_no": "REV-2"},
+        {"id": 3, "report_date": "2026-12-13", "region": "North", "city": "Faridabad", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret", "leg_flag": "FORWARD", "status_status": "Confirmation Pending", "cts_cohort": "Fair", "item_mrp_value": None, "final_tracking_no": "TRK-A3", "fwd_tracking_no": "FWD-3", "rev_tracking_no": ""},
+        {"id": 4, "report_date": "2026-12-13", "region": "South", "city": "Bangalore", "source_dc": "BLR", "dexter": "BLR-DEX", "category_3": "Picked Up Not Delivered To WH", "leg_flag": "REVERSE", "status_status": "Closed", "cts_cohort": "Low Friction", "item_mrp_value": 900.0, "final_tracking_no": "TRK-B4", "fwd_tracking_no": "", "rev_tracking_no": "REV-4"},
         # Delayed row -> MUST be excluded everywhere
-        {"id": 5, "report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "manager": "DelayedMgr", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Promise Date Crossed Reached DC", "leg_flag": "DELAYED_DELIVERY", "status_status": "DelayedOnlyStatus", "cts_cohort": "Deboard", "item_mrp_value": 99999.0, "final_tracking_no": "TRK-DEL", "fwd_tracking_no": "", "rev_tracking_no": ""},
+        {"id": 5, "report_date": "2026-12-14", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Promise Date Crossed Reached DC", "leg_flag": "DELAYED_DELIVERY", "status_status": "DelayedOnlyStatus", "cts_cohort": "Deboard", "item_mrp_value": 99999.0, "final_tracking_no": "TRK-DEL", "fwd_tracking_no": "", "rev_tracking_no": ""},
     ]
 
     def _apply_mock_postgrest(rows: List[Dict[str, Any]], params: List[Tuple[str, str]]) -> Tuple[List[Dict[str, Any]], int]:
@@ -2022,7 +2041,7 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     rows_q, tot_q = store.query_raw_search_with_count(
         start_date="2026-12-13",
         end_date="2026-12-14",
-        q="ali(ce),",  # strips ,() -> alice -> matches manager Alice
+        q="gur(gaon),",  # strips ,() -> gurgaon -> matches city Gurgaon
         sort_by="item_mrp_value",
         limit=1,
         offset=0,
@@ -2032,7 +2051,7 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     assert rows_q[0]["final_tracking_no"] == "TRK-A2"  # 3200.5 > 1500.0
     assert raw_requests[-1][1] == {"Prefer": "count=exact"}
     assert dict(raw_requests[-1][0])["order"] == "item_mrp_value.desc.nullslast,report_date.desc"
-    assert ("or", "(final_tracking_no.ilike.*alice*,fwd_tracking_no.ilike.*alice*,rev_tracking_no.ilike.*alice*,category_3.ilike.*alice*,dexter.ilike.*alice*,source_dc.ilike.*alice*,city.ilike.*alice*,manager.ilike.*alice*)") in raw_requests[-1][0]
+    assert ("or", "(final_tracking_no.ilike.*gurgaon*,fwd_tracking_no.ilike.*gurgaon*,rev_tracking_no.ilike.*gurgaon*,category_3.ilike.*gurgaon*,dexter.ilike.*gurgaon*,source_dc.ilike.*gurgaon*,city.ilike.*gurgaon*)") in raw_requests[-1][0]
 
     # Nulls last when sorting by item_mrp_value
     rows_mrp = store.query_raw_search(
@@ -2096,7 +2115,7 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     assert r_trend.json()["summary"]["total_ofd"] == 4000
 
     r_raw = client.get(
-        "/e2e-task/raw-search?start_date=2026-12-13&end_date=2026-12-14&q=alice&sort_by=item_mrp_value&limit=1",
+        "/e2e-task/raw-search?start_date=2026-12-13&end_date=2026-12-14&q=gurgaon&sort_by=item_mrp_value&limit=1",
         headers=headers,
     )
     assert r_raw.status_code == 200
@@ -2494,6 +2513,17 @@ def test_escalation_hub_weekly_dimensions_and_wow_deltas(monkeypatch):
     )
     assert res["success"] is True
     assert [w["week_key"] for w in res["weeks"]] == ["2026-W50", "2026-W51"]
+    assert res["weeks"][0]["start_date"] == "2026-12-06"
+    assert res["weeks"][0]["end_date"] == "2026-12-12"
+    assert res["weeks"][1]["start_date"] == "2026-12-13"
+    assert res["weeks"][1]["end_date"] == "2026-12-19"
+    # Verify Sunday 2026-12-13 rolls into Sun-Sat W51, NOT Mon-Sun W50
+    from datetime import date as _date
+
+    sun_w51 = store._sun_sat_week_info(_date(2026, 12, 13))
+    assert sun_w51[0] == "2026-W51"
+    assert sun_w51[3].isoformat() == "2026-12-13"
+    assert sun_w51[4].isoformat() == "2026-12-19"
     assert res["weeks"][0]["days_count"] == 2
     assert res["weeks"][0]["calendar_days"] == 7
     assert res["weeks"][1]["days_count"] == 1

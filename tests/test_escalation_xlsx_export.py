@@ -37,9 +37,9 @@ def _patch_store(monkeypatch):
         {"report_date": "2026-12-18", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "SDA misbehaviour against children", "task_count": 1},
     ]
     raw_rows = [
-        {"id": 1, "report_date": "2026-12-18", "final_tracking_no": "MYS1", "fwd_tracking_no": "MYS1", "rev_tracking_no": "", "leg_flag": "FORWARD", "category_3": "Incorrectly Marked Delivered", "status_status": "Open", "cts_cohort": "Trusted", "item_mrp_value": 4900.0, "source_dc": "GUR", "dexter": "GRM-UBL", "region": "North", "city": "Gurgaon", "manager": "Mgr"},
-        {"id": 2, "report_date": "2026-12-18", "final_tracking_no": "MYS2", "fwd_tracking_no": "", "rev_tracking_no": "MYS2", "leg_flag": "REVERSE", "category_3": "Disputing pick up attempt", "status_status": "Closed", "cts_cohort": None, "item_mrp_value": 1500.0, "source_dc": "GUR", "dexter": "GRM-UBL", "region": "North", "city": "Gurgaon", "manager": "Mgr"},
-        {"id": 3, "report_date": "2026-12-18", "final_tracking_no": "MYS3", "fwd_tracking_no": "MYS3", "rev_tracking_no": "", "leg_flag": "DELAYED_DELIVERY", "category_3": "Promise date crossed Not Reached DC", "status_status": "Open", "cts_cohort": "Fair", "item_mrp_value": 2000.0, "source_dc": "GUR", "dexter": "GRM-UBL", "region": "North", "city": "Gurgaon", "manager": "Mgr"},
+        {"id": 1, "report_date": "2026-12-18", "final_tracking_no": "MYS1", "fwd_tracking_no": "MYS1", "rev_tracking_no": "", "leg_flag": "FORWARD", "category_3": "Incorrectly Marked Delivered", "status_status": "Open", "cts_cohort": "Trusted", "item_mrp_value": 4900.0, "source_dc": "GUR", "dexter": "GRM-UBL", "region": "North", "city": "Gurgaon"},
+        {"id": 2, "report_date": "2026-12-18", "final_tracking_no": "MYS2", "fwd_tracking_no": "", "rev_tracking_no": "MYS2", "leg_flag": "REVERSE", "category_3": "Disputing pick up attempt", "status_status": "Closed", "cts_cohort": None, "item_mrp_value": 1500.0, "source_dc": "GUR", "dexter": "GRM-UBL", "region": "North", "city": "Gurgaon"},
+        {"id": 3, "report_date": "2026-12-18", "final_tracking_no": "MYS3", "fwd_tracking_no": "MYS3", "rev_tracking_no": "", "leg_flag": "DELAYED_DELIVERY", "category_3": "Promise date crossed Not Reached DC", "status_status": "Open", "cts_cohort": "Fair", "item_mrp_value": 2000.0, "source_dc": "GUR", "dexter": "GRM-UBL", "region": "North", "city": "Gurgaon"},
     ]
 
     def fake_request(self, method, url, params=None, json=None, headers=None, timeout=None):
@@ -86,6 +86,7 @@ def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
     assert wb["Weekly_Trend"].max_row >= 5
     assert wb["Tickets_NonDelayed"].max_row == 3  # header + 2 non-delayed rows
     assert wb["Tickets_Delayed_Excluded"].max_row == 2  # header + 1 delayed row
+    assert "Manager" not in [cell.value for cell in wb["Tickets_NonDelayed"][1]]
     ws = wb["Summary"]
     formulas = [
         ws.cell(r, c).value
