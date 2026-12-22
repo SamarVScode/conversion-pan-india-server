@@ -243,3 +243,82 @@ def test_backfill_raw_agents_last_7_days_and_marks_older_na(monkeypatch):
         and j == {"agent_name": "NA", "casper_fhr_id": "NA"}
         for p, j in patches
     )
+
+
+def test_agent_tasks_rollup_excludes_na_and_delayed_and_uses_10d_snapshot_retention(monkeypatch):
+    from core import tracker_snapshots
+
+    assert tracker_snapshots.TRACKER_SNAPSHOT_RETENTION_DAYS == 10
+
+    raw_rows = [
+        # Two FORWARD tasks (same cat3) + one REVERSE task (different cat3) for Aman
+        {"leg_flag": "FORWARD", "agent_name": "Aman", "casper_fhr_id": "101", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Disputing delivery attempt"},
+        {"leg_flag": "FORWARD", "agent_name": "Aman", "casper_fhr_id": "101", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Disputing delivery attempt"},
+        {"leg_flag": "REVERSE", "agent_name": "Aman", "casper_fhr_id": "101", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Disputing pick up attempt"},
+        # Same agent under a second DC gets its own row
+        {"leg_flag": "REVERSE", "agent_name": "Aman", "casper_fhr_id": "101", "source_dc": "GUR", "dexter": "GUR-SNC", "category_3": "Picked up not delivered to WH"},
+        # DELAYED_DELIVERY and NA rows must be excluded from e2e_agent_tasks
+        {"leg_flag": "DELAYED_DELIVERY", "agent_name": "Aman", "casper_fhr_id": "101", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Promise date crossed Reached DC"},
+        {"leg_flag": "FORWARD", "agent_name": "NA", "casper_fhr_id": "NA", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Disputing delivery attempt"},
+    ]
+
+    agg: Dict[Any, Dict[str, Any]] = {}
+    for row in raw_rows:
+        SupabaseStore._accumulate_agent_task_row(
+            agg,
+            "2026-12-20",
+            row["leg_flag"],
+            row["agent_name"],
+            row["casper_fhr_id"],
+            row["source_dc"],
+            row["dexter"],
+            row["category_3"],
+        )
+
+    assert len(agg) == 2
+    bds = agg[("101", "Aman", "GUR", "GRM-BDS")]
+    assert bds["forward_task"] == 2
+    assert bds["reverse_task"] == 1
+    assert bds["total_task"] == 3
+    assert bds["cat3_counts"] == {
+        "Disputing delivery attempt": 2,
+        "Disputing pick up attempt": 1,
+    }
+    snc = agg[("101", "Aman", "GUR", "GUR-SNC")]
+    assert snc["forward_task"] == 0
+    assert snc["reverse_task"] == 1
+    assert snc["total_task"] == 1
+    assert snc["cat3_counts"] == {"Picked up not delivered to WH": 1}
+
+    # Verify sync_agent_tasks_from_raw replaces date rows and writes aggregated counts
+    posted: List[Any] = []
+    deleted_dates: List[Any] = []
+
+    def fake_request(self, method, url, params=None, json=None, headers=None, timeout=None, **kwargs):
+        if method == "GET" and url.endswith("/rest/v1/e2e_agent_tasks"):
+            return _FakeResp(200, [])
+        if method == "GET" and url.endswith("/rest/v1/e2e_raw_data"):
+            p = dict(params or [])
+            if p.get("offset") == "0" or "offset" in p:
+                return _FakeResp(200, raw_rows)
+            return _FakeResp(200, [])
+        if method == "DELETE" and url.endswith("/rest/v1/e2e_agent_tasks"):
+            deleted_dates.append(params)
+            return _FakeResp(200, [])
+        if method == "POST" and url.endswith("/rest/v1/e2e_agent_tasks"):
+            posted.extend(json or [])
+            return _FakeResp(200, [])
+        return _FakeResp(200, [])
+
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+    monkeypatch.setattr(requests.Session, "request", fake_request)
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+    res = store.sync_agent_tasks_from_raw(dates_iso=["2026-12-20"])
+    assert res["success"] is True
+    assert res["synced_dates"] == {"2026-12-20": 2}
+    assert len(deleted_dates) == 1
+    assert len(posted) == 2
+    assert posted[0]["agent_name"] == "Aman"
+    assert posted[0]["total_task"] == 3

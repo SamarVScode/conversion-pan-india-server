@@ -190,6 +190,32 @@ CREATE INDEX IF NOT EXISTS idx_e2e_raw_data_dexter
 CREATE INDEX IF NOT EXISTS idx_e2e_raw_data_source_dc
     ON e2e_raw_data (source_dc);
 
+CREATE TABLE IF NOT EXISTS e2e_agent_tasks (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    report_date DATE NOT NULL,
+    casper_fhr_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL,
+    source_dc TEXT NOT NULL,
+    dc TEXT NOT NULL,
+    forward_task INT NOT NULL DEFAULT 0,
+    reverse_task INT NOT NULL DEFAULT 0,
+    total_task INT NOT NULL DEFAULT 0,
+    cat3_counts JSONB NOT NULL DEFAULT '{}'::jsonb,
+    UNIQUE (report_date, casper_fhr_id, agent_name, source_dc, dc)
+);
+
+CREATE INDEX IF NOT EXISTS idx_e2e_agent_tasks_date_source_dc
+    ON e2e_agent_tasks (report_date, source_dc);
+
+CREATE INDEX IF NOT EXISTS idx_e2e_agent_tasks_date_dc
+    ON e2e_agent_tasks (report_date, dc);
+
+CREATE INDEX IF NOT EXISTS idx_e2e_agent_tasks_casper
+    ON e2e_agent_tasks (casper_fhr_id, report_date);
+
+CREATE INDEX IF NOT EXISTS idx_e2e_agent_tasks_agent_name
+    ON e2e_agent_tasks (agent_name);
+
 CREATE TABLE IF NOT EXISTS dc_mapping (
     dc_code TEXT PRIMARY KEY,
     source_dc TEXT NOT NULL,
@@ -256,6 +282,7 @@ ALTER TABLE e2e_task_per_1k ENABLE ROW LEVEL SECURITY;
 ALTER TABLE e2e_dexter_task_per_1k ENABLE ROW LEVEL SECURITY;
 ALTER TABLE e2e_dexter_category_3 ENABLE ROW LEVEL SECURITY;
 ALTER TABLE e2e_raw_data ENABLE ROW LEVEL SECURITY;
+ALTER TABLE e2e_agent_tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE dc_mapping ENABLE ROW LEVEL SECURITY;
 ALTER TABLE fake_activations_audit ENABLE ROW LEVEL SECURITY;
 ALTER TABLE l4d_agent_cache ENABLE ROW LEVEL SECURITY;

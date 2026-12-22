@@ -32,7 +32,7 @@ from core.supabase_store import normalize_iso_date
 log = logging.getLogger("conversion_report_server.tracker_snapshots")
 
 DEFAULT_BUCKET = os.getenv("TRACKER_STORAGE_BUCKET", "tracker-agent-map")
-TRACKER_SNAPSHOT_RETENTION_DAYS = int(os.getenv("TRACKER_SNAPSHOT_RETENTION_DAYS", "15"))
+TRACKER_SNAPSHOT_RETENTION_DAYS = int(os.getenv("TRACKER_SNAPSHOT_RETENTION_DAYS", "10"))
 
 TARGET_TABS_LOWER = ("north", "south", "east", "west")
 

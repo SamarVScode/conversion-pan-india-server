@@ -68,6 +68,8 @@ _TABLE_SPECS: Dict[str, Tuple[str, Optional[str]]] = {
     "e2e_dexter_category_3": ("e2e_dexter_category_3", "report_date,dexter,category_3"),
     "raw_data": ("e2e_raw_data", None),
     "e2e_raw_data": ("e2e_raw_data", None),
+    "agent_tasks": ("e2e_agent_tasks", "report_date,casper_fhr_id,agent_name,source_dc,dc"),
+    "e2e_agent_tasks": ("e2e_agent_tasks", "report_date,casper_fhr_id,agent_name,source_dc,dc"),
     "dc_hierarchy": ("dc_hierarchy", "source_dc"),
     "dc_mapping": ("dc_mapping", "dc_code"),
     "fake_activations_audit": ("fake_activations_audit", "snapshot_date,casper_id"),
@@ -80,6 +82,7 @@ _SUMMARY_RETENTION_TABLES = (
     "e2e_task_per_1k",
     "e2e_dexter_task_per_1k",
     "e2e_dexter_category_3",
+    "e2e_agent_tasks",
     "e2e_ingest_runs",
 )
 
@@ -979,6 +982,195 @@ class SupabaseStore:
         except Exception:
             return False
 
+    def _supports_agent_tasks_table(self) -> bool:
+        """Return True if live e2e_agent_tasks table exists in Supabase."""
+        try:
+            r = self._request(
+                "GET",
+                "/rest/v1/e2e_agent_tasks",
+                params={"select": "id", "limit": "0"},
+                context="probe_agent_tasks_table",
+            )
+            return r.status_code == 200
+        except Exception:
+            return False
+
+    @staticmethod
+    def _accumulate_agent_task_row(
+        agg: Dict[Tuple[str, str, str, str], Dict[str, Any]],
+        iso_date: str,
+        leg_val: Any,
+        agent_val: Any,
+        casper_val: Any,
+        source_dc_val: Any,
+        dc_val: Any,
+        cat3_val: Any,
+    ) -> None:
+        leg = _to_clean_str(leg_val).upper()
+        if leg not in ("FORWARD", "REVERSE"):
+            return
+        agent = _to_clean_str(agent_val)
+        if not agent or agent.upper() == "NA":
+            return
+        casper = _to_clean_str(casper_val) or "NA"
+        src_dc = _to_clean_str(source_dc_val) or "NA"
+        dc = _to_clean_str(dc_val) or src_dc
+        cat3 = " ".join(_to_clean_str(cat3_val).split())
+
+        key = (casper, agent, src_dc, dc)
+        entry = agg.get(key)
+        if entry is None:
+            entry = {
+                "report_date": iso_date,
+                "casper_fhr_id": casper,
+                "agent_name": agent,
+                "source_dc": src_dc,
+                "dc": dc,
+                "forward_task": 0,
+                "reverse_task": 0,
+                "total_task": 0,
+                "cat3_counts": {},
+            }
+            agg[key] = entry
+
+        if leg == "FORWARD":
+            entry["forward_task"] += 1
+        else:
+            entry["reverse_task"] += 1
+        entry["total_task"] += 1
+        if cat3:
+            cdict = entry["cat3_counts"]
+            cdict[cat3] = cdict.get(cat3, 0) + 1
+
+    def persist_agent_tasks_for_date(
+        self,
+        report_date_iso: Any,
+        records: Sequence[Dict[str, Any]],
+    ) -> int:
+        """Replace one day's aggregated agent task & cat3 counts in `e2e_agent_tasks` (60d retention)."""
+        self._require_configured()
+        iso_date = normalize_iso_date(report_date_iso)
+        if not iso_date:
+            raise ValueError(f"Invalid report_date_iso: {report_date_iso!r}")
+        if not self._supports_agent_tasks_table():
+            log.warning(
+                "e2e_agent_tasks table not found in Supabase; run supabase_schema.sql to preserve 60-day agent counts."
+            )
+            return 0
+        self._delete_where("e2e_agent_tasks", [("report_date", f"eq.{iso_date}")])
+        if not records:
+            return 0
+        return self._post_chunks(
+            "e2e_agent_tasks",
+            records,
+            conflict_cols="report_date,casper_fhr_id,agent_name,source_dc,dc",
+        )
+
+    def sync_agent_tasks_from_raw(
+        self,
+        dates_iso: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Rebuild `e2e_agent_tasks` (60-day table) from matched FORWARD/REVERSE rows in `e2e_raw_data`."""
+        self._require_configured()
+        if not self._supports_agent_tasks_table():
+            return {
+                "success": False,
+                "reason": "e2e_agent_tasks table does not exist yet (run supabase_schema.sql first).",
+                "synced_dates": {},
+            }
+
+        target_dates: List[str] = []
+        if dates_iso is not None:
+            target_dates = sorted(
+                {d for d in (normalize_iso_date(x) for x in dates_iso) if d},
+                reverse=True,
+            )
+        else:
+            latest_r = self._request(
+                "GET",
+                "/rest/v1/e2e_raw_data",
+                params={"select": "report_date", "order": "report_date.desc", "limit": "1"},
+                context="sync_agent_tasks_max_date",
+            )
+            latest_rows = (latest_r.json() or []) if latest_r.status_code == 200 else []
+            if latest_rows:
+                anchor = date.fromisoformat(normalize_iso_date(latest_rows[0]["report_date"]))
+                target_dates = [(anchor - timedelta(days=i)).isoformat() for i in range(RAW_RETENTION_DAYS)]
+
+        synced: Dict[str, int] = {}
+        total_rows = 0
+        for dt in target_dates:
+            raw_rows: List[Dict[str, Any]] = []
+            offset = 0
+            while True:
+                r = self._request(
+                    "GET",
+                    "/rest/v1/e2e_raw_data",
+                    params=[
+                        ("select", "leg_flag,agent_name,casper_fhr_id,source_dc,dexter,category_3"),
+                        ("report_date", f"eq.{dt}"),
+                        ("leg_flag", "in.(FORWARD,REVERSE)"),
+                        ("agent_name", "neq.NA"),
+                        ("agent_name", "not.is.null"),
+                        ("order", "id.asc"),
+                        ("limit", "1000"),
+                        ("offset", str(offset)),
+                    ],
+                    context="sync_agent_tasks_fetch_raw",
+                )
+                if r.status_code != 200:
+                    raise RuntimeError(f"sync_agent_tasks_fetch_raw HTTP {r.status_code}: {r.text[:250]}")
+                batch = r.json() or []
+                if not batch:
+                    break
+                raw_rows.extend(batch)
+                if len(batch) < 1000:
+                    break
+                offset += 1000
+
+            agg: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+            for row in raw_rows:
+                self._accumulate_agent_task_row(
+                    agg,
+                    dt,
+                    row.get("leg_flag"),
+                    row.get("agent_name"),
+                    row.get("casper_fhr_id"),
+                    row.get("source_dc"),
+                    row.get("dexter"),
+                    row.get("category_3"),
+                )
+            recs = sorted(
+                agg.values(),
+                key=lambda x: (-x["total_task"], x["source_dc"], x["dc"], x["agent_name"], x["casper_fhr_id"]),
+            )
+            written = self.persist_agent_tasks_for_date(dt, recs)
+            synced[dt] = written
+            total_rows += written
+
+        self.clear_analytics_cache()
+        return {"success": True, "total_rows": total_rows, "synced_dates": synced}
+
+    def query_agent_tasks(
+        self,
+        start_date: Any = None,
+        end_date: Any = None,
+        filters: Optional[Dict[str, Any]] = None,
+        order: str = "report_date.desc,total_task.desc",
+        limit: int = 5000,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Query the 60-day `e2e_agent_tasks` rollup table."""
+        return self.query_rows(
+            "e2e_agent_tasks",
+            start_date=start_date,
+            end_date=end_date,
+            filters=filters,
+            order=order,
+            limit=limit,
+            offset=offset,
+        )
+
     def _persist_raw_data(self, df: pd.DataFrame, iso_date: str) -> int:
         # Forced re-run safety: clear prior rows for report_date before inserting.
         self._delete_where("e2e_raw_data", [("report_date", f"eq.{iso_date}")])
@@ -1014,6 +1206,7 @@ class SupabaseStore:
 
         now_iso = datetime.now(timezone.utc).isoformat()
         hierarchy: Dict[str, Dict[str, Any]] = {}
+        agent_agg: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
 
         def _raw_iter() -> Iterable[Dict[str, Any]]:
             for row in df.itertuples(index=False, name=None):
@@ -1044,11 +1237,14 @@ class SupabaseStore:
                             if not existing[k] and v:
                                 existing[k] = v
 
+                cat3_v = _to_clean_str(_row_val(row, idx_cat3))
+                leg_v = _to_clean_str(_row_val(row, idx_leg))
+                dex_v = _to_clean_str(_row_val(row, idx_dex))
                 rec: Dict[str, Any] = {
                     "report_date": iso_date,
-                    "category_3": _to_clean_str(_row_val(row, idx_cat3)),
+                    "category_3": cat3_v,
                     "t_created_date": _to_clean_str(_row_val(row, idx_tdate)),
-                    "leg_flag": _to_clean_str(_row_val(row, idx_leg)),
+                    "leg_flag": leg_v,
                     "rev_tracking_no": _to_clean_str(_row_val(row, idx_rev_trk)),
                     "fwd_tracking_no": _to_clean_str(_row_val(row, idx_fwd_trk)),
                     "status_status": _to_clean_str(_row_val(row, idx_status)),
@@ -1060,16 +1256,23 @@ class SupabaseStore:
                     "cts_cohort": _to_clean_str(_row_val(row, idx_cohort)),
                     "item_mrp_value": _to_clean_float(_row_val(row, idx_mrp)),
                     "final_tracking_no": _to_clean_str(_row_val(row, idx_final_trk)),
-                    "dexter": _to_clean_str(_row_val(row, idx_dex)),
+                    "dexter": dex_v,
                 }
                 if include_agent_cols:
-                    rec["agent_name"] = _to_clean_str(_row_val(row, idx_agent_name)) if idx_agent_name is not None else ""
-                    rec["casper_fhr_id"] = _to_clean_str(_row_val(row, idx_casper)) if idx_casper is not None else ""
+                    ag_v = _to_clean_str(_row_val(row, idx_agent_name)) if idx_agent_name is not None else ""
+                    fhr_v = _to_clean_str(_row_val(row, idx_casper)) if idx_casper is not None else ""
+                    rec["agent_name"] = ag_v
+                    rec["casper_fhr_id"] = fhr_v
+                    self._accumulate_agent_task_row(
+                        agent_agg, iso_date, leg_v, ag_v, fhr_v, src_dc, dex_v, cat3_v
+                    )
                 yield rec
 
         inserted = self._post_chunks("e2e_raw_data", _raw_iter(), conflict_cols=None)
         if hierarchy:
             self._post_chunks("dc_hierarchy", hierarchy.values(), conflict_cols="source_dc")
+        if agent_agg:
+            self.persist_agent_tasks_for_date(iso_date, list(agent_agg.values()))
         gc.collect()
         return inserted
 
@@ -1230,6 +1433,13 @@ class SupabaseStore:
                     log.warning("backfill PATCH HTTP %s: %s", pr.status_code, pr.text[:200])
                 else:
                     updated_rows += len(id_chunk)
+
+        if updated_rows > 0 and self._supports_agent_tasks_table():
+            touched_dates = sorted(
+                {d for d in (normalize_iso_date(r.get("report_date")) for r in rows) if d}
+            )
+            if touched_dates:
+                self.sync_agent_tasks_from_raw(touched_dates)
 
         self.clear_analytics_cache()
         return {

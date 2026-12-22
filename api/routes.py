@@ -1173,6 +1173,51 @@ async def backfill_e2e_raw_agents(
     )
 
 
+@router.post("/e2e-task/sync-agent-tasks")
+async def sync_e2e_agent_tasks(
+    dates: Optional[str] = Query(None, description="Optional comma-separated YYYY-MM-DD dates; omit to sync latest raw window"),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    """Rebuild 60-day `e2e_agent_tasks` daily task & cat3 counts from matched rows in `e2e_raw_data`."""
+    store = _get_configured_supabase_store()
+    date_list = [d.strip() for d in dates.split(",") if d.strip()] if dates else None
+    return await _run_supabase_async(store.sync_agent_tasks_from_raw, date_list)
+
+
+@router.get("/e2e-task/agent-tasks")
+async def get_e2e_agent_tasks(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dc: Optional[str] = Query(None),
+    casper_fhr_id: Optional[str] = Query(None),
+    agent_name: Optional[str] = Query(None),
+    limit: int = Query(5000, ge=1, le=50000),
+    offset: int = Query(0, ge=0),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    """Query the 60-day agent daily task count and category_3 summary table."""
+    store = _get_configured_supabase_store()
+    filters: Dict[str, Any] = {}
+    if source_dc:
+        filters["source_dc"] = source_dc.strip()
+    if dc:
+        filters["dc"] = dc.strip()
+    if casper_fhr_id:
+        filters["casper_fhr_id"] = casper_fhr_id.strip()
+    if agent_name:
+        filters["agent_name"] = f"ilike.*{agent_name.strip()}*"
+    rows = await _run_supabase_async(
+        store.query_agent_tasks,
+        start_date=start_date,
+        end_date=end_date,
+        filters=filters or None,
+        limit=limit,
+        offset=offset,
+    )
+    return {"count": len(rows), "rows": rows}
+
+
 @router.post("/clear-cache")
 @router.get("/clear-cache")
 async def clear_cache_endpoint(x_api_key: Optional[str] = Depends(verify_api_key)):
