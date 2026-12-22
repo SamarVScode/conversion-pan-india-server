@@ -5411,6 +5411,276 @@ class SupabaseStore:
 
         return self._cache_set(cache_key, payload_out)
 
+    def get_agent_detail(
+        self,
+        casper_fhr_id: str = "",
+        agent_name: str = "",
+        dc: Optional[str] = None,
+        start_date: Any = None,
+        end_date: Any = None,
+        raw_limit: int = 500,
+    ) -> Dict[str, Any]:
+        """
+        Fetch complete agent profile: KPIs (with D-1 OFD/OFP EI when available),
+        daily/weekly trend, non-delayed Category 3 breakdown (from 60d `e2e_agent_tasks`),
+        and recent tracking numbers (from 10d `e2e_raw_data`).
+        """
+        casper_clean = _to_clean_str(casper_fhr_id)
+        name_clean = _to_clean_str(agent_name)
+        dc_clean = _to_clean_str(dc)
+        if not casper_clean and not name_clean:
+            raise ValueError("casper_fhr_id or agent_name is required")
+
+        if not self.is_configured():
+            return {
+                "success": False,
+                "agent": {
+                    "casper_fhr_id": casper_clean or "NA",
+                    "agent_name": name_clean or "Unknown",
+                    "dexter": dc_clean or "",
+                    "source_dc": "",
+                    "region": "",
+                    "city": "",
+                    "al": "Unassigned",
+                    "cl": "Unassigned",
+                },
+                "summary": {
+                    "total_ofd": 0,
+                    "total_forward_task": 0,
+                    "fwd_task_per_1k": None,
+                    "total_ofp": 0,
+                    "total_reverse_task": 0,
+                    "rev_task_per_1k": None,
+                    "total_tasks": 0,
+                    "total_cat3_tasks": 0,
+                    "active_days": 0,
+                    "dates_count": 0,
+                },
+                "daily_trend": [],
+                "weekly_trend": [],
+                "by_category_3": [],
+                "raw_rows": [],
+                "raw_count": 0,
+            }
+
+        at_filters: Dict[str, Any] = {}
+        raw_filters: Dict[str, Any] = {"leg_flag": "neq.DELAYED_DELIVERY"}
+        d1_filters: Dict[str, Any] = {}
+        if casper_clean and casper_clean.upper() != "NA":
+            at_filters["casper_fhr_id"] = f"eq.{casper_clean}"
+            raw_filters["casper_fhr_id"] = f"eq.{casper_clean}"
+            d1_filters["casper_fhr_id"] = f"eq.{casper_clean}"
+        else:
+            at_filters["agent_name"] = f"eq.{name_clean}"
+            raw_filters["agent_name"] = f"eq.{name_clean}"
+            d1_filters["agent_name"] = f"eq.{name_clean}"
+        if dc_clean:
+            at_filters["dc"] = f"eq.{dc_clean}"
+            raw_filters["dexter"] = f"eq.{dc_clean}"
+            d1_filters["dc"] = f"eq.{dc_clean}"
+
+        agent_task_rows = self._paginated_get(
+            "e2e_agent_tasks",
+            params=self._build_query_params(
+                start_date=start_date, end_date=end_date, filters=at_filters
+            ),
+            order="report_date.asc,dc.asc",
+            limit=5000,
+            offset=0,
+        )
+        d1_rows = self._paginated_get(
+            "d1_agent_view",
+            params=self._build_query_params(
+                start_date=start_date, end_date=end_date, filters=d1_filters
+            ),
+            order="report_date.asc",
+            limit=5000,
+            offset=0,
+        )
+        raw_rows = self._paginated_get(
+            "e2e_raw_data",
+            params=self._build_query_params(
+                start_date=start_date, end_date=end_date, filters=raw_filters
+            ),
+            order="report_date.desc,id.desc",
+            limit=max(1, min(int(raw_limit), 5000)),
+            offset=0,
+        )
+
+        by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
+        raw_rows = [
+            r
+            for r in self._enrich_al_cl_rows(raw_rows, by_dexter, by_source_dc)
+            if (_to_clean_str(r.get("leg_flag")) or "").upper() != "DELAYED_DELIVERY"
+            and not _is_delayed_category3(r.get("category_3"))
+        ]
+
+        d1_by_day: Dict[str, Dict[str, int]] = {}
+        for r in d1_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if not d_iso:
+                continue
+            b = d1_by_day.setdefault(d_iso, {"ofd": 0, "ofp": 0})
+            b["ofd"] += _to_clean_int(r.get("ofd")) or 0
+            b["ofp"] += _to_clean_int(r.get("ofp")) or 0
+
+        day_buckets: Dict[str, Dict[str, Any]] = {}
+        cat_counter: Counter = Counter()
+        total_fwd = 0
+        total_rev = 0
+        first_src = ""
+        first_dc = dc_clean or ""
+        resolved_name = name_clean
+        resolved_casper = casper_clean
+
+        for r in agent_task_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if not d_iso:
+                continue
+            if not first_src:
+                first_src = _to_clean_str(r.get("source_dc")) or ""
+            if not first_dc:
+                first_dc = _to_clean_str(r.get("dc")) or ""
+            if not resolved_name:
+                resolved_name = _to_clean_str(r.get("agent_name")) or ""
+            if not resolved_casper:
+                resolved_casper = _to_clean_str(r.get("casper_fhr_id")) or ""
+
+            fwd = _to_clean_int(r.get("forward_task")) or 0
+            rev = _to_clean_int(r.get("reverse_task")) or 0
+            total_fwd += fwd
+            total_rev += rev
+
+            db = day_buckets.setdefault(
+                d_iso,
+                {"forward_task": 0, "reverse_task": 0, "cat3_tasks": 0},
+            )
+            db["forward_task"] += fwd
+            db["reverse_task"] += rev
+
+            cc = r.get("cat3_counts")
+            if isinstance(cc, dict):
+                for ck, cv in cc.items():
+                    nc = _normalize_cat3_str(ck)
+                    cnt = _to_clean_int(cv) or 0
+                    if nc and cnt > 0 and not _is_delayed_category3(nc):
+                        cat_counter[nc] += cnt
+                        db["cat3_tasks"] += cnt
+
+        if not first_src and raw_rows:
+            first_src = _to_clean_str(raw_rows[0].get("source_dc")) or ""
+        if not first_dc and raw_rows:
+            first_dc = _to_clean_str(raw_rows[0].get("dexter")) or ""
+        if not resolved_name and raw_rows:
+            resolved_name = _to_clean_str(raw_rows[0].get("agent_name")) or ""
+        if not resolved_casper and raw_rows:
+            resolved_casper = _to_clean_str(raw_rows[0].get("casper_fhr_id")) or ""
+        if not first_src and d1_rows:
+            first_src = _to_clean_str(d1_rows[0].get("source_dc")) or ""
+        if not first_dc and d1_rows:
+            first_dc = _to_clean_str(d1_rows[0].get("dc")) or ""
+        if not resolved_name and d1_rows:
+            resolved_name = _to_clean_str(d1_rows[0].get("agent_name")) or ""
+
+        hier_meta: Dict[str, Any] = {}
+        if first_src:
+            hrs = self._paginated_get(
+                "dc_hierarchy",
+                params=[("source_dc", f"eq.{first_src}")],
+                limit=1,
+                offset=0,
+            )
+            if hrs:
+                hier_meta = hrs[0]
+
+        mapped_al, mapped_cl = self._resolve_al_cl(first_dc, first_src, by_dexter, by_source_dc)
+        if mapped_al == "Unassigned" and _to_clean_str(hier_meta.get("al")):
+            mapped_al = _to_clean_str(hier_meta.get("al"))
+        if mapped_cl == "Unassigned" and _to_clean_str(hier_meta.get("cl")):
+            mapped_cl = _to_clean_str(hier_meta.get("cl"))
+
+        agent_meta = {
+            "casper_fhr_id": resolved_casper or "NA",
+            "agent_name": resolved_name or "Unknown",
+            "dexter": first_dc,
+            "source_dc": first_src,
+            "region": _to_clean_str(hier_meta.get("region"))
+            or (_to_clean_str(raw_rows[0].get("region")) if raw_rows else "")
+            or "",
+            "city": _to_clean_str(hier_meta.get("city"))
+            or (_to_clean_str(raw_rows[0].get("city")) if raw_rows else "")
+            or "",
+            "al": mapped_al,
+            "cl": mapped_cl,
+        }
+
+        all_days = sorted(set(day_buckets.keys()) | set(d1_by_day.keys()))
+        daily_trend: List[Dict[str, Any]] = []
+        total_ofd = 0
+        total_ofp = 0
+        for d_iso in all_days:
+            tb = day_buckets.get(d_iso, {"forward_task": 0, "reverse_task": 0, "cat3_tasks": 0})
+            vb = d1_by_day.get(d_iso, {"ofd": 0, "ofp": 0})
+            ofd = vb["ofd"]
+            ofp = vb["ofp"]
+            fwd = tb["forward_task"]
+            rev = tb["reverse_task"]
+            total_ofd += ofd
+            total_ofp += ofp
+            daily_trend.append(
+                {
+                    "report_date": d_iso,
+                    "ofd": ofd,
+                    "forward_task": fwd,
+                    "ofp": ofp,
+                    "reverse_task": rev,
+                    "cat3_tasks": tb["cat3_tasks"],
+                    "fwd_task_per_1k": self._rate_1k(fwd, ofd) if ofd > 0 else None,
+                    "rev_task_per_1k": self._rate_1k(rev, ofp) if ofp > 0 else None,
+                    "total_tasks": fwd + rev,
+                }
+            )
+        weekly_trend = self._build_weekly_trend(daily_trend)
+
+        total_tasks = total_fwd + total_rev
+        total_cat3_tasks = sum(cat_counter.values())
+        by_category_3 = sorted(
+            (
+                {
+                    "category_3": cat,
+                    "leg": _resolve_category3_leg(cat),
+                    "task_count": cnt,
+                    "share_pct": round((cnt / total_cat3_tasks) * 100.0, 2) if total_cat3_tasks > 0 else 0.0,
+                }
+                for cat, cnt in cat_counter.items()
+            ),
+            key=lambda x: (-x["task_count"], x["category_3"]),
+        )
+
+        summary = {
+            "total_ofd": total_ofd,
+            "total_forward_task": total_fwd,
+            "fwd_task_per_1k": self._rate_1k(total_fwd, total_ofd) if total_ofd > 0 else None,
+            "total_ofp": total_ofp,
+            "total_reverse_task": total_rev,
+            "rev_task_per_1k": self._rate_1k(total_rev, total_ofp) if total_ofp > 0 else None,
+            "total_tasks": total_tasks,
+            "total_cat3_tasks": total_cat3_tasks,
+            "active_days": len(day_buckets),
+            "dates_count": len(all_days),
+        }
+
+        return {
+            "success": True,
+            "agent": agent_meta,
+            "summary": summary,
+            "daily_trend": daily_trend,
+            "weekly_trend": weekly_trend,
+            "by_category_3": by_category_3,
+            "raw_rows": raw_rows,
+            "raw_count": len(raw_rows),
+        }
+
 
 _SHARED_STORE_LOCK = threading.Lock()
 _SHARED_STORE: Optional[SupabaseStore] = None

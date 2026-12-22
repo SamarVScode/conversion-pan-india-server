@@ -417,3 +417,54 @@ def test_get_agent_analytics_hierarchy_daily_weekly_and_cat3(monkeypatch):
     assert "Disputing delivery attempt" in hdr_vals
     assert ws_dc.cell(4, hdr_vals.index("Incorrectly Marked Delivered") + 1).value == 1
     wb.close()
+
+
+def test_get_agent_detail_profile_with_ei_cat3_and_tracking_rows(monkeypatch):
+    def fake_request(self, method, url, params=None, json=None, headers=None, timeout=None, **kwargs):
+        if method == "GET" and url.endswith("/rest/v1/e2e_agent_tasks"):
+            return _FakeResp(
+                200,
+                [
+                    {
+                        "report_date": "2026-12-18",
+                        "casper_fhr_id": "101",
+                        "agent_name": "Aman",
+                        "source_dc": "GUR",
+                        "dc": "GRM-BDS",
+                        "forward_task": 2,
+                        "reverse_task": 1,
+                        "total_task": 3,
+                        "cat3_counts": {"Disputing delivery attempt": 2, "Disputing pick up attempt": 1},
+                    }
+                ],
+            )
+        if method == "GET" and url.endswith("/rest/v1/d1_agent_view"):
+            return _FakeResp(200, [{"report_date": "2026-12-18", "casper_fhr_id": "101", "agent_name": "Aman", "source_dc": "GUR", "dc": "GRM-BDS", "ofd": 500, "ofp": 100}])
+        if method == "GET" and url.endswith("/rest/v1/e2e_raw_data"):
+            return _FakeResp(
+                200,
+                [
+                    {"report_date": "2026-12-18", "final_tracking_no": "MYSP1", "leg_flag": "FORWARD", "category_3": "Disputing delivery attempt", "status_status": "Open", "source_dc": "GUR", "dexter": "GRM-BDS", "agent_name": "Aman", "casper_fhr_id": "101", "item_mrp_value": 499},
+                    {"report_date": "2026-12-18", "final_tracking_no": "MYSR1", "leg_flag": "REVERSE", "category_3": "Disputing pick up attempt", "status_status": "Closed", "source_dc": "GUR", "dexter": "GRM-BDS", "agent_name": "Aman", "casper_fhr_id": "101", "item_mrp_value": 299},
+                ],
+            )
+        if method == "GET" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResp(200, [{"dc_code": "GRM-BDS", "source_dc": "GUR", "mensa_al": "AL_N", "mensa_cl": "CL_N", "zone": "North"}])
+        if method == "GET" and url.endswith("/rest/v1/dc_hierarchy"):
+            return _FakeResp(200, [{"source_dc": "GUR", "region": "North", "city": "Gurgaon", "al": "AL_N", "cl": "CL_N"}])
+        return _FakeResp(200, [])
+
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+    monkeypatch.setattr(requests.Session, "request", fake_request)
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+    prof = store.get_agent_detail(casper_fhr_id="101", agent_name="Aman", dc="GRM-BDS", start_date="2026-12-14", end_date="2026-12-20")
+    assert prof["success"] is True
+    assert prof["agent"]["agent_name"] == "Aman"
+    assert prof["agent"]["al"] == "AL_N"
+    assert prof["summary"]["total_tasks"] == 3
+    assert prof["summary"]["fwd_task_per_1k"] == 4.0
+    assert prof["summary"]["rev_task_per_1k"] == 10.0
+    assert len(prof["by_category_3"]) == 2
+    assert [r["final_tracking_no"] for r in prof["raw_rows"]] == ["MYSP1", "MYSR1"]

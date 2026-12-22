@@ -1197,6 +1197,12 @@ def build_escalation_xlsx(
         ]
         _write_generic_table_sheet(wb, "Agents_Date_Cat3", dr_hdrs, dr_rows, banner_title="Agent × Date × Category 3 Complete Breakdown")
         _add_cat3_sheet(wb, "Agent_Category_3", cat_list, sub_base)
+        if clean_filters.get("casper_fhr_id"):
+            non_delayed, delayed, cap_t = _fetch_raw_tickets_split(store, start_date, end_date, {"casper_fhr_id": clean_filters["casper_fhr_id"]})
+            cap_note = f"Capped at {MAX_RAW_TICKETS:,} raw rows." if cap_t else None
+            _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
+            if delayed:
+                _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
 
     else:
         sm = store.get_escalation_summary(start_date=start_date, end_date=end_date, filters=clean_filters)

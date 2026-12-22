@@ -636,6 +636,8 @@ async def search_e2e_raw_data(
     cl: Optional[str] = Query(None),
     cts_cohort: Optional[str] = Query(None),
     status_status: Optional[str] = Query(None),
+    casper_fhr_id: Optional[str] = Query(None),
+    agent_name: Optional[str] = Query(None),
     exclude_delayed: bool = Query(True),
     limit: int = Query(200, ge=1, le=5000),
     offset: int = Query(0, ge=0),
@@ -656,6 +658,8 @@ async def search_e2e_raw_data(
             "cl": cl,
             "cts_cohort": cts_cohort,
             "status_status": status_status,
+            "casper_fhr_id": casper_fhr_id,
+            "agent_name": agent_name,
         }
     )
     rows, total_count = await _run_supabase_async(
@@ -930,6 +934,7 @@ async def export_e2e_escalation_xlsx(
     leg: Optional[str] = Query(None),
     status_status: Optional[str] = Query(None),
     cts_cohort: Optional[str] = Query(None),
+    casper_fhr_id: Optional[str] = Query(None),
     dimension: str = Query("dexter"),
     matrix_dimension: str = Query("region"),
     min_vol: int = Query(0, ge=0),
@@ -949,6 +954,7 @@ async def export_e2e_escalation_xlsx(
             "leg": leg,
             "status_status": status_status,
             "cts_cohort": cts_cohort,
+            "casper_fhr_id": casper_fhr_id,
         }
     )
     try:
@@ -1256,6 +1262,32 @@ async def get_e2e_agent_analytics(
             granularity=granularity,
             filters=clean_filters,
             limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/e2e-task/agent-detail")
+async def get_e2e_agent_detail(
+    casper_fhr_id: str = Query(""),
+    agent_name: str = Query(""),
+    dc: Optional[str] = Query(None),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    raw_limit: int = Query(500, ge=1, le=5000),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    """Return complete agent profile (EI, trends, Cat 3 breakdown, and raw tracking numbers)."""
+    store = _get_configured_supabase_store()
+    try:
+        return await _run_supabase_async(
+            store.get_agent_detail,
+            casper_fhr_id=casper_fhr_id,
+            agent_name=agent_name,
+            dc=dc,
+            start_date=start_date,
+            end_date=end_date,
+            raw_limit=raw_limit,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
