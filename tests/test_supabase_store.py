@@ -54,7 +54,7 @@ def test_settings_and_schema_files():
     assert settings.MAX_QUEUED_JOBS == 5
     assert settings.RAW_RETENTION_DAYS == 10
     assert settings.SUMMARY_RETENTION_DAYS == 60
-    assert settings.AGENT_RETENTION_DAYS == 60
+    assert settings.AGENT_RETENTION_DAYS == 30
     assert settings.SUPABASE_BATCH_SIZE == 1000
 
     render_text = (SERVER_ROOT / "render.yaml").read_text(encoding="utf-8")
@@ -292,7 +292,7 @@ def test_ingest_run_prune_and_queries(monkeypatch):
     prune_res = store.prune_expired_data("2026-12-16")
     assert prune_res["cutoffs"] == {
         "raw": "2026-12-06",
-        "agent": "2026-10-17",
+        "agent": "2026-11-16",
         "summary": "2026-10-17",
     }
     delete_calls = [c for c in captured if c[0] == "DELETE"]

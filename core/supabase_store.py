@@ -1497,8 +1497,8 @@ class SupabaseStore:
         """
         Delete records older than configured retention windows:
         - e2e_raw_data: RAW_RETENTION_DAYS (default 10d)
-        - d1_agent_view: AGENT_RETENTION_DAYS (default 60d)
-        - summary tables + e2e_ingest_runs: SUMMARY_RETENTION_DAYS (default 60d)
+        - d1_agent_view: AGENT_RETENTION_DAYS (default 30d)
+        - summary tables + e2e_agent_tasks + e2e_ingest_runs: SUMMARY_RETENTION_DAYS (default 60d)
         """
         self._require_configured()
         if reference_date_iso is not None:
