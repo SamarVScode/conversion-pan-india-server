@@ -1049,6 +1049,11 @@ def _load_conversion_views(
     return df_dc, df_agent, df_dexter
 
 
+def _is_matchable_leg(val: Any) -> bool:
+    """Only match FORWARD and REVERSE legs; ignore DELAYED_DELIVERY and any other value."""
+    return str(val or "").strip().upper() in ("FORWARD", "REVERSE")
+
+
 def enrich_raw_with_agent_lookup(
     raw_df: pd.DataFrame,
     agent_lookup: Dict[str, Tuple[str, str]],
@@ -1056,7 +1061,7 @@ def enrich_raw_with_agent_lookup(
     """
     Append `Agent_Name` and `Casper_FHR_ID` columns to raw_df using
     `agent_lookup` (`{shipment_id: (agent_name, casper_fhr_id)}`),
-    matching strictly on `Final_Tracking_No`.
+    matching strictly on `Final_Tracking_No` for FORWARD and REVERSE rows only.
     """
     if raw_df is None or len(raw_df) == 0:
         out = raw_df.copy()
@@ -1067,11 +1072,17 @@ def enrich_raw_with_agent_lookup(
     out = raw_df.copy()
     cols_lower = {str(c).strip().lower(): c for c in out.columns}
     col_final = cols_lower.get("final_tracking_no")
+    col_leg = cols_lower.get("leg_flag")
     finals = out[col_final].tolist() if col_final else [""] * len(out)
+    legs = out[col_leg].tolist() if col_leg else [""] * len(out)
 
     agents: List[str] = []
     fhrs: List[str] = []
-    for f_v in finals:
+    for f_v, l_v in zip(finals, legs):
+        if not _is_matchable_leg(l_v):
+            agents.append("NA")
+            fhrs.append("NA")
+            continue
         s = str(f_v or "").strip()
         hit = agent_lookup.get(s) if (s and s.lower() not in ("nan", "none")) else None
         if hit:
@@ -1194,8 +1205,12 @@ def generate_e2e_task_report(
         seen_trks: List[str] = []
         seen_set = set()
         c_name = cols_lower.get("final_tracking_no")
+        c_leg = cols_lower.get("leg_flag")
         if c_name:
-            for v in raw_df[c_name].tolist():
+            legs_list = raw_df[c_leg].tolist() if c_leg else [""] * len(raw_df)
+            for v, leg_v in zip(raw_df[c_name].tolist(), legs_list):
+                if not _is_matchable_leg(leg_v):
+                    continue
                 s = str(v or "").strip()
                 if s and s.lower() not in ("nan", "none") and s not in seen_set:
                     seen_set.add(s)

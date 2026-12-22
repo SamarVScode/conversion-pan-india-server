@@ -1125,13 +1125,29 @@ class SupabaseStore:
                 except Exception:
                     older_marked_na = 0
 
+        if snapshot_dates is None:
+            # Only FORWARD and REVERSE rows are matched; ensure non-matchable legs (DELAYED_DELIVERY, etc.) stay 'NA'.
+            self._request(
+                "PATCH",
+                "/rest/v1/e2e_raw_data",
+                params=[
+                    ("report_date", f"gte.{cutoff_iso}"),
+                    ("leg_flag", "not.in.(FORWARD,REVERSE)"),
+                    ("or", "(agent_name.is.null,agent_name.neq.NA)"),
+                ],
+                json_body={"agent_name": "NA", "casper_fhr_id": "NA"},
+                extra_headers={"Prefer": "return=minimal"},
+                context="backfill_mark_non_matchable_na",
+            )
+
         rows: List[Dict[str, Any]] = []
         offset = 0
         page_size = 1000
         while True:
             params: List[Tuple[str, str]] = [
-                ("select", "id,report_date,final_tracking_no,agent_name"),
+                ("select", "id,report_date,final_tracking_no,leg_flag,agent_name"),
                 ("report_date", f"gte.{cutoff_iso}"),
+                ("leg_flag", "in.(FORWARD,REVERSE)"),
                 ("order", "id.asc"),
                 ("limit", str(page_size)),
                 ("offset", str(offset)),
@@ -1160,20 +1176,30 @@ class SupabaseStore:
                 "updated_rows": 0,
             }
 
+        def _is_matchable_leg(val: Any) -> bool:
+            return str(val or "").strip().upper() in ("FORWARD", "REVERSE")
+
         trk_set: List[str] = []
         seen = set()
         for row in rows:
+            if not _is_matchable_leg(row.get("leg_flag")):
+                continue
             v = (row.get("final_tracking_no") or "").strip()
             if v and v not in seen:
                 seen.add(v)
                 trk_set.append(v)
 
-        agent_map = snapshot_store.match_tracking_ids(trk_set, only_dates=snapshot_dates)
+        agent_map = snapshot_store.match_tracking_ids(trk_set, only_dates=snapshot_dates) if trk_set else {}
 
         grouped_ids: Dict[Tuple[str, str], List[int]] = {}
         matched_rows = 0
         for row in rows:
             if row.get("id") is None:
+                continue
+            if not _is_matchable_leg(row.get("leg_flag")):
+                cur_agent = (row.get("agent_name") or "").strip()
+                if cur_agent != "NA":
+                    grouped_ids.setdefault(("NA", "NA"), []).append(int(row["id"]))
                 continue
             v = (row.get("final_tracking_no") or "").strip()
             hit = agent_map.get(v) if v else None

@@ -539,13 +539,14 @@ def test_dc_hierarchy_fallback_and_table_sink(tmp_path):
     ]
 
 
-def test_e2e_task_job_supabase_wiring_duplicate_skip_and_force(monkeypatch):
+def test_e2e_task_job_supabase_wiring_duplicate_skip_and_force(monkeypatch, tmp_path):
     monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
     monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+    monkeypatch.setattr("core.tracker_snapshots.CACHE_DIR", tmp_path)
 
     state = {"ingested": False, "requests": []}
 
-    def fake_session_request(self, method, url, params=None, json=None, headers=None, timeout=None):
+    def fake_session_request(self, method, url, params=None, json=None, data=None, headers=None, timeout=None, **kwargs):
         state["requests"].append((method, url, params, json))
         if method == "GET" and url.endswith("/rest/v1/e2e_ingest_runs"):
             data = [{"report_date": "2026-12-16", "status": "done"}] if state["ingested"] else []
@@ -657,7 +658,7 @@ def test_e2e_task_job_supabase_wiring_duplicate_skip_and_force(monkeypatch):
         job2 = _poll(r2.json()["job_id"])
         assert job2["supabase_status"] == "skipped_duplicate"
         assert "supabase_counts" not in job2
-        assert not any(m == "POST" for m, _, _, _ in state["requests"])
+        assert not any(m == "POST" and "/rest/v1/" in u for m, u, _, _ in state["requests"])
         assert client.get(f"/job/{r2.json()['job_id']}/result", headers=headers).status_code == 200
 
         # 3. Duplicate date with force_supabase=true -> persists again
@@ -684,7 +685,7 @@ def test_e2e_task_job_supabase_wiring_duplicate_skip_and_force(monkeypatch):
         assert r4.status_code == 200
         job4 = _poll(r4.json()["job_id"])
         assert job4["supabase_status"] == "disabled"
-        assert state["requests"] == []
+        assert not any("/rest/v1/" in u for _, u, _, _ in state["requests"])
     finally:
         client.post("/clear-cache", headers=headers)
 

@@ -134,6 +134,7 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
                 raw_headers,
                 ["Incorrectly Marked Delivered", "2026-12-20 09:00:00", "FORWARD", None, "TRK_HIT", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 499, "TRK_HIT", "GRM-BDS"],
                 ["Disputing pick up attempt", "2026-12-20 10:00:00", "REVERSE", "TRK_REV_OTHER", "TRK_FWD_OTHER", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 299, "TRK_MISS", "GRM-BDS"],
+                ["Promise date crossed Reached DC", "2026-12-20 11:00:00", "DELAYED_DELIVERY", None, "TRK_DELAYED", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 199, "TRK_DELAYED", "GRM-BDS"],
             ],
         },
     )
@@ -145,6 +146,17 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
         },
     )
 
+    queried_ids: List[str] = []
+
+    def _lookup(ids: List[str]) -> Dict[str, Any]:
+        queried_ids.extend(ids)
+        return {
+            "TRK_HIT": ("Aman Singh", "778899"),
+            "TRK_REV_OTHER": ("Wrong Rev Agent", "111"),
+            "TRK_FWD_OTHER": ("Wrong Fwd Agent", "222"),
+            "TRK_DELAYED": ("Should Not Match", "333"),
+        }
+
     sunk: Dict[str, pd.DataFrame] = {}
     out_path = tmp_path / "out.xlsx"
     generate_e2e_task_report(
@@ -153,8 +165,10 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
         conversion_file=conv_wb,
         sub_type="d-1",
         table_sink=lambda k, df: sunk.__setitem__(k, df.copy()),
-        agent_lookup_fn=lambda ids: {"TRK_HIT": ("Aman Singh", "778899"), "TRK_REV_OTHER": ("Wrong Rev Agent", "111"), "TRK_FWD_OTHER": ("Wrong Fwd Agent", "222")},
+        agent_lookup_fn=_lookup,
     )
+
+    assert "TRK_DELAYED" not in queried_ids
 
     wb = openpyxl.load_workbook(out_path)
     ws_raw = wb["raw_data"]
@@ -164,20 +178,24 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
     assert ws_raw.cell(2, hdrs.index("Casper_FHR_ID") + 1).value == "778899"
     assert ws_raw.cell(3, hdrs.index("Agent_Name") + 1).value == "NA"
     assert ws_raw.cell(3, hdrs.index("Casper_FHR_ID") + 1).value == "NA"
+    assert ws_raw.cell(4, hdrs.index("Agent_Name") + 1).value == "NA"
+    assert ws_raw.cell(4, hdrs.index("Casper_FHR_ID") + 1).value == "NA"
     wb.close()
 
-    assert list(sunk["raw_data"]["Agent_Name"]) == ["Aman Singh", "NA"]
-    assert list(sunk["raw_data"]["Casper_FHR_ID"]) == ["778899", "NA"]
+    assert list(sunk["raw_data"]["Agent_Name"]) == ["Aman Singh", "NA", "NA"]
+    assert list(sunk["raw_data"]["Casper_FHR_ID"]) == ["778899", "NA", "NA"]
 
 
 def test_backfill_raw_agents_last_7_days_and_marks_older_na(monkeypatch):
     rows_db = [
         # Older than 7 days (anchor=2026-12-20, cutoff=2026-12-14)
-        {"id": 10, "report_date": "2026-12-10", "final_tracking_no": "T_OLD", "fwd_tracking_no": "T_OLD", "rev_tracking_no": "", "agent_name": None, "casper_fhr_id": None},
+        {"id": 10, "report_date": "2026-12-10", "leg_flag": "FORWARD", "final_tracking_no": "T_OLD", "fwd_tracking_no": "T_OLD", "rev_tracking_no": "", "agent_name": None, "casper_fhr_id": None},
         # Within last 7 days - matches snapshot
-        {"id": 11, "report_date": "2026-12-18", "final_tracking_no": "T_MATCH", "fwd_tracking_no": "T_MATCH", "rev_tracking_no": "", "agent_name": None, "casper_fhr_id": None},
+        {"id": 11, "report_date": "2026-12-18", "leg_flag": "FORWARD", "final_tracking_no": "T_MATCH", "fwd_tracking_no": "T_MATCH", "rev_tracking_no": "", "agent_name": None, "casper_fhr_id": None},
+        # Within last 7 days - DELAYED_DELIVERY -> never matched even if tracking matches
+        {"id": 13, "report_date": "2026-12-19", "leg_flag": "DELAYED_DELIVERY", "final_tracking_no": "T_MATCH", "fwd_tracking_no": "T_MATCH", "rev_tracking_no": "", "agent_name": None, "casper_fhr_id": None},
         # Within last 7 days - unmatched -> NA
-        {"id": 12, "report_date": "2026-12-20", "final_tracking_no": "T_NONE", "fwd_tracking_no": "T_NONE", "rev_tracking_no": "", "agent_name": None, "casper_fhr_id": None},
+        {"id": 12, "report_date": "2026-12-20", "leg_flag": "REVERSE", "final_tracking_no": "T_NONE", "fwd_tracking_no": "T_NONE", "rev_tracking_no": "", "agent_name": None, "casper_fhr_id": None},
     ]
     patches: List[Any] = []
 
@@ -188,9 +206,14 @@ def test_backfill_raw_agents_last_7_days_and_marks_older_na(monkeypatch):
                 return _FakeResp(200, [])
             if p_dict.get("limit") == "1" and p_dict.get("order") == "report_date.desc":
                 return _FakeResp(200, [{"report_date": "2026-12-20"}])
-            # Filter >= cutoff
+            # Filter >= cutoff and respect leg_flag=in.(FORWARD,REVERSE) if requested
             cutoff = [v[4:] for k, v in (params or []) if k == "report_date" and v.startswith("gte.")]
-            filtered = [r for r in rows_db if not cutoff or r["report_date"] >= cutoff[0]]
+            only_fwd_rev = any(k == "leg_flag" and v == "in.(FORWARD,REVERSE)" for k, v in (params or []))
+            filtered = [
+                r for r in rows_db
+                if (not cutoff or r["report_date"] >= cutoff[0])
+                and (not only_fwd_rev or r.get("leg_flag") in ("FORWARD", "REVERSE"))
+            ]
             return _FakeResp(200, filtered)
         if method == "PATCH" and url.endswith("/rest/v1/e2e_raw_data"):
             patches.append((params, json))
@@ -215,3 +238,8 @@ def test_backfill_raw_agents_last_7_days_and_marks_older_na(monkeypatch):
     assert res["updated_rows"] == 2
     assert any(j == {"agent_name": "Karan", "casper_fhr_id": "4242"} for _, j in patches)
     assert any(j == {"agent_name": "NA", "casper_fhr_id": "NA"} for _, j in patches)
+    assert any(
+        any(k == "leg_flag" and v == "not.in.(FORWARD,REVERSE)" for k, v in (p or []))
+        and j == {"agent_name": "NA", "casper_fhr_id": "NA"}
+        for p, j in patches
+    )
