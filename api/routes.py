@@ -1158,27 +1158,6 @@ async def export_l4d_session_agents(
     return _require_session_result(res)
 
 
-@router.post("/e2e-task/backfill-agents")
-async def backfill_e2e_raw_agents(
-    days: int = Query(7, ge=1, le=30),
-    overwrite: bool = Query(False),
-    mark_older_na: bool = Query(True),
-    x_api_key: Optional[str] = Depends(verify_api_key),
-):
-    """Populate agent_name and casper_fhr_id on existing e2e_raw_data rows from tracker snapshots."""
-    from core.tracker_snapshots import TrackerSnapshotStore
-
-    store = _get_configured_supabase_store()
-    snap_store = TrackerSnapshotStore()
-    return await _run_supabase_async(
-        store.backfill_raw_agents,
-        snap_store,
-        days=days,
-        overwrite=overwrite,
-        mark_older_na=mark_older_na,
-    )
-
-
 @router.post("/e2e-task/sync-agent-tasks")
 async def sync_e2e_agent_tasks(
     dates: Optional[str] = Query(None, description="Optional comma-separated YYYY-MM-DD dates; omit to sync latest raw window"),
