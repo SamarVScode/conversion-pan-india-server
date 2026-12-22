@@ -1218,6 +1218,49 @@ async def get_e2e_agent_tasks(
     return {"count": len(rows), "rows": rows}
 
 
+@router.get("/e2e-task/agent-analytics")
+async def get_e2e_agent_analytics(
+    granularity: str = Query("daily"),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    category_3: Optional[str] = Query(None),
+    leg: Optional[str] = Query(None),
+    q: Optional[str] = Query(None),
+    limit: int = Query(15000, ge=100, le=50000),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    """Return hierarchical Pan-India -> Region -> CL -> AL -> Source DC -> Dexter -> Agent analytics."""
+    store = _get_configured_supabase_store()
+    clean_filters = _clean_route_filters(
+        {
+            "region": region,
+            "cl": cl,
+            "al": al,
+            "source_dc": source_dc,
+            "dexter": dexter,
+            "category_3": category_3,
+            "leg": leg,
+            "q": q,
+        }
+    )
+    try:
+        return await _run_supabase_async(
+            store.get_agent_analytics,
+            start_date=start_date,
+            end_date=end_date,
+            granularity=granularity,
+            filters=clean_filters,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @router.post("/clear-cache")
 @router.get("/clear-cache")
 async def clear_cache_endpoint(x_api_key: Optional[str] = Depends(verify_api_key)):

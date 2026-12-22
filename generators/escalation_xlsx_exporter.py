@@ -43,6 +43,7 @@ VALID_EXPORT_VIEWS = (
     "audit",
     "hub_detail",
     "pivot",
+    "agents",
 )
 
 # Swiss Daylight Palette
@@ -1005,6 +1006,197 @@ def build_escalation_xlsx(
         )
         _add_weekly_matrix_sheet(wb, "Weekly_Matrix", wk_data, only_chronic=False)
         _add_weekly_matrix_sheet(wb, "Chronic_Breachers", wk_data, only_chronic=True)
+
+    elif v == "agents":
+        gran = "weekly" if (dimension or "").strip().lower() == "weekly" else "daily"
+        ag_data = store.get_agent_analytics(
+            start_date=start_date,
+            end_date=end_date,
+            granularity=gran,
+            filters=clean_filters,
+            limit=50000,
+            include_daily_rows=True,
+        )
+        ag_sum = ag_data.get("summary") or {}
+        periods = ag_data.get("periods") or []
+        p_keys = [p["period_key"] for p in periods]
+        p_hdrs = [(p["short_label"], 11, "#,##0") for p in periods]
+        cat_list = ag_data.get("by_category_3") or []
+        cat_names = [c["category_3"] for c in cat_list if c.get("category_3")]
+        cat_hdrs = [(cn, 18, "#,##0") for cn in cat_names]
+
+        meta_pairs = [
+            ("View", f"AGENTS ({gran.upper()})"),
+            ("Date Range", f"{s_iso or 'All'} to {e_iso or 'All'}"),
+            ("Ingested Days", int(ag_sum.get("dates_count") or 0)),
+            ("Active Filters", ", ".join(f"{k}={val}" for k, val in clean_filters.items()) or "None (Pan-India)"),
+            ("Matched Agents", int(ag_sum.get("total_agents") or 0)),
+            ("Total Tasks (Fwd+Rev)", int(ag_sum.get("total_tasks") or 0)),
+        ]
+        _build_ticket_summary_sheet(
+            wb,
+            f"Agent Escalations ({gran.upper()}) — {scope_tag}",
+            sub_base,
+            meta_pairs,
+            0,
+            0,
+            int(ag_sum.get("total_forward_task") or 0),
+            int(ag_sum.get("total_reverse_task") or 0),
+            cat_list,
+            [],
+            [],
+        )
+
+        # Period trend sheet (Daily or Weekly + Category 3 mix)
+        pt_hdrs = [
+            ("Period", 20, ""),
+            ("Start Date", 12, ""),
+            ("End Date", 12, ""),
+            ("Days", 8, "#,##0"),
+            ("Agents", 10, "#,##0"),
+            ("Fwd Tasks", 11, "#,##0"),
+            ("Rev Tasks", 11, "#,##0"),
+            ("Total Tasks", 12, "#,##0"),
+        ]
+        pt_rows = [
+            [
+                p.get("period_label") or p.get("period_key"),
+                p.get("start_date"),
+                p.get("end_date"),
+                int(p.get("days_count") or 0),
+                int(p.get("agent_count") or 0),
+                int(p.get("forward_task") or 0),
+                int(p.get("reverse_task") or 0),
+                int(p.get("total_task") or 0),
+            ]
+            for p in periods
+        ]
+        _write_generic_table_sheet(wb, "Period_Trend", pt_hdrs, pt_rows, banner_title=f"Agent Escalation {gran.title()} Trend")
+
+        pan = ag_data.get("pan_india") or {}
+        pan_hdrs = [
+            ("Scope", 16, ""),
+            ("Agents", 10, "#,##0"),
+            ("Fwd Tasks", 11, "#,##0"),
+            ("Rev Tasks", 11, "#,##0"),
+            ("Total Tasks", 12, "#,##0"),
+            ("Avg / Agent", 12, "0.00"),
+            ("Top Category 3", 32, ""),
+        ] + p_hdrs + cat_hdrs
+        pan_row = [
+            [
+                "Pan India" if not clean_filters else scope_tag,
+                int(pan.get("agent_count") or 0),
+                int(pan.get("forward_task") or 0),
+                int(pan.get("reverse_task") or 0),
+                int(pan.get("total_task") or 0),
+                float(pan.get("avg_per_agent") or 0),
+                pan.get("top_category_3") or "",
+            ]
+            + [int(((pan.get("periods") or {}).get(pk) or {}).get("total_task") or 0) for pk in p_keys]
+            + [int(((pan.get("cat3_counts") or {}).get(cn)) or 0) for cn in cat_names]
+        ] if pan else []
+        _write_generic_table_sheet(wb, "Pan_India", pan_hdrs, pan_row, banner_title=f"Pan-India Scope Summary ({gran})")
+
+        for title, key_name, items in (
+            ("By_Region", "region", ag_data.get("by_region") or []),
+            ("By_CL", "cl", ag_data.get("by_cl") or []),
+            ("By_AL", "al", ag_data.get("by_al") or []),
+            ("By_Source_DC", "source_dc", ag_data.get("by_source_dc") or []),
+            ("By_Dexter", "dexter", ag_data.get("by_dexter") or []),
+        ):
+            hdrs = [
+                (key_name.upper(), 20, ""),
+                ("Agents", 10, "#,##0"),
+                ("Fwd Tasks", 11, "#,##0"),
+                ("Rev Tasks", 11, "#,##0"),
+                ("Total Tasks", 12, "#,##0"),
+                ("Avg / Agent", 12, "0.00"),
+                ("Top Category 3", 32, ""),
+            ] + p_hdrs + cat_hdrs
+            rws = [
+                [
+                    x.get(key_name),
+                    int(x.get("agent_count") or 0),
+                    int(x.get("forward_task") or 0),
+                    int(x.get("reverse_task") or 0),
+                    int(x.get("total_task") or 0),
+                    float(x.get("avg_per_agent") or 0),
+                    x.get("top_category_3") or "",
+                ]
+                + [int(((x.get("periods") or {}).get(pk) or {}).get("total_task") or 0) for pk in p_keys]
+                + [int(((x.get("cat3_counts") or {}).get(cn)) or 0) for cn in cat_names]
+                for x in items
+            ]
+            _write_generic_table_sheet(wb, title, hdrs, rws, banner_title=f"Agent Escalations {title.replace('_', ' ')} ({gran})")
+
+        ag_hdrs = [
+            ("Casper FHR ID", 14, ""),
+            ("Agent Name", 24, ""),
+            ("Region", 12, ""),
+            ("CL", 18, ""),
+            ("AL", 18, ""),
+            ("Source DC", 12, ""),
+            ("Dexter", 14, ""),
+            ("Active Days", 11, "#,##0"),
+            ("Fwd Tasks", 11, "#,##0"),
+            ("Rev Tasks", 11, "#,##0"),
+            ("Total Tasks", 12, "#,##0"),
+            ("Top Category 3", 32, ""),
+        ] + p_hdrs + cat_hdrs
+        ag_rows = [
+            [
+                a.get("casper_fhr_id"),
+                a.get("agent_name"),
+                a.get("region"),
+                a.get("cl"),
+                a.get("al"),
+                a.get("source_dc"),
+                a.get("dc"),
+                int(a.get("active_days") or 0),
+                int(a.get("forward_task") or 0),
+                int(a.get("reverse_task") or 0),
+                int(a.get("total_task") or 0),
+                a.get("top_category_3") or "",
+            ]
+            + [int(((a.get("periods") or {}).get(pk) or {}).get("total_task") or 0) for pk in p_keys]
+            + [int(((a.get("cat3_counts") or {}).get(cn)) or 0) for cn in cat_names]
+            for a in ag_data.get("agents") or []
+        ]
+        _write_generic_table_sheet(wb, "Agents_Summary", ag_hdrs, ag_rows, banner_title=f"Individual Agents ({gran} + Category 3 Columns)")
+
+        dr_hdrs = [
+            ("Date", 12, ""),
+            ("Casper FHR ID", 14, ""),
+            ("Agent Name", 24, ""),
+            ("Region", 12, ""),
+            ("CL", 18, ""),
+            ("AL", 18, ""),
+            ("Source DC", 12, ""),
+            ("Dexter", 14, ""),
+            ("Fwd Tasks", 10, "#,##0"),
+            ("Rev Tasks", 10, "#,##0"),
+            ("Total Tasks", 11, "#,##0"),
+        ] + cat_hdrs
+        dr_rows = [
+            [
+                dr.get("report_date"),
+                dr.get("casper_fhr_id"),
+                dr.get("agent_name"),
+                dr.get("region"),
+                dr.get("cl"),
+                dr.get("al"),
+                dr.get("source_dc"),
+                dr.get("dc"),
+                int(dr.get("forward_task") or 0),
+                int(dr.get("reverse_task") or 0),
+                int(dr.get("total_task") or 0),
+            ]
+            + [int(((dr.get("cat3_counts") or {}).get(cn)) or 0) for cn in cat_names]
+            for dr in ag_data.get("daily_rows") or []
+        ]
+        _write_generic_table_sheet(wb, "Agents_Date_Cat3", dr_hdrs, dr_rows, banner_title="Agent × Date × Category 3 Complete Breakdown")
+        _add_cat3_sheet(wb, "Agent_Category_3", cat_list, sub_base)
 
     else:
         sm = store.get_escalation_summary(start_date=start_date, end_date=end_date, filters=clean_filters)

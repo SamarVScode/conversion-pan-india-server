@@ -322,3 +322,98 @@ def test_agent_tasks_rollup_excludes_na_and_delayed_and_uses_10d_snapshot_retent
     assert len(posted) == 2
     assert posted[0]["agent_name"] == "Aman"
     assert posted[0]["total_task"] == 3
+
+
+def test_get_agent_analytics_hierarchy_daily_weekly_and_cat3(monkeypatch):
+    agent_tasks_rows = [
+        {
+            "id": 1,
+            "report_date": "2026-12-18",
+            "casper_fhr_id": "101",
+            "agent_name": "Aman",
+            "source_dc": "GUR",
+            "dc": "GRM-BDS",
+            "forward_task": 2,
+            "reverse_task": 1,
+            "total_task": 3,
+            "cat3_counts": {"Disputing delivery attempt": 2, "Disputing pick up attempt": 1},
+        },
+        {
+            "id": 2,
+            "report_date": "2026-12-20",
+            "casper_fhr_id": "202",
+            "agent_name": "Ravi",
+            "source_dc": "BLR",
+            "dc": "BLR-1",
+            "forward_task": 1,
+            "reverse_task": 0,
+            "total_task": 1,
+            "cat3_counts": {"Incorrectly Marked Delivered": 1},
+        },
+    ]
+    dc_map_rows = [
+        {"dc_code": "GRM-BDS", "source_dc": "GUR", "mensa_al": "AL_N", "mensa_cl": "CL_N", "zone": "North"},
+        {"dc_code": "BLR-1", "source_dc": "BLR", "mensa_al": "AL_S", "mensa_cl": "CL_S", "zone": "South"},
+    ]
+    hier_rows = [
+        {"source_dc": "GUR", "region": "North", "city": "Gurgaon", "al": "AL_N", "cl": "CL_N"},
+        {"source_dc": "BLR", "region": "South", "city": "Bengaluru", "al": "AL_S", "cl": "CL_S"},
+    ]
+
+    def fake_request(self, method, url, params=None, json=None, headers=None, timeout=None, **kwargs):
+        if method == "GET" and url.endswith("/rest/v1/e2e_agent_tasks"):
+            return _FakeResp(200, agent_tasks_rows)
+        if method == "GET" and url.endswith("/rest/v1/dc_mapping"):
+            return _FakeResp(200, dc_map_rows)
+        if method == "GET" and url.endswith("/rest/v1/dc_hierarchy"):
+            return _FakeResp(200, hier_rows)
+        return _FakeResp(200, [])
+
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "service-key")
+    monkeypatch.setattr(requests.Session, "request", fake_request)
+
+    store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
+
+    daily = store.get_agent_analytics(start_date="2026-12-14", end_date="2026-12-20", granularity="daily")
+    assert daily["summary"]["total_agents"] == 2
+    assert daily["summary"]["total_tasks"] == 4
+    assert [p["period_key"] for p in daily["periods"]] == ["2026-12-18", "2026-12-20"]
+    assert daily["pan_india"]["total_task"] == 4
+    assert [r["region"] for r in daily["by_region"]] == ["North", "South"]
+    assert [c["cl"] for c in daily["by_cl"]] == ["CL_N", "CL_S"]
+    assert [a["al"] for a in daily["by_al"]] == ["AL_N", "AL_S"]
+    assert [d["source_dc"] for d in daily["by_source_dc"]] == ["GUR", "BLR"]
+    assert [x["dexter"] for x in daily["by_dexter"]] == ["GRM-BDS", "BLR-1"]
+    assert len(daily["by_category_3"]) == 3
+    assert daily["agents"][0]["agent_name"] == "Aman"
+
+    weekly_north = store.get_agent_analytics(
+        start_date="2026-12-14",
+        end_date="2026-12-20",
+        granularity="weekly",
+        filters={"region": "North"},
+    )
+    assert weekly_north["summary"]["total_tasks"] == 3
+    assert [p["short_label"] for p in weekly_north["periods"]] == ["W51"]
+    assert weekly_north["agents"][0]["periods"]["2026-W51"]["total_task"] == 3
+
+    # Verify agents XLSX export includes date-wise & numeric Category 3 sheets
+    import io
+    from generators.escalation_xlsx_exporter import build_escalation_xlsx
+
+    xlsx_bytes, fname = build_escalation_xlsx(
+        store, view="agents", start_date="2026-12-14", end_date="2026-12-20", dimension="daily"
+    )
+    assert "agents" in fname.lower()
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+    assert "Pan_India" in wb.sheetnames
+    assert "By_Region" in wb.sheetnames
+    assert "Agents_Summary" in wb.sheetnames
+    assert "Agents_Date_Cat3" in wb.sheetnames
+    assert "Agent_Category_3" in wb.sheetnames
+    ws_dc = wb["Agents_Date_Cat3"]
+    hdr_vals = [c.value for c in ws_dc[3]]
+    assert "Disputing delivery attempt" in hdr_vals
+    assert ws_dc.cell(4, hdr_vals.index("Incorrectly Marked Delivered") + 1).value == 1
+    wb.close()
