@@ -5477,7 +5477,10 @@ class SupabaseStore:
         if dc_clean:
             at_filters["dc"] = f"eq.{dc_clean}"
             raw_filters["dexter"] = f"eq.{dc_clean}"
-            d1_filters["dc"] = f"eq.{dc_clean}"
+            # d1_agent_view keys agents to their home DC/source_dc even when tasks occur under a different hub;
+            # only restrict d1_agent_view by dc when falling back to agent_name (no unique casper_fhr_id).
+            if not (casper_clean and casper_clean.upper() != "NA"):
+                d1_filters["dc"] = f"eq.{dc_clean}"
 
         agent_task_rows = self._paginated_get(
             "e2e_agent_tasks",

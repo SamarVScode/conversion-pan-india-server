@@ -420,6 +420,8 @@ def test_get_agent_analytics_hierarchy_daily_weekly_and_cat3(monkeypatch):
 
 
 def test_get_agent_detail_profile_with_ei_cat3_and_tracking_rows(monkeypatch):
+    seen_d1_params = []
+
     def fake_request(self, method, url, params=None, json=None, headers=None, timeout=None, **kwargs):
         if method == "GET" and url.endswith("/rest/v1/e2e_agent_tasks"):
             return _FakeResp(
@@ -439,7 +441,8 @@ def test_get_agent_detail_profile_with_ei_cat3_and_tracking_rows(monkeypatch):
                 ],
             )
         if method == "GET" and url.endswith("/rest/v1/d1_agent_view"):
-            return _FakeResp(200, [{"report_date": "2026-12-18", "casper_fhr_id": "101", "agent_name": "Aman", "source_dc": "GUR", "dc": "GRM-BDS", "ofd": 500, "ofp": 100}])
+            seen_d1_params.append(params)
+            return _FakeResp(200, [{"report_date": "2026-12-18", "casper_fhr_id": "101", "agent_name": "Aman", "source_dc": "GUR", "dc": "GUR-SNC", "ofd": 500, "ofp": 100}])
         if method == "GET" and url.endswith("/rest/v1/e2e_raw_data"):
             return _FakeResp(
                 200,
@@ -468,3 +471,5 @@ def test_get_agent_detail_profile_with_ei_cat3_and_tracking_rows(monkeypatch):
     assert prof["summary"]["rev_task_per_1k"] == 10.0
     assert len(prof["by_category_3"]) == 2
     assert [r["final_tracking_no"] for r in prof["raw_rows"]] == ["MYSP1", "MYSR1"]
+    assert seen_d1_params
+    assert all(k != "dc" for k, _ in (seen_d1_params[0] or []))
