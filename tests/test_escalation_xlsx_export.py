@@ -85,7 +85,7 @@ def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
     assert wb["Daily_Trend"].max_row >= 5
     assert wb["Weekly_Trend"].max_row >= 5
     assert wb["Tickets_NonDelayed"].max_row == 3  # header + 2 non-delayed rows
-    assert wb["Tickets_Delayed_Excluded"].max_row == 2  # header + 1 delayed row
+    assert wb["Tickets_Delayed_Excluded"].max_row == 1  # Not Reached DC delayed row excluded from counts/export
     ticket_hdrs = [cell.value for cell in wb["Tickets_NonDelayed"][1]]
     assert "Manager" not in ticket_hdrs
     assert "Agent Name" in ticket_hdrs

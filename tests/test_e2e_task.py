@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 import openpyxl
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
@@ -21,6 +22,7 @@ from generators.e2e_task_generator import (
     build_dexter_category_3,
     build_dexter_task_per_1k,
     build_source_dc_task_per_1k,
+    enrich_raw_with_agent_columns,
     extract_e2e_task_report_date,
     extract_filtered_raw_data,
     generate_e2e_task_report,
@@ -194,7 +196,7 @@ def test_raw_keyword_sheet_discovery_and_15_col_filtering(tmp_path):
 
     raw_df = extract_filtered_raw_data(task_path)
     assert list(raw_df.columns) == RAW_REQUIRED_COLUMNS
-    assert len(raw_df.columns) == 15
+    assert len(raw_df.columns) == 19
     assert "extra_col_before" not in raw_df.columns
     assert "extra_col_after" not in raw_df.columns
     for removed_col in ("Manager", "GM", "Cluster", "city_name_fk"):
@@ -454,7 +456,9 @@ def test_combined_and_standalone_report_generation(tmp_path):
     wb_gen = openpyxl.load_workbook(out_from_gen)
     assert wb_gen.sheetnames == expected_7_tabs
     ws_raw_out = wb_gen["raw_data"]
-    assert [c.value for c in ws_raw_out[1]] == RAW_REQUIRED_COLUMNS
+    assert [c.value for c in ws_raw_out[1]] == list(RAW_REQUIRED_COLUMNS) + [
+        "Agent_Name", "Casper_FHR_ID", "Fwd_Agent_Name", "Fwd_Agent_No"
+    ]
     assert ws_raw_out.max_row == 8
     wb_gen.close()
 
@@ -790,4 +794,285 @@ def test_raw_only_sheet_synonyms_fuzzy_headers_and_source_dc_ei(tmp_path):
     t1k_map = {ws_t1k.cell(row=r, column=src_idx).value: ws_t1k.cell(row=r, column=fwd_idx).value for r in range(2, ws_t1k.max_row + 1)}
     assert t1k_map["GUR"] == 4
     assert t1k_map["GUI"] == 1
+    wb.close()
+
+
+def _build_raw_only_sheet(rows):
+    headers = list(RAW_REQUIRED_COLUMNS)
+    return {"Raw": [headers] + rows}
+
+
+def _raw_row_with_agents(
+    cat3, tdate, leg, src, reg, city, dexter, final, fwd_no=None, fwd_name=None,
+    rev_no=None, rev_name=None, trk=None,
+):
+    values = {c: None for c in RAW_REQUIRED_COLUMNS}
+    values.update(
+        {
+            "category_3": cat3,
+            "t_created_date": tdate,
+            "leg_flag": leg,
+            "rev_tracking_no": trk if leg == "REVERSE" else None,
+            "fwd_tracking_no": trk if leg != "REVERSE" else None,
+            "status_status": "OPEN",
+            "Source_DC": src,
+            "Region": reg,
+            "City": city,
+            "AL": "AL1",
+            "CL": "CL1",
+            "cts_cohort": "D0",
+            "item_mrp_value": 199,
+            "Final_Tracking_No": final,
+            "Dexter": dexter,
+            "fwd_agent_no": fwd_no,
+            "fwd_agent_name": fwd_name,
+            "rev_agent_no": rev_no,
+            "rev_agent_name": rev_name,
+        }
+    )
+    return [values[c] for c in RAW_REQUIRED_COLUMNS]
+
+
+def test_raw_agent_derivation_forward_reverse_delayed_and_na(tmp_path):
+    raw_rows = [
+        _raw_row_with_agents(
+            "Disputing delivery attempt", "2026-12-20", "FORWARD", "GUR", "North",
+            "Gurgaon", "GRM-BDS", "F1", fwd_no=20839.0, fwd_name="Forward Agent", trk="F1",
+        ),
+        _raw_row_with_agents(
+            "Disputing pick up attempt", "2026-12-20", "REVERSE", "GUR", "North",
+            "Gurgaon", "GRM-BDS", "R1", fwd_no=1364997.0, fwd_name="Delivered Agent",
+            rev_no=55555.0, rev_name="Reverse Agent", trk="R1",
+        ),
+        _raw_row_with_agents(
+            "Promise date crossed Reached DC", "2026-12-20", "DELAYED_DELIVERY", "GUR", "North",
+            "Gurgaon", "GRM-BDS", "D1", fwd_no=777.0, fwd_name="Delayed Forward Agent", trk="D1",
+        ),
+        _raw_row_with_agents(
+            "Disputing pick up attempt", "2026-12-20", "REVERSE", "GUR", "North",
+            "Gurgaon", "GRM-BDS", "R2", fwd_no="#N/A", fwd_name="#N/A",
+            rev_no="#N/A", rev_name="#N/A", trk="R2",
+        ),
+        _raw_row_with_agents(
+            "Disputing pick up attempt", "2026-12-20", "REVERSE", "GUR", "North",
+            "Gurgaon", "GRM-BDS", "R3", fwd_no=909.0, fwd_name="Who Delivered",
+            rev_no="#N/A", rev_name="#N/A", trk="R3",
+        ),
+    ]
+    task_path = _write_workbook(tmp_path / "raw_agents.xlsx", _build_raw_only_sheet(raw_rows))
+    raw_df = extract_filtered_raw_data(task_path)
+    enriched = enrich_raw_with_agent_columns(raw_df)
+
+    by_final = enriched.set_index("Final_Tracking_No").to_dict(orient="index")
+
+    fwd = by_final["F1"]
+    assert fwd["Agent_Name"] == "Forward Agent"
+    assert fwd["Casper_FHR_ID"] == "20839"
+    assert fwd["Fwd_Agent_Name"] == "Forward Agent"
+    assert fwd["Fwd_Agent_No"] == "20839"
+
+    rev = by_final["R1"]
+    assert rev["Agent_Name"] == "Reverse Agent"
+    assert rev["Casper_FHR_ID"] == "55555"
+    assert rev["Fwd_Agent_Name"] == "Delivered Agent"
+    assert rev["Fwd_Agent_No"] == "1364997"
+
+    delayed = by_final["D1"]
+    assert delayed["Agent_Name"] == "Delayed Forward Agent"
+    assert delayed["Casper_FHR_ID"] == "777"
+
+    na_row = by_final["R2"]
+    assert na_row["Agent_Name"] == "NA"
+    assert na_row["Casper_FHR_ID"] == "NA"
+    assert na_row["Fwd_Agent_Name"] == "NA"
+    assert na_row["Fwd_Agent_No"] == "NA"
+
+    rev_na_delivery = by_final["R3"]
+    assert rev_na_delivery["Agent_Name"] == "NA"
+    assert rev_na_delivery["Casper_FHR_ID"] == "NA"
+    assert rev_na_delivery["Fwd_Agent_Name"] == "Who Delivered"
+    assert rev_na_delivery["Fwd_Agent_No"] == "909"
+
+
+def test_generate_report_uses_only_latest_date_and_sinks_single_date(tmp_path):
+    raw_rows = [
+        _raw_row_with_agents(
+            "Disputing delivery attempt", "2026-12-20", "FORWARD", "GUR", "North",
+            "Gurgaon", "GRM-BDS", "F20", fwd_no=101.0, fwd_name="A1", trk="F20",
+        ),
+        _raw_row_with_agents(
+            "Disputing pick up attempt", "2026-12-20", "REVERSE", "GUR", "North",
+            "Gurgaon", "GRM-BDS", "R20", fwd_no=101.0, fwd_name="A1",
+            rev_no=202.0, rev_name="R2", trk="R20",
+        ),
+        _raw_row_with_agents(
+            "Disputing delivery attempt", "2026-12-21", "FORWARD", "GUR", "North",
+            "Gurgaon", "GRM-BDS", "F21", fwd_no=303.0, fwd_name="A3", trk="F21",
+        ),
+        _raw_row_with_agents(
+            "Incorrectly Marked Delivered", "2026-12-21", "FORWARD", "GUI", "West",
+            "Gandhidham", "GUI-DEX", "F21B", fwd_no=404.0, fwd_name="A4", trk="F21B",
+        ),
+    ]
+    task_path = _write_workbook(
+        tmp_path / "weekly.xlsx",
+        {"Raw": [list(RAW_REQUIRED_COLUMNS)] + [r for r in raw_rows]},
+    )
+
+    dexter_calls = []
+
+    def _dexter_resolver(iso):
+        dexter_calls.append(iso)
+        if iso == "2026-12-20":
+            return pd.DataFrame([
+                {"Source_DC": "GUR", "DC": "GRM-BDS", "OFD": 1000, "OFP": 200},
+                {"Source_DC": "GUI", "DC": "GUI-DEX", "OFD": 500, "OFP": 50},
+            ])
+        return pd.DataFrame([
+            {"Source_DC": "GUR", "DC": "GRM-BDS", "OFD": 1500, "OFP": 300},
+            {"Source_DC": "GUI", "DC": "GUI-DEX", "OFD": 700, "OFP": 70},
+        ])
+
+    sunk_by_key = {}
+    out_path = tmp_path / "out_weekly.xlsx"
+    generate_e2e_task_report(
+        task_path,
+        out_path,
+        sub_type="d-1",
+        table_sink=lambda k, df, iso: sunk_by_key.setdefault((k, iso), df.copy()),
+        dexter_view_resolver=_dexter_resolver,
+    )
+    assert dexter_calls == ["2026-12-21"]
+
+    wb = openpyxl.load_workbook(out_path)
+    assert wb.sheetnames == ["task_per_1k", "dexter_task_per_1k", "dexter_category_3", "raw_data"]
+
+    ws_t1k = wb["task_per_1k"]
+    t_hdr = [c.value for c in ws_t1k[1]]
+    t_rows = {}
+    for r in range(2, ws_t1k.max_row + 1):
+        vals = {t_hdr[i]: ws_t1k.cell(r, i + 1).value for i in range(len(t_hdr))}
+        t_rows[(vals["Date"], vals["Source_DC"])] = vals
+    assert all(date == "21-12-2026" for date, _ in t_rows)
+    assert t_rows[("21-12-2026", "GUR")]["OFD"] == 1500
+    assert t_rows[("21-12-2026", "GUR")]["Forward_Task"] == 1
+    assert t_rows[("21-12-2026", "GUI")]["OFD"] == 700
+    assert t_rows[("21-12-2026", "GUI")]["Forward_Task"] == 1
+
+    ws_dex = wb["dexter_task_per_1k"]
+    d_hdr = [c.value for c in ws_dex[1]]
+    d_rows = {}
+    for r in range(2, ws_dex.max_row + 1):
+        vals = {d_hdr[i]: ws_dex.cell(r, i + 1).value for i in range(len(d_hdr))}
+        d_rows[(vals["Date"], vals["Dexter"])] = vals
+    assert all(date == "21-12-2026" for date, _ in d_rows)
+    assert d_rows[("21-12-2026", "GRM-BDS")]["OFD"] == 1500
+    assert d_rows[("21-12-2026", "GRM-BDS")]["Forward_Task"] == 1
+    assert d_rows[("21-12-2026", "GRM-BDS")]["Data_Status"] == "OK"
+    assert d_rows[("21-12-2026", "GUI-DEX")]["OFD"] == 700
+
+    ws_raw = wb["raw_data"]
+    assert ws_raw.max_row == 3  # header + only latest-date rows
+    raw_hdr = [c.value for c in ws_raw[1]]
+    for derived in ("Agent_Name", "Casper_FHR_ID", "Fwd_Agent_Name", "Fwd_Agent_No"):
+        assert derived in raw_hdr
+    raw_by_trk = {}
+    for r in range(2, ws_raw.max_row + 1):
+        vals = {raw_hdr[i]: ws_raw.cell(r, i + 1).value for i in range(len(raw_hdr))}
+        raw_by_trk[vals["Final_Tracking_No"]] = vals
+    assert set(raw_by_trk.keys()) == {"F21", "F21B"}
+    assert raw_by_trk["F21"]["Agent_Name"] == "A3"
+    assert "R20" not in raw_by_trk
+    wb.close()
+
+    assert ("task_per_1k", "2026-12-20") not in sunk_by_key
+    assert ("task_per_1k", "2026-12-21") in sunk_by_key
+    assert ("dexter_task_per_1k", "2026-12-21") in sunk_by_key
+    assert ("dexter_category_3", "2026-12-21") in sunk_by_key
+    assert ("raw_data", "2026-12-21") in sunk_by_key
+    assert len(sunk_by_key[("raw_data", "2026-12-21")]) == 2
+
+
+def test_e2e_task_accepts_task_drive_url_and_rejects_missing_task(monkeypatch):
+    app = create_app()
+    client = TestClient(app)
+    headers = {"X-API-KEY": REQUIRED_API_KEY}
+    client.post("/clear-cache", headers=headers)
+
+    task_bytes = _make_workbook_bytes(_build_synthetic_task_sheets())
+
+    def fake_download(drive_url, dest_path, job_id=None):
+        Path(dest_path).write_bytes(task_bytes)
+
+    monkeypatch.setattr("core.jobs.download_from_url", fake_download)
+
+    try:
+        r_missing = client.post(
+            "/reports/e2e-task?sub_type=d-1",
+            headers=headers,
+            data={"save_to_supabase": "false"},
+        )
+        assert r_missing.status_code == 400
+
+        r = client.post(
+            "/reports/e2e-task?sub_type=d-1",
+            headers=headers,
+            data={
+                "task_drive_url": "https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOpQrStUvWxYz123456",
+                "save_to_supabase": "false",
+            },
+        )
+        assert r.status_code == 200
+        job_id = r.json()["job_id"]
+        data = _poll_job_done(client, job_id, headers)
+        assert data["report_date"] == "16-12-2026"
+        assert data["tabs"] == [
+            "task_per_1k",
+            "dexter_task_per_1k",
+            "dexter_category_3",
+            "raw_data",
+        ]
+        dl = client.get(f"/job/{job_id}/result", headers=headers)
+        assert dl.status_code == 200
+    finally:
+        client.post("/clear-cache", headers=headers)
+
+
+def test_conversion_denominators_ignored_when_conversion_date_differs_from_t_created_date(tmp_path):
+    task_path = _write_workbook(tmp_path / "task_16.xlsx", _build_synthetic_task_sheets())
+    conv_path = _write_workbook(
+        tmp_path / "conv_15.xlsx",
+        {
+            "E2E_DC": [["Source_DC", "OFD", "OFP"], ["GUR", 1000, 200]],
+            "Agent_view": [
+                ["Date", "CasperFHRID", "AgentName", "Source_DC", "OFP", "OFD", "del_update", "Picked-up", "DC", "REV %", "FWD %"],
+                ["15-12-2026", "1", "Agent X", "GUR", 200, 1000, 900, 180, "GRM-BDS", 0.9, 0.9],
+            ],
+            "E2E_Dexter": [["DC", "OFP", "OFD"], ["GRM-BDS", 200, 1000]],
+        },
+    )
+    sunk = []
+    out_path = tmp_path / "out_date_mismatch.xlsx"
+    generate_e2e_task_report(
+        task_path,
+        out_path,
+        conversion_file=conv_path,
+        sub_type="d-1",
+        table_sink=lambda k, df, iso: sunk.append((k, iso, df.copy())),
+    )
+
+    # Conversion views sink under their own report date (2026-12-15), not the raw date.
+    conv_sinks = [(k, iso) for k, iso, _ in sunk if k in ("dc_view", "agent_view", "dexter_view")]
+    assert conv_sinks and all(iso == "2026-12-15" for _, iso in conv_sinks)
+
+    # Raw t_created_date is 2026-12-16 -> mismatched conversion OFD/OFP must not be applied.
+    dex_rows = [df for k, iso, df in sunk if k == "dexter_task_per_1k" and iso == "2026-12-16"]
+    assert len(dex_rows) == 1
+    dex_df = dex_rows[0]
+    assert (dex_df["OFD"] == 0).all()
+    assert (dex_df["OFP"] == 0).all()
+    assert set(dex_df["Data_Status"]) == {"No Self OFD/OFP"}
+
+    wb = openpyxl.load_workbook(out_path)
+    assert "D-1 DC_View" in wb.sheetnames
     wb.close()

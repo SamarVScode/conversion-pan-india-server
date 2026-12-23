@@ -173,7 +173,9 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
     wb = openpyxl.load_workbook(out_path)
     ws_raw = wb["raw_data"]
     hdrs = [c.value for c in ws_raw[1]]
-    assert hdrs == list(RAW_REQUIRED_COLUMNS) + ["Agent_Name", "Casper_FHR_ID"]
+    assert hdrs == list(RAW_REQUIRED_COLUMNS) + [
+        "Agent_Name", "Casper_FHR_ID", "Fwd_Agent_Name", "Fwd_Agent_No"
+    ]
     assert ws_raw.cell(2, hdrs.index("Agent_Name") + 1).value == "Aman Singh"
     assert ws_raw.cell(2, hdrs.index("Casper_FHR_ID") + 1).value == "778899"
     assert ws_raw.cell(3, hdrs.index("Agent_Name") + 1).value == "NA"

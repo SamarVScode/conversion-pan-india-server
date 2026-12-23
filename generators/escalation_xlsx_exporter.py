@@ -125,6 +125,11 @@ def _is_delayed_row(row: Dict[str, Any]) -> bool:
     return str(row.get("leg_flag") or "").strip().upper() == "DELAYED_DELIVERY"
 
 
+def _is_not_reached_dc_row(row: Dict[str, Any]) -> bool:
+    cat = " ".join(str(row.get("category_3") or "").split()).casefold()
+    return cat == "promise date crossed not reached dc"
+
+
 def _style_header_row(ws, row_idx: int, ncols: int, fill: PatternFill = _FILL_HDR, start_col: int = 1) -> None:
     for c in range(start_col, start_col + ncols):
         cell = ws.cell(row=row_idx, column=c)
@@ -308,8 +313,8 @@ def _fetch_raw_tickets_split(
         exclude_delayed=False,
     )
     capped = total_count > len(rows) or len(rows) >= max_rows
-    non_delayed = [r for r in rows if not _is_delayed_row(r)]
-    delayed = [r for r in rows if _is_delayed_row(r)]
+    non_delayed = [r for r in rows if not _is_delayed_row(r) and not _is_not_reached_dc_row(r)]
+    delayed = [r for r in rows if _is_delayed_row(r) and not _is_not_reached_dc_row(r)]
     return non_delayed, delayed, capped
 
 

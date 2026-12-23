@@ -284,7 +284,8 @@ async def convert_upload(
 @router.post("/reports/e2e-task")
 @router.post("/reports/async/e2e_task")
 async def e2e_task_upload(
-    file: UploadFile = File(...),
+    file: Optional[UploadFile] = File(None),
+    task_drive_url: Optional[str] = Form(None),
     conversion_file: Optional[UploadFile] = File(None),
     conversion_drive_url: Optional[str] = Form(None),
     conversion_job_id: Optional[str] = Form(None),
@@ -300,13 +301,32 @@ async def e2e_task_upload(
     ensure_queue_capacity()
 
     job_id = str(uuid.uuid4())[:8]
-    task_filename = file.filename or "e2e_task.xlsx"
+    has_task_url = bool(task_drive_url and str(task_drive_url).strip())
+    has_task_upload = bool(
+        file is not None and not (file.filename == "" and (file.size or 0) == 0)
+    )
+    if not has_task_url and not has_task_upload:
+        if file is not None:
+            await file.close()
+        raise HTTPException(
+            status_code=400,
+            detail="Either a raw data 'file' upload or 'task_drive_url' is required.",
+        )
+
+    if has_task_upload:
+        task_filename = file.filename or "e2e_task.xlsx"
+    else:
+        task_filename = "E2E_Task_Drive_Upload.xlsx"
     task_ext = Path(task_filename).suffix.lower() if Path(task_filename).suffix else ".xlsx"
     task_staged_path = CACHE_DIR / f"upload_{job_id}_task{task_ext}"
     conv_staged_path: Optional[Path] = None
 
     try:
-        task_size = await _stream_upload_to_path(file, task_staged_path)
+        task_size = 0
+        if has_task_upload:
+            task_size = await _stream_upload_to_path(file, task_staged_path)
+        elif file is not None:
+            await file.close()
 
         if conversion_file is not None:
             if conversion_file.filename == "" and (conversion_file.size or 0) == 0:
@@ -330,6 +350,7 @@ async def e2e_task_upload(
             save_to_supabase=save_to_supabase,
             force_supabase=force_supabase,
             gsheet_url=gsheet_url,
+            task_drive_url=task_drive_url if not has_task_upload else None,
         )
     except Exception:
         task_staged_path.unlink(missing_ok=True)
@@ -371,6 +392,10 @@ async def get_job_status_route(
         resp["supabase_status"] = job["supabase_status"]
     if "supabase_counts" in job:
         resp["supabase_counts"] = job["supabase_counts"]
+    if "supabase_dates" in job:
+        resp["supabase_dates"] = job["supabase_dates"]
+    if "report_dates" in job:
+        resp["report_dates"] = job["report_dates"]
     return resp
 
 

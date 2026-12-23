@@ -31,6 +31,7 @@ from core.supabase_store import (  # noqa: E402
     SupabaseStore,
     _effective_leg,
     _is_delayed_category3,
+    _is_delayed_not_reached_category3,
     _to_clean_int,
     _to_clean_str,
     normalize_iso_date,
@@ -146,6 +147,8 @@ def _backfill_date_from_cat3(store: SupabaseStore, iso_date: str, dry_run: bool)
     delayed_by_src: Counter = Counter()
     for r in cat_rows:
         if not _is_delayed_category3(r.get("category_3")):
+            continue
+        if _is_delayed_not_reached_category3(r.get("category_3")):
             continue
         cnt = _to_clean_int(r.get("task_count")) or 0
         dex = (_to_clean_str(r.get("dexter")) or "").upper()

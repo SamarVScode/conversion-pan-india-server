@@ -144,7 +144,17 @@ def _is_delayed_category3(cat3: Any) -> bool:
     return bool(s) and s in _DELAYED_CATEGORY_KEYS
 
 
+_DELAYED_NOT_REACHED_CATEGORY_KEYS: Set[str] = {
+    "promise date crossed not reached dc",
+}
+
 _FORWARD_LEGS = {"FORWARD", "DELAYED_DELIVERY", "DELAYED DELIVERY"}
+
+
+def _is_delayed_not_reached_category3(cat3: Any) -> bool:
+    """Delayed tickets that never reached the DC are excluded from escalation counts."""
+    s = _normalize_cat3_str(cat3).casefold()
+    return bool(s) and s in _DELAYED_NOT_REACHED_CATEGORY_KEYS
 
 
 def _is_forward_leg(leg_val: Any) -> bool:
@@ -152,7 +162,13 @@ def _is_forward_leg(leg_val: Any) -> bool:
 
 
 def _effective_leg(leg_val: Any, cat3: Any = None) -> str:
-    """Normalize a raw row's leg to the counting bucket: DELAYED_DELIVERY counts as FORWARD."""
+    """Normalize a raw row's leg to the counting bucket.
+
+    DELAYED_DELIVERY counts as FORWARD, except the "Promise date crossed
+    Not Reached DC" category, which is excluded from counting entirely.
+    """
+    if _is_delayed_not_reached_category3(cat3):
+        return ""
     s = (_to_clean_str(leg_val) or "").upper()
     if s in ("DELAYED_DELIVERY", "DELAYED DELIVERY"):
         return "FORWARD"
@@ -174,6 +190,8 @@ def _resolve_category3_leg(cat3: Any) -> str:
     when the original delayed flag is needed for display.
     """
     s = _normalize_cat3_str(cat3).casefold()
+    if s in _DELAYED_NOT_REACHED_CATEGORY_KEYS:
+        return ""
     if s in _DELAYED_CATEGORY_KEYS:
         return "FORWARD"
     if s in _REVERSE_CATEGORY_KEYS:
@@ -1009,6 +1027,19 @@ class SupabaseStore:
         except Exception:
             return False
 
+    def _raw_supports_fwd_agent_cols(self) -> bool:
+        """Return True if live e2e_raw_data table has fwd_agent_name & fwd_agent_no columns."""
+        try:
+            r = self._request(
+                "GET",
+                "/rest/v1/e2e_raw_data",
+                params={"select": "fwd_agent_name,fwd_agent_no", "limit": "0"},
+                context="probe_raw_fwd_agent_cols",
+            )
+            return r.status_code == 200
+        except Exception:
+            return False
+
     def _supports_agent_tasks_table(self) -> bool:
         """Return True if live e2e_agent_tasks table exists in Supabase."""
         try:
@@ -1221,6 +1252,12 @@ class SupabaseStore:
         idx_dex = _find_col_idx(cmap, "Dexter", "dexter")
         idx_agent_name = _find_col_idx(cmap, "Agent_Name", "agent_name", "AgentName")
         idx_casper = _find_col_idx(cmap, "Casper_FHR_ID", "casper_fhr_id", "CasperFHRID")
+        idx_fwd_agent_name = _find_col_idx(
+            cmap, "Fwd_Agent_Name", "fwd_agent_name", "FWD_Agent name", "FwdAgentName"
+        )
+        idx_fwd_agent_no = _find_col_idx(
+            cmap, "Fwd_Agent_No", "fwd_agent_no", "FWD_Agent no", "FwdAgentNo"
+        )
 
         include_agent_cols = (
             (idx_agent_name is not None or idx_casper is not None)
@@ -1229,6 +1266,16 @@ class SupabaseStore:
         if (idx_agent_name is not None or idx_casper is not None) and not include_agent_cols:
             log.warning(
                 "e2e_raw_data in Supabase does not yet have agent_name/casper_fhr_id columns; "
+                "run supabase_schema.sql ALTER TABLE migration to persist them."
+            )
+        include_fwd_agent_cols = include_agent_cols and (
+            idx_fwd_agent_name is not None or idx_fwd_agent_no is not None
+        ) and self._raw_supports_fwd_agent_cols()
+        if include_agent_cols and not include_fwd_agent_cols and (
+            idx_fwd_agent_name is not None or idx_fwd_agent_no is not None
+        ):
+            log.warning(
+                "e2e_raw_data in Supabase does not yet have fwd_agent_name/fwd_agent_no columns; "
                 "run supabase_schema.sql ALTER TABLE migration to persist them."
             )
 
@@ -1291,6 +1338,17 @@ class SupabaseStore:
                     fhr_v = _to_clean_str(_row_val(row, idx_casper)) if idx_casper is not None else ""
                     rec["agent_name"] = ag_v
                     rec["casper_fhr_id"] = fhr_v
+                    if include_fwd_agent_cols:
+                        rec["fwd_agent_name"] = (
+                            _to_clean_str(_row_val(row, idx_fwd_agent_name))
+                            if idx_fwd_agent_name is not None
+                            else None
+                        )
+                        rec["fwd_agent_no"] = (
+                            _to_clean_str(_row_val(row, idx_fwd_agent_no))
+                            if idx_fwd_agent_no is not None
+                            else None
+                        )
                     self._accumulate_agent_task_row(
                         agent_agg, iso_date, leg_v, ag_v, fhr_v, src_dc, dex_v, cat3_v
                     )
@@ -2025,11 +2083,12 @@ class SupabaseStore:
                 if (_to_clean_str(r.get("leg_flag")) or "").upper() != "DELAYED_DELIVERY"
                 and not _is_delayed_category3(r.get("category_3"))
             ]
-        if leg_filter_up == "REVERSE":
+        if leg_filter_up in ("FORWARD", "REVERSE"):
+            want_leg = leg_filter_up
             rows = [
                 r
                 for r in rows
-                if (_to_clean_str(r.get("leg_flag")) or "").upper() == "REVERSE"
+                if _effective_leg(r.get("leg_flag"), r.get("category_3")) == want_leg
             ]
 
         if cat3_allowed_cf is not None:
@@ -2950,6 +3009,8 @@ class SupabaseStore:
             if not norm_cat:
                 continue
             canon_cat = cat3_canon.get(norm_cat.casefold(), norm_cat)
+            if _is_delayed_not_reached_category3(canon_cat):
+                continue
             leg = _resolve_category3_leg(canon_cat)
             prepared.append(
                 {
@@ -3471,8 +3532,11 @@ class SupabaseStore:
             for r in rows:
                 for src_col, out_key in col_map:
                     val = _to_clean_str(r.get(src_col))
-                    if val:
-                        sets[out_key].add(val)
+                    if not val:
+                        continue
+                    if out_key == "categories" and _is_delayed_not_reached_category3(val):
+                        continue
+                    sets[out_key].add(val)
 
         _collect(
             dexter_rows,
@@ -4919,6 +4983,9 @@ class SupabaseStore:
         filtered = self._filter_rows_by_cf(
             enriched, clean_filters, ("al", "cl", "category_3")
         )
+        filtered = [
+            r for r in filtered if not _is_delayed_not_reached_category3(r.get("category_3"))
+        ]
         leg_vals = self._parse_filter_values_cf(
             clean_filters.get("leg_flag") or clean_filters.get("leg")
         )
@@ -5276,7 +5343,7 @@ class SupabaseStore:
             if isinstance(cc, dict):
                 for ck, cv in cc.items():
                     nc = _normalize_cat3_str(ck)
-                    if nc:
+                    if nc and not _is_delayed_not_reached_category3(nc):
                         all_cats_iter.append((nc, _to_clean_int(cv) or 1))
         cat3_canon = _build_case_canonical_map(all_cats_iter)
 
@@ -5390,7 +5457,7 @@ class SupabaseStore:
             for raw_ck, raw_cv in raw_cats.items():
                 nc = _normalize_cat3_str(raw_ck)
                 cnt = _to_clean_int(raw_cv) or 0
-                if not nc or cnt <= 0:
+                if not nc or cnt <= 0 or _is_delayed_not_reached_category3(nc):
                     continue
                 canon_c = cat3_canon.get(nc.casefold(), nc)
                 c_leg = _resolve_category3_leg(canon_c)
@@ -5839,7 +5906,7 @@ class SupabaseStore:
                 for ck, cv in cc.items():
                     nc = _normalize_cat3_str(ck)
                     cnt = _to_clean_int(cv) or 0
-                    if nc and cnt > 0:
+                    if nc and cnt > 0 and not _is_delayed_not_reached_category3(nc):
                         cat_counter[nc] += cnt
                         db["cat3_tasks"] += cnt
 

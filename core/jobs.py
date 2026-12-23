@@ -29,7 +29,6 @@ from core.logger import (
     log_job_message,
 )
 from core.supabase_store import SupabaseStore, clear_shared_analytics_cache
-from core.tracker_snapshots import TrackerSnapshotStore, has_regional_tracker_tabs
 from generators import (
     generate_conversion_report,
     extract_report_date_from_agent_view,
@@ -299,32 +298,33 @@ def background_report_job(job_id: str, file_id: str, output_path: Path) -> None:
         except Exception as tab_err:
             log.warning(f"Could not inspect output tabs: {tab_err}")
 
-        if tmp_input and tmp_input.exists():
+        if report_date:
             try:
-                snap_iso = SupabaseStore.normalize_iso_date(report_date)
-                snap_store = TrackerSnapshotStore()
-                if snap_store.is_configured() and snap_iso and has_regional_tracker_tabs(tmp_input):
-                    snap_res = snap_store.extract_and_upload_from_workbook(tmp_input, snap_iso)
-                    if snap_res:
+                conv_iso = SupabaseStore.normalize_iso_date(report_date)
+                conv_store = SupabaseStore()
+                if conv_iso and conv_store.is_configured():
+                    from generators.e2e_task_generator import _load_conversion_views, _resolve_prefix
+                    conv_prefix = _resolve_prefix(job.get("sub_type") or "sameday")
+                    dc_df, agent_df, dexter_df = _load_conversion_views(output_path, conv_prefix)
+                    conv_counts: Dict[str, int] = {}
+                    for tbl_key, tbl_df in (
+                        ("dc_view", dc_df),
+                        ("agent_view", agent_df),
+                        ("dexter_view", dexter_df),
+                    ):
+                        if tbl_df is not None:
+                            conv_counts[tbl_key] = conv_store.persist_table(tbl_key, tbl_df, conv_iso)
+                    if conv_counts:
+                        job["supabase_counts"] = conv_counts
+                        clear_shared_analytics_cache()
                         log_job_message(
                             job_id,
-                            f"Tracker snapshot {snap_iso}.tsv.gz: {snap_res.get('rows_written', 0)} rows ({snap_res.get('size_mb', 0)} MB, uploaded={snap_res.get('uploaded')}).",
+                            f"Conversion views persisted to Supabase ({conv_iso}): {conv_counts}",
                         )
-                        try:
-                            store = SupabaseStore()
-                            if store.is_configured():
-                                bf = store.backfill_raw_agents(
-                                    snap_store,
-                                    days=7,
-                                    snapshot_dates=[snap_iso],
-                                    mark_older_na=False,
-                                )
-                                log_job_message(job_id, f"Backfilled e2e_raw_data from {snap_iso}: {bf}")
-                        except Exception as bf_err:
-                            log.warning(f"Late backfill from {snap_iso} warning: {bf_err}")
-            except Exception as snap_err:
-                log.warning(f"Tracker snapshot extraction warning (non-fatal): {snap_err}")
+            except Exception as conv_sb_err:
+                log.warning(f"Conversion Supabase persist warning for {report_date}: {conv_sb_err}")
 
+        if tmp_input and tmp_input.exists():
             try:
                 tmp_input.unlink()
                 log_job_message(job_id, f"Disk Reclaimed: Temporary raw input file deleted ({tmp_input.name})")
@@ -690,6 +690,7 @@ def background_e2e_task_job(
     save_to_supabase: bool = True,
     force_supabase: bool = False,
     gsheet_url: Optional[str] = None,
+    task_drive_url: Optional[str] = None,
 ) -> None:
     log_job_message(job_id, f"Waiting for execution lock (Max concurrent: {MAX_CONCURRENT_JOBS})...")
     acquired = conversion_semaphore.acquire(timeout=600)
@@ -762,6 +763,28 @@ def background_e2e_task_job(
         effective_sub = sub_type or "d-1"
         task_path = Path(task_staged_path)
 
+        if task_drive_url and str(task_drive_url).strip() and not task_path.exists():
+            raw_task_url = str(task_drive_url).strip()
+            task_fid = extract_file_id(raw_task_url)
+            task_download_url = (
+                raw_task_url
+                if raw_task_url.startswith("http")
+                else f"https://drive.google.com/uc?export=download&id={task_fid}"
+            )
+            if access_token and "access_token=" not in task_download_url:
+                sep = "&" if "?" in task_download_url else "?"
+                task_download_url = f"{task_download_url}{sep}access_token={access_token}"
+            job["progress"] = "Downloading EI raw data..."
+            _set_job(job_id, job)
+            t_dl = time.time()
+            print_job_step(job_id, 1, f"Downloading EI raw data (ID: {task_fid})...")
+            download_from_url(task_download_url, task_path, job_id=job_id)
+            print_job_step(
+                job_id,
+                1,
+                f"EI raw data downloaded ({task_path.stat().st_size / 1024 / 1024:.2f} MB in {time.time() - t_dl:.2f}s)",
+            )
+
         report_date: Optional[str] = None
         try:
             report_date = extract_e2e_task_report_date(task_path)
@@ -785,103 +808,99 @@ def background_e2e_task_job(
         dc_view_fallback = None
         dexter_view_fallback = None
         supabase_counts: Dict[str, int] = {}
+        supabase_counts_by_date: Dict[str, Dict[str, int]] = {}
+        supabase_skipped_dates: List[str] = []
+        seen_dates: List[str] = []
+        date_allowed_cache: Dict[str, bool] = {}
         supabase_errors: List[str] = []
         should_persist_supabase = False
 
         if store.is_configured() and save_to_supabase:
-            already_ingested = False
-            if not force_supabase and report_date_iso:
-                try:
-                    already_ingested = store.is_date_ingested(report_date_iso)
-                except Exception as dup_err:
-                    log.warning(f"Supabase duplicate check failed for {report_date_iso}: {dup_err}")
-
-            if not force_supabase and report_date_iso and already_ingested:
-                job["supabase_status"] = "skipped_duplicate"
-                log_job_message(
-                    job_id,
-                    f"Supabase sync skipped: report_date {report_date_iso} already ingested (force_supabase=False).",
-                )
-            elif not report_date_iso:
-                job["supabase_status"] = "skipped_no_date"
-                log_job_message(job_id, "Supabase sync skipped: could not determine report_date.")
-            else:
-                should_persist_supabase = True
-                try:
-                    hier_rows = store.query_rows("dc_hierarchy", limit=5000)
-                    if hier_rows:
-                        dc_hierarchy_fallback = {
-                            str(r["source_dc"]).strip(): (
-                                str(r.get("region") or ""),
-                                str(r.get("city") or ""),
-                            )
-                            for r in hier_rows
-                            if r.get("source_dc")
-                        }
-                except Exception as hier_err:
-                    log.warning(f"Could not load dc_hierarchy fallback from Supabase: {hier_err}")
-
-                if conv_path is None and report_date_iso:
-                    try:
-                        import pandas as pd
-                        dc_rows = store.query_rows(
-                            "d1_dc_view", start_date=report_date_iso, end_date=report_date_iso, limit=5000
+            should_persist_supabase = True
+            try:
+                hier_rows = store.query_rows("dc_hierarchy", limit=5000)
+                if hier_rows:
+                    dc_hierarchy_fallback = {
+                        str(r["source_dc"]).strip(): (
+                            str(r.get("region") or ""),
+                            str(r.get("city") or ""),
                         )
-                        if dc_rows:
-                            dc_view_fallback = pd.DataFrame(dc_rows)
-                        dex_rows = store.query_rows(
-                            "d1_dexter_view", start_date=report_date_iso, end_date=report_date_iso, limit=5000
-                        )
-                        if dex_rows:
-                            dexter_view_fallback = pd.DataFrame(dex_rows)
-                    except Exception as fb_err:
-                        log.warning(f"Could not load cached DC/Dexter views for {report_date_iso}: {fb_err}")
+                        for r in hier_rows
+                        if r.get("source_dc")
+                    }
+            except Exception as hier_err:
+                log.warning(f"Could not load dc_hierarchy fallback from Supabase: {hier_err}")
 
-                def _sink(table_key: str, df: Any) -> None:
+            if conv_path is None and report_date_iso:
+                try:
+                    import pandas as pd
+                    dc_rows = store.query_rows(
+                        "d1_dc_view", start_date=report_date_iso, end_date=report_date_iso, limit=5000
+                    )
+                    if dc_rows:
+                        dc_view_fallback = pd.DataFrame(dc_rows)
+                    dex_rows = store.query_rows(
+                        "d1_dexter_view", start_date=report_date_iso, end_date=report_date_iso, limit=5000
+                    )
+                    if dex_rows:
+                        dexter_view_fallback = pd.DataFrame(dex_rows)
+                except Exception as fb_err:
+                    log.warning(f"Could not load cached DC/Dexter views for {report_date_iso}: {fb_err}")
+
+            def _date_allowed(iso_date: str) -> bool:
+                if iso_date in date_allowed_cache:
+                    return date_allowed_cache[iso_date]
+                allowed = True
+                if not force_supabase:
                     try:
-                        supabase_counts[table_key] = store.persist_table(table_key, df, report_date_iso)
-                    except Exception as sink_err:
-                        log.warning(f"Supabase persist_table failed for '{table_key}': {sink_err}")
-                        supabase_errors.append(f"{table_key}: {sink_err}")
+                        allowed = not store.is_date_ingested(iso_date)
+                    except Exception as dup_err:
+                        log.warning(f"Supabase duplicate check failed for {iso_date}: {dup_err}")
+                date_allowed_cache[iso_date] = allowed
+                if not allowed:
+                    supabase_skipped_dates.append(iso_date)
+                return allowed
 
-                table_sink = _sink
+            def _sink(table_key: str, df: Any, report_date_iso_arg: Optional[str] = None) -> None:
+                iso = SupabaseStore.normalize_iso_date(report_date_iso_arg) or report_date_iso
+                if not iso:
+                    return
+                if iso not in seen_dates:
+                    seen_dates.append(iso)
+                if not _date_allowed(iso):
+                    return
+                try:
+                    count = store.persist_table(table_key, df, iso)
+                    supabase_counts[table_key] = supabase_counts.get(table_key, 0) + count
+                    bucket = supabase_counts_by_date.setdefault(iso, {})
+                    bucket[table_key] = bucket.get(table_key, 0) + count
+                except Exception as sink_err:
+                    log.warning(f"Supabase persist_table failed for '{table_key}' ({iso}): {sink_err}")
+                    supabase_errors.append(f"{table_key}: {sink_err}")
+
+            table_sink = _sink
         else:
             job["supabase_status"] = "disabled" if not save_to_supabase else "not_configured"
 
-        snap_store = TrackerSnapshotStore()
-        captured_snap_iso: Optional[str] = None
-        if should_persist_supabase and snap_store.is_configured() and conv_path is not None and conv_path.exists() and has_regional_tracker_tabs(conv_path):
+        def _dexter_view_resolver(iso_date: str):
+            if not should_persist_supabase or not iso_date:
+                return None
             try:
-                conv_snap_date = report_date_iso
-                try:
-                    conv_snap_date = SupabaseStore.normalize_iso_date(
-                        extract_report_date_from_agent_view(conv_path)
-                    ) or report_date_iso
-                except Exception:
-                    pass
-                if conv_snap_date:
-                    snap_res = snap_store.extract_and_upload_from_workbook(conv_path, conv_snap_date)
-                    if snap_res and (snap_res.get("rows_written") or 0) > 0:
-                        captured_snap_iso = conv_snap_date
-                        log_job_message(
-                            job_id,
-                            f"Tracker snapshot {conv_snap_date}.tsv.gz: {snap_res['rows_written']} rows ({snap_res.get('size_mb', 0)} MB, uploaded={snap_res.get('uploaded')}).",
-                        )
-            except Exception as snap_err:
-                log.warning(f"Tracker snapshot extraction warning (non-fatal): {snap_err}")
-
-        def _agent_lookup_cb(tracking_ids: List[str]) -> Dict[str, Tuple[str, str]]:
-            if not tracking_ids:
-                return {}
-            return snap_store.match_tracking_ids(tracking_ids)
-
-        agent_cb = _agent_lookup_cb if snap_store.is_configured() else None
+                import pandas as pd
+                dex_rows = store.query_rows(
+                    "d1_dexter_view", start_date=iso_date, end_date=iso_date, limit=5000
+                )
+                return pd.DataFrame(dex_rows) if dex_rows else None
+            except Exception as res_err:
+                log.warning(f"Could not load d1_dexter_view for {iso_date}: {res_err}")
+                return None
 
         job["progress"] = "Generating E2E Task Report..."
         _set_job(job_id, job)
 
         t_gen = time.time()
         print_job_step(job_id, 2, "Executing E2E Task report generator...")
+        report_meta: Dict[str, Any] = {}
         generate_e2e_task_report(
             task_path,
             output_path,
@@ -891,33 +910,43 @@ def background_e2e_task_job(
             dc_hierarchy_fallback=dc_hierarchy_fallback,
             dc_view_fallback=dc_view_fallback,
             dexter_view_fallback=dexter_view_fallback,
-            agent_lookup_fn=agent_cb,
+            dexter_view_resolver=_dexter_view_resolver if should_persist_supabase else None,
+            report_meta=report_meta,
         )
+        if report_meta.get("report_date"):
+            report_date = report_meta["report_date"]
+        if report_meta.get("dates_iso"):
+            job["report_dates"] = report_meta["dates_iso"]
 
-        if should_persist_supabase and report_date_iso and not supabase_errors and captured_snap_iso:
-            try:
-                bf = store.backfill_raw_agents(
-                    snap_store,
-                    days=7,
-                    snapshot_dates=[captured_snap_iso],
-                    mark_older_na=False,
-                )
-                log_job_message(job_id, f"Backfilled recent e2e_raw_data from {captured_snap_iso}: {bf}")
-            except Exception as bf_err:
-                log.warning(f"Incremental agent backfill warning: {bf_err}")
-
-        if should_persist_supabase and report_date_iso:
+        if should_persist_supabase:
             if supabase_errors:
                 job["supabase_status"] = "error"
                 job["supabase_counts"] = supabase_counts
                 log_job_message(job_id, f"Supabase sync encountered errors: {'; '.join(supabase_errors)}")
+            elif not seen_dates:
+                job["supabase_status"] = "skipped_no_date"
+                job["supabase_dates"] = []
+                log_job_message(job_id, "Supabase sync skipped: could not determine report_date.")
+            elif not supabase_counts_by_date and supabase_skipped_dates:
+                job["supabase_status"] = "skipped_duplicate"
+                job["supabase_dates"] = sorted(seen_dates)
+                log_job_message(
+                    job_id,
+                    f"Supabase sync skipped: report_date(s) {', '.join(sorted(supabase_skipped_dates))} already ingested (force_supabase=False).",
+                )
             else:
                 try:
-                    store.record_ingest_run(report_date_iso, supabase_counts, gsheet_url=gsheet_url)
-                    try:
-                        store.prune_expired_data(report_date_iso)
-                    except Exception as prune_err:
-                        log.warning(f"Supabase retention prune failed for {report_date_iso}: {prune_err}")
+                    persisted_dates = sorted(supabase_counts_by_date.keys())
+                    for iso_date in persisted_dates:
+                        store.record_ingest_run(
+                            iso_date, supabase_counts_by_date[iso_date], gsheet_url=gsheet_url
+                        )
+                    anchor_date = persisted_dates[-1] if persisted_dates else report_date_iso
+                    if anchor_date:
+                        try:
+                            store.prune_expired_data(anchor_date)
+                        except Exception as prune_err:
+                            log.warning(f"Supabase retention prune failed for {anchor_date}: {prune_err}")
                     if supabase_counts.get("agent_view", 0) > 0:
                         try:
                             cache_res = store.refresh_l4d_agent_cache(days=15)
@@ -926,11 +955,15 @@ def background_e2e_task_job(
                                 f"Refreshed l4d_agent_cache ({cache_res.get('total_agents', 0)} agents).",
                             )
                         except Exception as cache_err:
-                            log.warning(f"l4d_agent_cache refresh failed for {report_date_iso}: {cache_err}")
+                            log.warning(f"l4d_agent_cache refresh failed for {anchor_date}: {cache_err}")
                     job["supabase_status"] = "saved"
                     job["supabase_counts"] = supabase_counts
+                    job["supabase_dates"] = persisted_dates
                     clear_shared_analytics_cache()
-                    log_job_message(job_id, f"Supabase sync saved ({report_date_iso}): {supabase_counts}")
+                    log_job_message(
+                        job_id,
+                        f"Supabase sync saved ({', '.join(persisted_dates)}): {supabase_counts}",
+                    )
                 except Exception as rec_err:
                     log.warning(f"Supabase record_ingest_run failed for {report_date_iso}: {rec_err}")
                     job["supabase_status"] = "error"
@@ -1005,6 +1038,7 @@ def create_e2e_task_job(
     save_to_supabase: bool = True,
     force_supabase: bool = False,
     gsheet_url: Optional[str] = None,
+    task_drive_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     evict_old_jobs()
     ensure_queue_capacity()
@@ -1076,6 +1110,7 @@ def create_e2e_task_job(
             save_to_supabase,
             force_supabase,
             gsheet_url,
+            task_drive_url,
         ),
         daemon=True,
     )
