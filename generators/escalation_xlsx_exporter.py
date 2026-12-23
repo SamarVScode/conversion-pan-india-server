@@ -291,7 +291,7 @@ def _fetch_raw_tickets_split(
     filters: Dict[str, Any],
     max_rows: int = MAX_RAW_TICKETS,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
-    """Fetch raw tickets (including DELAYED_DELIVERY) and split cleanly into non-delayed vs delayed."""
+    """Fetch raw tickets and split into non-delayed vs DELAYED_DELIVERY (both included; delayed counts as Forward)."""
     raw_filters: Dict[str, Any] = {}
     for k in ("region", "city", "al", "cl", "source_dc", "dexter", "category_3", "leg_flag", "status_status", "cts_cohort"):
         if filters.get(k):
@@ -368,25 +368,30 @@ def _build_ticket_summary_sheet(
     r_del = r_idx + 7
     r_raw = r_idx + 8
 
-    fwd_val: Any = f'=COUNTIF(Tickets_NonDelayed!$E$2:$E${nd_last},"FORWARD")' if has_tickets else fwd_fallback
+    delayed_count_formula = f"COUNTA(Tickets_Delayed_Excluded!$B$2:$B${dl_last})" if delayed else "0"
+    fwd_val: Any = (
+        f'=COUNTIF(Tickets_NonDelayed!$E$2:$E${nd_last},"FORWARD")+{delayed_count_formula}'
+        if has_tickets
+        else fwd_fallback
+    )
     rev_val: Any = f'=COUNTIF(Tickets_NonDelayed!$E$2:$E${nd_last},"REVERSE")' if has_tickets else rev_fallback
-    del_val: Any = f"=COUNTA(Tickets_Delayed_Excluded!$B$2:$B${dl_last})" if delayed else 0
+    del_val: Any = f"={delayed_count_formula}"
     tot_status: Any = (
-        f'=IF(B{r_tot}=COUNTA(Tickets_NonDelayed!$B$2:$B${nd_last}),"MATCH","CHECK")'
+        f'=IF(B{r_tot}=COUNTA(Tickets_NonDelayed!$B$2:$B${nd_last})+{delayed_count_formula},"MATCH","CHECK")'
         if has_tickets
         else "SUMMARY"
     )
 
     kpi_defs = [
         (r_ofd, "OFD (Denominator)", int(ofd), "Self OFD volume", "", "#,##0", None),
-        (r_fwd, "Forward Tasks (Non-Delayed)", fwd_val, "Tickets_NonDelayed COUNTIF" if has_tickets else "Server summary", "", "#,##0", None),
-        (r_fei, "Fwd EI (/1k)", f"=IF(B{r_ofd}>0,(B{r_fwd}/B{r_ofd})*1000,0)", "(Fwd / OFD) × 1000 · Limit ≤ 2.49", f'=IF(B{r_fei}>2.49,"HIGH (> 2.49)","OK (≤ 2.49)")', "0.00", "fwd"),
+        (r_fwd, "Forward Tasks (incl. Delayed Delivery)", fwd_val, "FORWARD + DELAYED_DELIVERY" if has_tickets else "Server summary", "", "#,##0", None),
+        (r_fei, "Fwd EI (/1k)", f"=IF(B{r_ofd}>0,(B{r_fwd}/B{r_ofd})*1000,0)", "(Fwd incl. Delayed / OFD) × 1000 · Limit ≤ 2.49", f'=IF(B{r_fei}>2.49,"HIGH (> 2.49)","OK (≤ 2.49)")', "0.00", "fwd"),
         (r_ofp, "OFP (Denominator)", int(ofp), "Self OFP volume", "", "#,##0", None),
-        (r_rev, "Reverse Tasks (Non-Delayed)", rev_val, "Tickets_NonDelayed COUNTIF" if has_tickets else "Server summary", "", "#,##0", None),
+        (r_rev, "Reverse Tasks", rev_val, "Tickets_NonDelayed COUNTIF" if has_tickets else "Server summary", "", "#,##0", None),
         (r_rei, "Rev EI (/1k)", f"=IF(B{r_ofp}>0,(B{r_rev}/B{r_ofp})*1000,0)", "(Rev / OFP) × 1000 · Limit ≤ 6.10", f'=IF(B{r_rei}>6.1,"HIGH (> 6.1)","OK (≤ 6.1)")', "0.00", "rev"),
-        (r_tot, "Total Non-Delayed Tasks", f"=B{r_fwd}+B{r_rev}", "Forward + Reverse", tot_status, "#,##0", "match"),
-        (r_del, "Excluded DELAYED_DELIVERY Rows", del_val, "Tickets_Delayed_Excluded tab", "EXCLUDED", "#,##0", "excl"),
-        (r_raw, "Total Raw Rows (Incl. Delayed)", f"=B{r_tot}+B{r_del}", "Non-Delayed + Delayed Delivery", "", "#,##0", None),
+        (r_tot, "Total Tasks", f"=B{r_fwd}+B{r_rev}", "Forward (incl. Delayed) + Reverse", tot_status, "#,##0", "match"),
+        (r_del, "DELAYED_DELIVERY Rows (Included in Forward)", del_val, "Tickets_Delayed_Excluded tab", "INCLUDED", "#,##0", "excl"),
+        (r_raw, "Total Raw Rows", f"=B{r_tot}", "Forward (incl. Delayed) + Reverse", "", "#,##0", None),
     ]
     for ri, label, val, note, st, num_fmt, badge in kpi_defs:
         c1 = ws.cell(row=ri, column=1, value=label)
@@ -421,7 +426,7 @@ def _build_ticket_summary_sheet(
 
     # Section 2: Category 3 Breakdown
     cat_sec = r_raw + 2
-    _section_banner(ws, cat_sec, "2. Category 3 Breakdown (Non-Delayed)", 5, 1)
+    _section_banner(ws, cat_sec, "2. Category 3 Breakdown (DELAYED_DELIVERY counts as FORWARD)", 5, 1)
     for ci, h in enumerate(("Category 3", "Leg", "API Count", "Sheet COUNTIF" if has_tickets else "Count", "Share %"), start=1):
         ws.cell(row=cat_sec + 1, column=ci, value=h)
     _style_header_row(ws, cat_sec + 1, 5)
@@ -433,10 +438,17 @@ def _build_ticket_summary_sheet(
         c_name = ws.cell(row=ri, column=1, value=cat.get("category_3"))
         c_leg = ws.cell(row=ri, column=2, value=cat.get("leg"))
         c_api = ws.cell(row=ri, column=3, value=int(cat.get("task_count") or 0))
+        delayed_cat_formula = (
+            f"+COUNTIF(Tickets_Delayed_Excluded!$F$2:$F${dl_last},A{ri})" if delayed else ""
+        )
         c_cnt = ws.cell(
             row=ri,
             column=4,
-            value=f"=COUNTIF(Tickets_NonDelayed!$F$2:$F${nd_last},A{ri})" if has_tickets else int(cat.get("task_count") or 0),
+            value=(
+                f"=COUNTIF(Tickets_NonDelayed!$F$2:$F${nd_last},A{ri}){delayed_cat_formula}"
+                if has_tickets
+                else int(cat.get("task_count") or 0)
+            ),
         )
         c_shr = ws.cell(row=ri, column=5, value=f"=IF($D${cat_tot_r}>0,D{ri}/$D${cat_tot_r},0)")
         c_name.font = _F_REG
@@ -450,7 +462,7 @@ def _build_ticket_summary_sheet(
                 ws.cell(row=ri, column=col).fill = _FILL_ALT
 
     if cat3_rows:
-        ws.cell(row=cat_tot_r, column=1, value="Total Non-Delayed")
+        ws.cell(row=cat_tot_r, column=1, value="Total Tasks")
         ws.cell(row=cat_tot_r, column=2, value="FWD + REV").alignment = _ALIGN_CENTER
         ws.cell(row=cat_tot_r, column=3, value=f"=SUM(C{cat_start}:C{cat_tot_r-1})").number_format = "#,##0"
         ws.cell(row=cat_tot_r, column=4, value=f"=SUM(D{cat_start}:D{cat_tot_r-1})").number_format = "#,##0"
@@ -660,7 +672,7 @@ def _add_cat3_sheet(wb: Workbook, title: str, cats: Sequence[Dict[str, Any]], ba
     ]
     _write_generic_table_sheet(
         wb, title, headers, rows,
-        banner_title="All Category 3 Breakdown (Excl. Delayed Delivery)",
+        banner_title="All Category 3 Breakdown (Delayed Delivery counts as FORWARD)",
         banner_sub=banner_sub,
         total_row=["", f"Total ({len(cats)} categories)", "FWD + REV", "", sum(int(c.get("task_count") or 0) for c in cats), 1.0 if cats else 0.0, ""],
     )
@@ -823,7 +835,7 @@ def _add_matrix_sheet(wb: Workbook, title: str, mat: Dict[str, Any]) -> None:
     _write_generic_table_sheet(
         wb, title, headers, rows,
         banner_title=f"Cross-Pivot Matrix ({dim_label} × Category 3)",
-        banner_sub="Strictly excludes DELAYED_DELIVERY",
+        banner_sub="DELAYED_DELIVERY counts toward FORWARD",
         total_row=tot_row,
     )
 
@@ -928,7 +940,7 @@ def build_escalation_xlsx(
     filename = f"Escalation_{v}_{scope_tag}_{range_tag}.xlsx"
 
     wb = Workbook()
-    sub_base = f"Range: {s_iso or 'All'} to {e_iso or 'All'} · Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · Weighted EI /1k · Delayed Delivery excluded from KPIs"
+    sub_base = f"Range: {s_iso or 'All'} to {e_iso or 'All'} · Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · Weighted EI /1k · Delayed Delivery counted in Forward"
     min_v = max(0, int(min_vol or 0))
 
     if v == "hub_detail":
@@ -963,8 +975,8 @@ def build_escalation_xlsx(
             delayed,
             reconciliation_rows=[
                 ("escalation-hub-detail", int(hsum.get("total_tasks") or 0), int(hsum.get("total_forward_task") or 0), int(hsum.get("total_reverse_task") or 0), int(hsum.get("total_cat3_tasks") or 0)),
-                ("raw-search (non-delayed)", len(non_delayed), sum(1 for r in non_delayed if str(r.get("leg_flag") or "").upper() == "FORWARD"), sum(1 for r in non_delayed if str(r.get("leg_flag") or "").upper() == "REVERSE"), len(non_delayed)),
-                ("raw-search (delayed excluded)", len(delayed), "", "", ""),
+                ("raw-search (FORWARD + DELAYED in forward)", len(non_delayed) + len(delayed), sum(1 for r in non_delayed if str(r.get("leg_flag") or "").upper() == "FORWARD") + len(delayed), sum(1 for r in non_delayed if str(r.get("leg_flag") or "").upper() == "REVERSE"), len(non_delayed) + len(delayed)),
+                ("raw-search (delayed rows)", len(delayed), len(delayed), "", ""),
             ],
         )
         hub_daily = hub_data.get("daily_trend") or []

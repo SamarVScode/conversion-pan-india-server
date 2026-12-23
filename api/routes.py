@@ -638,7 +638,7 @@ async def search_e2e_raw_data(
     status_status: Optional[str] = Query(None),
     casper_fhr_id: Optional[str] = Query(None),
     agent_name: Optional[str] = Query(None),
-    exclude_delayed: bool = Query(True),
+    exclude_delayed: bool = Query(False),
     limit: int = Query(200, ge=1, le=5000),
     offset: int = Query(0, ge=0),
     x_api_key: Optional[str] = Depends(verify_api_key),
@@ -837,6 +837,51 @@ async def get_e2e_escalation_hub_detail(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/e2e-task/source-dc-detail")
+async def get_e2e_source_dc_detail(
+    source_dc: str = Query(...),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    raw_limit: int = Query(150, ge=1, le=1000),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    try:
+        return await _run_supabase_async(
+            store.get_source_dc_detail,
+            source_dc=source_dc,
+            start_date=start_date,
+            end_date=end_date,
+            raw_limit=raw_limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/e2e-task/top-agents")
+async def get_e2e_top_agents(
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    limit: int = Query(10, ge=1, le=100),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    try:
+        rows = await _run_supabase_async(
+            store._build_top_agents,
+            start_date=start_date,
+            end_date=end_date,
+            dexter=dexter,
+            source_dc=source_dc,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"success": True, "count": len(rows), "rows": rows}
 
 
 @router.get("/e2e-task/escalation-trend")

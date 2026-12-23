@@ -1175,6 +1175,7 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
     assert sum_all["by_category_3"][0] == {
         "category_3": "FWD_Alpha",
         "leg": "FORWARD",
+        "is_delayed": False,
         "task_count": 4,
         "share_pct": 80.0,
         "dexter_count": 3,
@@ -1610,8 +1611,8 @@ def test_escalation_intelligence_canonicalization_exclusion_trends_matrix_and_hu
     assert _resolve_category3_leg("Picked Up Not Delivered To WH") == "REVERSE"
     assert _resolve_category3_leg("delayed more than 3 business days") == "REVERSE"
     assert _resolve_category3_leg("Disputing Pick Up Attempt-RFR") == "REVERSE"
-    assert _resolve_category3_leg("Promise Date Crossed Reached DC") == "DELAYED_DELIVERY"
-    assert _resolve_category3_leg("DELAYED_DELIVERY") == "DELAYED_DELIVERY"
+    assert _resolve_category3_leg("Promise Date Crossed Reached DC") == "FORWARD"
+    assert _resolve_category3_leg("DELAYED_DELIVERY") == "FORWARD"
     assert _resolve_category3_leg("Prepaid Order/Tips/OCTRAI/Change not Ret") == "FORWARD"
 
     dc_mapping_data = [
@@ -1692,26 +1693,31 @@ def test_escalation_intelligence_canonicalization_exclusion_trends_matrix_and_hu
     assert flt["als"] == ["Abdul Kuthush"]
     assert flt["cls"] == ["CL_North", "CL_South"]
     assert flt["categories"] == [
+        "Delayed Delivery",
         "Disputing Pick Up Attempt",
         "Picked Up Not Delivered To WH",
         "Prepaid Order/Tips/OCTRAI/Change not Ret",
+        "Promise Date Crossed Reached DC",
     ]
 
-    # 3. Summary: weighted weekly/monthly trends, by_cl, by_al, top_category_3, cat3 exclusion
+    # 3. Summary: weighted weekly/monthly trends, by_cl, by_al, top_category_3, delayed in cat3/forward
     res = store.get_escalation_summary(start_date="2026-12-07", end_date="2026-12-14")
     assert res["success"] is True
-    assert res["summary"]["total_cat3_tasks"] == 17  # 3 + 1 + 2 + 6 + 5 (excludes 99 + 50 delayed)
+    assert res["summary"]["total_cat3_tasks"] == 166  # 17 + 99 + 50 delayed
 
-    assert len(res["by_category_3"]) == 3
+    assert len(res["by_category_3"]) == 5
     assert res["by_category_3"][0] == {
-        "category_3": "Prepaid Order/Tips/OCTRAI/Change not Ret",
+        "category_3": "Promise Date Crossed Reached DC",
         "leg": "FORWARD",
-        "task_count": 10,
-        "share_pct": 58.82,
-        "dexter_count": 2,
+        "is_delayed": True,
+        "task_count": 99,
+        "share_pct": 59.64,
+        "dexter_count": 1,
     }
     assert {c["category_3"]: c["leg"] for c in res["by_category_3"]} == {
         "Prepaid Order/Tips/OCTRAI/Change not Ret": "FORWARD",
+        "Delayed Delivery": "FORWARD",
+        "Promise Date Crossed Reached DC": "FORWARD",
         "Picked Up Not Delivered To WH": "REVERSE",
         "Disputing Pick Up Attempt": "REVERSE",
     }
@@ -1741,20 +1747,20 @@ def test_escalation_intelligence_canonicalization_exclusion_trends_matrix_and_hu
     assert res["by_al"][0]["al"] == "Abdul Kuthush"
     assert res["by_al"][0]["regions"] == ["North", "South"]
     assert res["by_al"][0]["dexter_count"] == 3
-    assert res["by_al"][0]["top_category_3"] == "Prepaid Order/Tips/OCTRAI/Change not Ret"
-    assert res["by_al"][0]["top_category_count"] == 10
+    assert res["by_al"][0]["top_category_3"] == "Promise Date Crossed Reached DC"
+    assert res["by_al"][0]["top_category_count"] == 99
 
     cl_map = {r["cl"]: r for r in res["by_cl"]}
     assert cl_map["CL_North"]["al_count"] == 1
-    assert cl_map["CL_North"]["top_category_3"] == "Prepaid Order/Tips/OCTRAI/Change not Ret"
+    assert cl_map["CL_North"]["top_category_3"] == "Promise Date Crossed Reached DC"
     assert cl_map["CL_South"]["top_category_3"] == "Picked Up Not Delivered To WH"
 
     dc_map = {r["source_dc"]: r for r in res["by_source_dc"]}
     assert dc_map["GUR"]["dexter_count"] == 2
-    assert dc_map["GUR"]["top_category_3"] == "Prepaid Order/Tips/OCTRAI/Change not Ret"
+    assert dc_map["GUR"]["top_category_3"] == "Promise Date Crossed Reached DC"
     assert len(res["region_daily_trend"]) == 3
     assert len(res["cat3_daily_trend"]) == 2
-    assert "Promise Date Crossed Reached DC" not in str(res["cat3_daily_trend"])
+    assert "Promise Date Crossed Reached DC" in str(res["cat3_daily_trend"])
 
     # 4. Case-insensitive AL & Category 3 + leg filtering
     res_rev = store.get_escalation_summary(
@@ -1780,9 +1786,9 @@ def test_escalation_intelligence_canonicalization_exclusion_trends_matrix_and_hu
         dimension="al", start_date="2026-12-07", end_date="2026-12-14"
     )
     assert mat_al["success"] is True
-    assert mat_al["grand_total"] == 17
+    assert mat_al["grand_total"] == 166
     assert mat_al["rows"][0]["entity"] == "Abdul Kuthush"
-    assert "Promise Date Crossed Reached DC" not in mat_al["columns"]
+    assert "Promise Date Crossed Reached DC" in mat_al["columns"]
 
     hub = store.get_escalation_hub_detail(
         "GRM-BDS", start_date="2026-12-07", end_date="2026-12-14", raw_limit=50
@@ -1791,14 +1797,14 @@ def test_escalation_intelligence_canonicalization_exclusion_trends_matrix_and_hu
     assert hub["hub"]["al"] == "Abdul Kuthush"
     assert hub["hub"]["cl"] == "CL_North"
     assert hub["summary"]["total_ofd"] == 3600
-    assert hub["summary"]["total_cat3_tasks"] == 11
-    assert hub["raw_count"] == 1
-    assert hub["raw_rows"][0]["final_tracking_no"] == "TRK-101"
-    assert dict(raw_calls[-1])["leg_flag"] == "neq.DELAYED_DELIVERY"
+    assert hub["summary"]["total_cat3_tasks"] == 160
+    assert hub["raw_count"] == 2
+    assert {r["final_tracking_no"] for r in hub["raw_rows"]} == {"TRK-101", "TRK-102"}
+    assert "leg_flag" not in dict(raw_calls[-1])
     assert dict(raw_calls[-1])["order"] == "report_date.desc,id.desc"
     assert dict(raw_calls[-1])["limit"] == "50"
 
-    # 6. Raw search with al/cl, cts_cohort, exclude_delayed
+    # 6. Raw search with al/cl, cts_cohort (delayed rows included by default)
     raw_excl = store.query_raw_search(
         start_date="2026-12-14",
         end_date="2026-12-14",
@@ -1844,7 +1850,7 @@ def test_escalation_intelligence_canonicalization_exclusion_trends_matrix_and_hu
         headers=headers,
     )
     assert r_hub.status_code == 200
-    assert r_hub.json()["raw_count"] == 1
+    assert r_hub.json()["raw_count"] == 2
     assert client.get("/e2e-task/escalation-hub-detail", headers=headers).status_code == 422
     assert client.get("/e2e-task/escalation-hub-detail?dexter=%20", headers=headers).status_code == 400
 
@@ -1982,8 +1988,8 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
 
     # 1. get_e2e_filters includes statuses & cts_cohorts from non-delayed rows (excludes DelayedOnlyStatus/Deboard)
     flt = store.get_e2e_filters(start_date="2026-12-07", end_date="2026-12-14")
-    assert flt["statuses"] == ["Closed", "Confirmation Pending", "Open", "Re-opened"]
-    assert flt["cts_cohorts"] == ["Fair", "High Friction", "Low Friction", "Trusted"]
+    assert flt["statuses"] == ["Closed", "Confirmation Pending", "DelayedOnlyStatus", "Open", "Re-opened"]
+    assert flt["cts_cohorts"] == ["Deboard", "Fair", "High Friction", "Low Friction", "Trusted"]
     raw_sel = dict(raw_requests[-1][0])["select"]
     assert raw_sel == "status_status,cts_cohort,leg_flag"
     assert dict(raw_requests[-1][0])["limit"] == "1000"  # first page of 2000 limit (<1000 returned)
@@ -2000,12 +2006,13 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     assert trend["summary"]["total_forward_task"] == 10
     assert trend["summary"]["fwd_task_per_1k"] == 2.5
     assert trend["summary"]["total_reverse_task"] == 5
-    assert trend["summary"]["total_cat3_tasks"] == 7
+    assert trend["summary"]["total_cat3_tasks"] == 106
     assert len(trend["daily_trend"]) == 2
     assert len(trend["weekly_trend"]) == 2
     assert len(trend["monthly_trend"]) == 1
     assert trend["monthly_trend"][0]["fwd_task_per_1k"] == 2.5
     assert [c["category_3"] for c in trend["by_category_3"]] == [
+        "Promise Date Crossed Reached DC",
         "Prepaid Order/Tips/OCTRAI/Change not Ret",
         "Disputing Pick Up Attempt",
     ]
@@ -2048,9 +2055,9 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
         limit=1,
         offset=0,
     )
-    assert tot_q == 2
+    assert tot_q == 3
     assert len(rows_q) == 1
-    assert rows_q[0]["final_tracking_no"] == "TRK-A2"  # 3200.5 > 1500.0
+    assert rows_q[0]["final_tracking_no"] == "TRK-DEL"  # delayed row included, 99999 > 3200.5
     assert raw_requests[-1][1] == {"Prefer": "count=exact"}
     assert dict(raw_requests[-1][0])["order"] == "item_mrp_value.desc.nullslast,report_date.desc"
     assert ("or", "(final_tracking_no.ilike.*gurgaon*,fwd_tracking_no.ilike.*gurgaon*,rev_tracking_no.ilike.*gurgaon*,category_3.ilike.*gurgaon*,dexter.ilike.*gurgaon*,source_dc.ilike.*gurgaon*,city.ilike.*gurgaon*,agent_name.ilike.*gurgaon*,casper_fhr_id.ilike.*gurgaon*)") in raw_requests[-1][0]
@@ -2062,7 +2069,7 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
         sort_by="item_mrp_value",
         limit=10,
     )
-    assert [r["final_tracking_no"] for r in rows_mrp] == ["TRK-A2", "TRK-A1", "TRK-B4", "TRK-A3"]
+    assert [r["final_tracking_no"] for r in rows_mrp] == ["TRK-DEL", "TRK-A2", "TRK-A1", "TRK-B4", "TRK-A3"]
 
     # AL filter path computes exact total_count = len(all_filtered)
     rows_al, tot_al = store.query_raw_search_with_count(
@@ -2073,22 +2080,22 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
         limit=1,
         offset=1,
     )
-    assert tot_al == 3
-    assert [r["final_tracking_no"] for r in rows_al] == ["TRK-A1"]
+    assert tot_al == 4
+    assert [r["final_tracking_no"] for r in rows_al] == ["TRK-A2"]
 
     # 4. get_escalation_backlog
     backlog = store.get_escalation_backlog(start_date="2026-12-13", end_date="2026-12-14")
     assert backlog["success"] is True
-    assert backlog["total_rows"] == 4
-    assert backlog["total_open"] == 3  # Open + Re-opened + Confirmation Pending
+    assert backlog["total_rows"] == 5
+    assert backlog["total_open"] == 4  # Open + Re-opened + Confirmation Pending + DelayedOnlyStatus
     assert backlog["total_reopened"] == 1
     assert backlog["total_closed"] == 1
-    assert backlog["open_pct"] == 75.0
-    assert backlog["total_mrp_at_risk"] == pytest.approx(4700.5)  # 1500.0 + 3200.5 + 0.0 (excludes Closed 900 & Delayed 99999)
-    assert len(backlog["by_status"]) == 4
-    assert len(backlog["by_cohort"]) == 4
+    assert backlog["open_pct"] == 80.0
+    assert backlog["total_mrp_at_risk"] == pytest.approx(104699.5)  # 1500.0 + 3200.5 + 0.0 + 99999 (Closed 900 excluded)
+    assert len(backlog["by_status"]) == 5
+    assert len(backlog["by_cohort"]) == 5
     assert backlog["by_al_backlog"][0]["al"] == "AL_North"
-    assert backlog["by_al_backlog"][0]["open_count"] == 3
+    assert backlog["by_al_backlog"][0]["open_count"] == 4
     assert backlog["by_source_dc_backlog"][0]["source_dc"] == "GUR"
     assert backlog["by_category_3_backlog"][0]["category_3"] == "Prepaid Order/Tips/OCTRAI/Change not Ret"
 
@@ -2122,16 +2129,16 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     )
     assert r_raw.status_code == 200
     assert r_raw.json()["count"] == 1
-    assert r_raw.json()["total_count"] == 2
-    assert r_raw.json()["rows"][0]["final_tracking_no"] == "TRK-A2"
+    assert r_raw.json()["total_count"] == 3
+    assert r_raw.json()["rows"][0]["final_tracking_no"] == "TRK-DEL"
 
     r_backlog = client.get(
         "/e2e-task/escalation-backlog?start_date=2026-12-13&end_date=2026-12-14",
         headers=headers,
     )
     assert r_backlog.status_code == 200
-    assert r_backlog.json()["total_open"] == 3
-    assert r_backlog.json()["total_mrp_at_risk"] == pytest.approx(4700.5)
+    assert r_backlog.json()["total_open"] == 4
+    assert r_backlog.json()["total_mrp_at_risk"] == pytest.approx(104699.5)
 
 
 def test_ttl_cache_hit_invalidation_and_singleton_store(monkeypatch):

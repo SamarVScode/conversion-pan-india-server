@@ -168,7 +168,7 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
         agent_lookup_fn=_lookup,
     )
 
-    assert "TRK_DELAYED" not in queried_ids
+    assert "TRK_DELAYED" in queried_ids
 
     wb = openpyxl.load_workbook(out_path)
     ws_raw = wb["raw_data"]
@@ -178,12 +178,12 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
     assert ws_raw.cell(2, hdrs.index("Casper_FHR_ID") + 1).value == "778899"
     assert ws_raw.cell(3, hdrs.index("Agent_Name") + 1).value == "NA"
     assert ws_raw.cell(3, hdrs.index("Casper_FHR_ID") + 1).value == "NA"
-    assert ws_raw.cell(4, hdrs.index("Agent_Name") + 1).value == "NA"
-    assert ws_raw.cell(4, hdrs.index("Casper_FHR_ID") + 1).value == "NA"
+    assert ws_raw.cell(4, hdrs.index("Agent_Name") + 1).value == "Should Not Match"
+    assert ws_raw.cell(4, hdrs.index("Casper_FHR_ID") + 1).value == "333"
     wb.close()
 
-    assert list(sunk["raw_data"]["Agent_Name"]) == ["Aman Singh", "NA", "NA"]
-    assert list(sunk["raw_data"]["Casper_FHR_ID"]) == ["778899", "NA", "NA"]
+    assert list(sunk["raw_data"]["Agent_Name"]) == ["Aman Singh", "NA", "Should Not Match"]
+    assert list(sunk["raw_data"]["Casper_FHR_ID"]) == ["778899", "NA", "333"]
 
 
 def test_backfill_raw_agents_last_7_days_and_marks_older_na(monkeypatch):
@@ -234,12 +234,12 @@ def test_backfill_raw_agents_last_7_days_and_marks_older_na(monkeypatch):
     assert res["anchor_date"] == "2026-12-20"
     assert res["cutoff_date"] == "2026-12-14"
     assert res["older_marked_na"] == 1
-    assert res["matched_rows"] == 1
-    assert res["updated_rows"] == 2
+    assert res["matched_rows"] == 2
+    assert res["updated_rows"] == 3
     assert any(j == {"agent_name": "Karan", "casper_fhr_id": "4242"} for _, j in patches)
     assert any(j == {"agent_name": "NA", "casper_fhr_id": "NA"} for _, j in patches)
     assert any(
-        any(k == "leg_flag" and v == "not.in.(FORWARD,REVERSE)" for k, v in (p or []))
+        any(k == "leg_flag" and v == "not.in.(FORWARD,REVERSE,DELAYED_DELIVERY)" for k, v in (p or []))
         and j == {"agent_name": "NA", "casper_fhr_id": "NA"}
         for p, j in patches
     )
@@ -257,7 +257,7 @@ def test_agent_tasks_rollup_excludes_na_and_delayed_and_uses_10d_snapshot_retent
         {"leg_flag": "REVERSE", "agent_name": "Aman", "casper_fhr_id": "101", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Disputing pick up attempt"},
         # Same agent under a second DC gets its own row
         {"leg_flag": "REVERSE", "agent_name": "Aman", "casper_fhr_id": "101", "source_dc": "GUR", "dexter": "GUR-SNC", "category_3": "Picked up not delivered to WH"},
-        # DELAYED_DELIVERY and NA rows must be excluded from e2e_agent_tasks
+        # DELAYED_DELIVERY counts as forward in e2e_agent_tasks
         {"leg_flag": "DELAYED_DELIVERY", "agent_name": "Aman", "casper_fhr_id": "101", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Promise date crossed Reached DC"},
         {"leg_flag": "FORWARD", "agent_name": "NA", "casper_fhr_id": "NA", "source_dc": "GUR", "dexter": "GRM-BDS", "category_3": "Disputing delivery attempt"},
     ]
@@ -277,12 +277,13 @@ def test_agent_tasks_rollup_excludes_na_and_delayed_and_uses_10d_snapshot_retent
 
     assert len(agg) == 2
     bds = agg[("101", "Aman", "GUR", "GRM-BDS")]
-    assert bds["forward_task"] == 2
+    assert bds["forward_task"] == 3
     assert bds["reverse_task"] == 1
-    assert bds["total_task"] == 3
+    assert bds["total_task"] == 4
     assert bds["cat3_counts"] == {
         "Disputing delivery attempt": 2,
         "Disputing pick up attempt": 1,
+        "Promise date crossed Reached DC": 1,
     }
     snc = agg[("101", "Aman", "GUR", "GUR-SNC")]
     assert snc["forward_task"] == 0
@@ -321,7 +322,7 @@ def test_agent_tasks_rollup_excludes_na_and_delayed_and_uses_10d_snapshot_retent
     assert len(deleted_dates) == 1
     assert len(posted) == 2
     assert posted[0]["agent_name"] == "Aman"
-    assert posted[0]["total_task"] == 3
+    assert posted[0]["total_task"] == 4
 
 
 def test_get_agent_analytics_hierarchy_daily_weekly_and_cat3(monkeypatch):

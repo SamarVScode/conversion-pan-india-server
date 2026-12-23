@@ -255,6 +255,16 @@ def _is_delayed_task_row(cat_val: Any, leg_val: Any) -> bool:
     return bool(cat_norm) and cat_norm in _DELAYED_CAT3_CLEAN_KEYS
 
 
+def _effective_leg(cat_val: Any, leg_val: Any) -> str:
+    """Normalize a raw row to the counting leg: DELAYED_DELIVERY counts as FORWARD."""
+    if _is_delayed_task_row(cat_val, leg_val):
+        return "FORWARD"
+    leg_str = _clean_str(leg_val).upper()
+    if leg_str in ("FORWARD", "REVERSE"):
+        return leg_str
+    return ""
+
+
 def _find_task_per_1k_sheet(file_path: Path) -> str:
     sheet_names = get_sheet_names(file_path)
     for name in sheet_names:
@@ -618,13 +628,11 @@ def build_dexter_task_per_1k(
             dex_str = _clean_str(dex_v)
             if not dex_str:
                 continue
-            if _is_delayed_task_row(cat_v, leg_v):
-                continue
             dex_key = dex_str.upper()
-            leg_str = _clean_str(leg_v).upper()
-            if leg_str == "FORWARD":
+            eff_leg = _effective_leg(cat_v, leg_v)
+            if eff_leg == "FORWARD":
                 fwd_counts[dex_key] += 1
-            elif leg_str == "REVERSE":
+            elif eff_leg == "REVERSE":
                 rev_counts[dex_key] += 1
 
     all_dexters = set(raw_display.keys()) | set(dexter_info.keys())
@@ -768,12 +776,10 @@ def build_source_dc_task_per_1k(
             if src_key not in raw_display:
                 raw_display[src_key] = dc_info[src_key]["display"] if src_key in dc_info else src_str
 
-            if _is_delayed_task_row(cat_v, leg_v):
-                continue
-            leg_str = _clean_str(leg_v).upper()
-            if leg_str == "FORWARD":
+            eff_leg = _effective_leg(cat_v, leg_v)
+            if eff_leg == "FORWARD":
                 fwd_counts[src_key] += 1
-            elif leg_str == "REVERSE":
+            elif eff_leg == "REVERSE":
                 rev_counts[src_key] += 1
 
     all_dcs = set(raw_display.keys()) | set(dc_info.keys())
@@ -1050,8 +1056,8 @@ def _load_conversion_views(
 
 
 def _is_matchable_leg(val: Any) -> bool:
-    """Only match FORWARD and REVERSE legs; ignore DELAYED_DELIVERY and any other value."""
-    return str(val or "").strip().upper() in ("FORWARD", "REVERSE")
+    """Match Forward, Reverse, and Delayed Delivery legs for agent attribution."""
+    return str(val or "").strip().upper() in ("FORWARD", "REVERSE", "DELAYED_DELIVERY", "DELAYED DELIVERY")
 
 
 def enrich_raw_with_agent_lookup(
