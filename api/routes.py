@@ -25,6 +25,7 @@ from core.supabase_store import (
     clear_shared_analytics_cache,
     get_supabase_store,
 )
+from core.xlsx_queue import get_xlsx_queue
 from generators.escalation_xlsx_exporter import build_escalation_xlsx
 from generators.l4d_dashboard_engine import (
     build_mapping_index,
@@ -1027,9 +1028,81 @@ async def export_e2e_escalation_xlsx(
             "dc": dc,
         }
     )
+    def _run_build_locked():
+        with get_xlsx_queue().execution_lock:
+            return build_escalation_xlsx(
+                store,
+                view=view,
+                start_date=start_date,
+                end_date=end_date,
+                filters=clean_filters,
+                dimension=dimension,
+                min_vol=min_vol,
+                matrix_dimension=matrix_dimension,
+            )
+
     try:
-        xlsx_bytes, filename = await _run_supabase_async(
-            build_escalation_xlsx,
+        xlsx_bytes, filename = await _run_supabase_async(_run_build_locked)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/e2e-task/export-xlsx/queue")
+async def get_e2e_xlsx_queue_status(x_api_key: Optional[str] = Depends(verify_api_key)):
+    """Current active/queued XLSX export counts."""
+    return get_xlsx_queue().snapshot()
+
+
+@router.post("/e2e-task/export-xlsx/enqueue")
+async def enqueue_e2e_escalation_xlsx(
+    view: str = Query("overview"),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    city: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    data_status: Optional[str] = Query(None),
+    category_3: Optional[str] = Query(None),
+    leg: Optional[str] = Query(None),
+    status_status: Optional[str] = Query(None),
+    casper_fhr_id: Optional[str] = Query(None),
+    agent_name: Optional[str] = Query(None),
+    dc: Optional[str] = Query(None),
+    dimension: str = Query("dexter"),
+    matrix_dimension: str = Query("region"),
+    min_vol: int = Query(0, ge=0),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    """Queue an XLSX export in FIFO order (1 worker) and return live queue position."""
+    store = _get_configured_supabase_store()
+    clean_filters = _clean_route_filters(
+        {
+            "region": region,
+            "city": city,
+            "al": al,
+            "cl": cl,
+            "source_dc": source_dc,
+            "dexter": dexter,
+            "data_status": data_status,
+            "category_3": category_3,
+            "leg": leg,
+            "status_status": status_status,
+            "casper_fhr_id": casper_fhr_id,
+            "agent_name": agent_name,
+            "dc": dc,
+        }
+    )
+
+    def _job():
+        return build_escalation_xlsx(
             store,
             view=view,
             start_date=start_date,
@@ -1039,12 +1112,33 @@ async def export_e2e_escalation_xlsx(
             min_vol=min_vol,
             matrix_dimension=matrix_dimension,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+
+    return get_xlsx_queue().enqueue(_job)
+
+
+@router.get("/e2e-task/export-xlsx/status/{job_id}")
+async def get_e2e_xlsx_job_status(job_id: str, x_api_key: Optional[str] = Depends(verify_api_key)):
+    """Poll live status and queue position of a queued XLSX export job."""
+    st = get_xlsx_queue().get_status(job_id)
+    if st is None:
+        raise HTTPException(status_code=404, detail="Export job not found or expired")
+    return st
+
+
+@router.get("/e2e-task/export-xlsx/download/{job_id}")
+async def download_e2e_xlsx_job_result(job_id: str, x_api_key: Optional[str] = Depends(verify_api_key)):
+    """Download the generated `.xlsx` bytes for a finished queued export job."""
+    status, payload, filename, error = get_xlsx_queue().get_result(job_id)
+    if status == "missing":
+        raise HTTPException(status_code=404, detail=error or "Export job not found or expired")
+    if status == "error":
+        raise HTTPException(status_code=500, detail=error or "Export failed")
+    if status != "done" or payload is None:
+        raise HTTPException(status_code=202, detail=f"Export still {status}")
     return Response(
-        content=xlsx_bytes,
+        content=payload,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="{filename or "Escalation_Export.xlsx"}"'},
     )
 
 
