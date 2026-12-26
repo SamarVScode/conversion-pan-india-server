@@ -42,6 +42,13 @@ def _patch_store(monkeypatch):
         {"id": 3, "report_date": "2026-12-18", "final_tracking_no": "MYS3", "fwd_tracking_no": "MYS3", "rev_tracking_no": "", "agent_name": "Amit", "casper_fhr_id": "1002", "leg_flag": "DELAYED_DELIVERY", "category_3": "Promise date crossed Not Reached DC", "status_status": "Open", "source_dc": "GUR", "dexter": "GRM-UBL", "region": "North", "city": "Gurgaon"},
     ]
 
+    agent_rows = [
+        {"id": 1, "report_date": "2026-12-18", "casper_fhr_id": "1001", "agent_name": "Rahul Kumar", "source_dc": "GUR", "dc": "GRM-UBL", "forward_task": 2, "reverse_task": 1, "total_task": 3, "cat3_counts": {"Incorrectly Marked Delivered": 2, "Disputing pick up attempt": 1}},
+    ]
+    d1_agent_rows = [
+        {"id": 1, "report_date": "2026-12-18", "casper_fhr_id": "1001", "agent_name": "Rahul Kumar", "source_dc": "GUR", "dc": "GRM-UBL", "ofd": 40, "ofp": 12},
+    ]
+
     def fake_request(self, method, url, params=None, json=None, headers=None, timeout=None):
         if method == "GET" and url.endswith("/rest/v1/dc_mapping"):
             return _FakeResp(200, list(dc_mapping))
@@ -49,6 +56,10 @@ def _patch_store(monkeypatch):
             return _FakeResp(200, list(dexter_rows))
         if method == "GET" and url.endswith("/rest/v1/e2e_dexter_category_3"):
             return _FakeResp(200, list(cat3_rows))
+        if method == "GET" and url.endswith("/rest/v1/e2e_agent_tasks"):
+            return _FakeResp(200, list(agent_rows))
+        if method == "GET" and url.endswith("/rest/v1/d1_agent_view"):
+            return _FakeResp(200, list(d1_agent_rows))
         if method == "GET" and url.endswith("/rest/v1/e2e_raw_data"):
             resp_headers = {}
             if headers and "count=exact" in headers.get("Prefer", ""):
@@ -81,18 +92,29 @@ def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
     assert r_hub.content[:4] == b"PK\x03\x04"
     assert "GRM-UBL" in r_hub.headers.get("Content-Disposition", "")
     wb = load_workbook(io.BytesIO(r_hub.content), data_only=False)
-    assert wb.sheetnames == ["Summary", "Daily_Trend", "Weekly_Trend", "Tickets_NonDelayed", "Tickets_Delayed_Excluded"]
+    assert wb.sheetnames == ["Summary", "Daily_Trend", "Weekly_Trend", "Agent_Defaulters", "Tickets"]
+    assert "Tickets_Delayed_Excluded" not in wb.sheetnames
     assert wb["Daily_Trend"].max_row >= 5
     assert wb["Weekly_Trend"].max_row >= 5
-    assert wb["Tickets_NonDelayed"].max_row == 3  # header + 2 non-delayed rows
-    assert wb["Tickets_Delayed_Excluded"].max_row == 2  # header + 1 Not Reached DC delayed row (now included)
-    ticket_hdrs = [cell.value for cell in wb["Tickets_NonDelayed"][1]]
+    assert wb["Tickets"].max_row == 4  # header + all 3 rows (FORWARD + REVERSE + DELAYED_DELIVERY)
+    ticket_hdrs = [cell.value for cell in wb["Tickets"][1]]
     assert "Manager" not in ticket_hdrs
     assert "MRP (INR)" not in ticket_hdrs
     assert "Agent Name" in ticket_hdrs
     assert "Casper FHR ID" in ticket_hdrs
-    assert wb["Tickets_NonDelayed"].cell(2, ticket_hdrs.index("Agent Name") + 1).value == "Rahul Kumar"
-    assert wb["Tickets_NonDelayed"].cell(2, ticket_hdrs.index("Casper FHR ID") + 1).value == "1001"
+    agent_names_in_sheet = {wb["Tickets"].cell(r, ticket_hdrs.index("Agent Name") + 1).value for r in range(2, 5)}
+    assert {"Rahul Kumar", "Amit"}.issubset(agent_names_in_sheet)
+    casper_ids_in_sheet = {wb["Tickets"].cell(r, ticket_hdrs.index("Casper FHR ID") + 1).value for r in range(2, 5)}
+    assert {"1001", "1002"}.issubset(casper_ids_in_sheet)
+    ag_hdrs = next(
+        ([c.value for c in wb["Agent_Defaulters"][r]] for r in range(1, 6) if "Agent Name" in [c.value for c in wb["Agent_Defaulters"][r]]),
+        [],
+    )
+    assert "Source DC" in ag_hdrs
+    assert "Dexter" in ag_hdrs
+    assert "OFD" in ag_hdrs
+    assert "OFP" in ag_hdrs
+    assert "Top Category 3" in ag_hdrs
     ws = wb["Summary"]
     formulas = [
         ws.cell(r, c).value
@@ -101,14 +123,18 @@ def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
         if isinstance(ws.cell(r, c).value, str) and ws.cell(r, c).value.startswith("=")
     ]
     assert "CTS Cohort" not in ticket_hdrs
-    assert any("COUNTIF(Tickets_NonDelayed" in f for f in formulas)
+    assert any("COUNTIF(Tickets!" in f for f in formulas)
+    assert all("Excluded" not in f for f in formulas)
     assert all("#REF!" not in f for f in formulas)
 
-    # All other views build cleanly without error
+    # All other views build cleanly without error and NEVER contain Tickets_Delayed_Excluded
     expected_tabs = {
         "overview": "By_Hub_Dexter",
         "hierarchy": "By_CL",
         "al": "AL_Hubs",
+        "al_detail": "Agent_Defaulters",
+        "cl_detail": "Agent_Defaulters",
+        "source_dc_detail": "Agent_Defaulters",
         "source_dc": "Source_DC_Summary",
         "hubs": "Hub_Ledger",
         "weekly": "Weekly_Matrix",
@@ -117,7 +143,10 @@ def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
         "pivot": "Cross_Pivot_Matrix",
     }
     for v, must_tab in expected_tabs.items():
-        extra = "&al=Hargyan" if v == "al" else ("&source_dc=GUR" if v == "source_dc" else "")
+        extra = (
+            "&al=Hargyan" if v in ("al", "al_detail")
+            else ("&cl=Mohit%20Yadav" if v == "cl_detail" else ("&source_dc=GUR" if v in ("source_dc", "source_dc_detail") else ""))
+        )
         r = client.get(
             f"/e2e-task/export-xlsx?view={v}&start_date=2026-12-10&end_date=2026-12-18{extra}",
             headers=headers,
@@ -125,7 +154,15 @@ def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
         assert r.status_code == 200, f"view={v} failed: {r.text}"
         wbi = load_workbook(io.BytesIO(r.content), data_only=False)
         assert "Summary" in wbi.sheetnames
+        assert "Tickets_Delayed_Excluded" not in wbi.sheetnames, f"view={v} still has excluded tab!"
         assert must_tab in wbi.sheetnames, f"view={v} missing {must_tab}: {wbi.sheetnames}"
+        if v in ("al_detail", "cl_detail", "source_dc_detail"):
+            hdrs_i = next(
+                ([c.value for c in wbi["Agent_Defaulters"][r]] for r in range(1, 6) if "Agent Name" in [c.value for c in wbi["Agent_Defaulters"][r]]),
+                [],
+            )
+            for req_col in ("Agent Name", "Source DC", "Dexter", "OFD", "OFP", "Total Tasks", "Top Category 3"):
+                assert req_col in hdrs_i, f"view={v} Agent_Defaulters missing {req_col}: {hdrs_i}"
         if v == "cat3":
             # Verify Safety/Critical tagging
             cat_ws = wbi["All_Category_3"]

@@ -6,14 +6,14 @@ Generates Swiss Daylight styled, formula-backed `.xlsx` workbooks matching
 `GRM-UBL_2026-12-18_Verification.xlsx` for every Escalation BI view:
   - overview   : Summary + Trends + Region/CL/AL + Source DC + Hubs + Category 3 (+ Weekly_Hubs)
   - hierarchy  : Summary + By_Region + By_CL + By_AL + All_Hubs + Category_3
-  - al         : Summary (live formulas) + Source_DCs + AL_Hubs + Tickets_NonDelayed + Tickets_Delayed_Excluded
+  - al         : Summary (live formulas) + Source_DCs + AL_Hubs + Agent_Defaulters + Tickets
   - source_dc  : Summary + Source_DC_Summary + Child_Hubs + Daily_Trend (+ Tickets if single DC)
   - hubs       : Summary + Hub_Ledger + Data_Hygiene_Issues
   - weekly     : Summary + Weekly_Matrix + Chronic_Breachers
   - cat3       : Summary + All_Category_3 + Cat3_Daily_Trend + Cross_Pivot_Matrix
-  - audit      : Summary + Tickets_NonDelayed + Tickets_Delayed_Excluded + Backlog_Summary + Unmapped_Hubs
-  - hub_detail : Summary (live COUNTIF/COUNTIFS/SUMIF/EI/Reconciliation) + Tickets_NonDelayed + Tickets_Delayed_Excluded
-  - pivot      : Summary + Cross_Pivot_Matrix + Tickets_NonDelayed + Tickets_Delayed_Excluded
+  - audit      : Summary + Tickets + Backlog_Summary + Unmapped_Hubs
+  - hub_detail : Summary (live COUNTIF/COUNTIFS/SUMIF/EI/Reconciliation) + Agent_Defaulters + Tickets
+  - pivot      : Summary + Cross_Pivot_Matrix + Tickets
 """
 
 import io
@@ -347,9 +347,9 @@ def _build_ticket_summary_sheet(
         ws.cell(row=5, column=ci, value=h)
     _style_header_row(ws, 5, 4)
 
-    has_tickets = len(non_delayed) > 0
-    nd_last = max(2, len(non_delayed) + 1)
-    dl_last = max(2, len(delayed) + 1)
+    has_tickets = (len(non_delayed) + len(delayed)) > 0
+    all_tickets_count = len(non_delayed) + len(delayed)
+    tk_last = max(2, all_tickets_count + 1)
 
     r_idx = 6
     for label, val in meta_pairs:
@@ -375,16 +375,15 @@ def _build_ticket_summary_sheet(
     r_del = r_idx + 7
     r_raw = r_idx + 8
 
-    delayed_count_formula = f"COUNTA(Tickets_Delayed_Excluded!$B$2:$B${dl_last})" if delayed else "0"
     fwd_val: Any = (
-        f'=COUNTIF(Tickets_NonDelayed!$G$2:$G${nd_last},"FORWARD")+{delayed_count_formula}'
+        f'=COUNTIF(Tickets!$G$2:$G${tk_last},"FORWARD")+COUNTIF(Tickets!$G$2:$G${tk_last},"DELAYED_DELIVERY")'
         if has_tickets
         else fwd_fallback
     )
-    rev_val: Any = f'=COUNTIF(Tickets_NonDelayed!$G$2:$G${nd_last},"REVERSE")' if has_tickets else rev_fallback
-    del_val: Any = f"={delayed_count_formula}"
+    rev_val: Any = f'=COUNTIF(Tickets!$G$2:$G${tk_last},"REVERSE")' if has_tickets else rev_fallback
+    del_val: Any = f'=COUNTIF(Tickets!$G$2:$G${tk_last},"DELAYED_DELIVERY")' if has_tickets else 0
     tot_status: Any = (
-        f'=IF(B{r_tot}=COUNTA(Tickets_NonDelayed!$B$2:$B${nd_last})+{delayed_count_formula},"MATCH","CHECK")'
+        f'=IF(B{r_tot}=COUNTA(Tickets!$B$2:$B${tk_last}),"MATCH","CHECK")'
         if has_tickets
         else "SUMMARY"
     )
@@ -394,11 +393,11 @@ def _build_ticket_summary_sheet(
         (r_fwd, "Forward Tasks (incl. Delayed Delivery)", fwd_val, "FORWARD + DELAYED_DELIVERY" if has_tickets else "Server summary", "", "#,##0", None),
         (r_fei, "Fwd EI (/1k)", f"=IF(B{r_ofd}>0,(B{r_fwd}/B{r_ofd})*1000,0)", "(Fwd incl. Delayed / OFD) × 1000 · Limit ≤ 2.49", f'=IF(B{r_fei}>2.49,"HIGH (> 2.49)","OK (≤ 2.49)")', "0.00", "fwd"),
         (r_ofp, "OFP (Denominator)", int(ofp), "Self OFP volume", "", "#,##0", None),
-        (r_rev, "Reverse Tasks", rev_val, "Tickets_NonDelayed COUNTIF" if has_tickets else "Server summary", "", "#,##0", None),
+        (r_rev, "Reverse Tasks", rev_val, "Tickets COUNTIF" if has_tickets else "Server summary", "", "#,##0", None),
         (r_rei, "Rev EI (/1k)", f"=IF(B{r_ofp}>0,(B{r_rev}/B{r_ofp})*1000,0)", "(Rev / OFP) × 1000 · Limit ≤ 6.10", f'=IF(B{r_rei}>6.1,"HIGH (> 6.1)","OK (≤ 6.1)")', "0.00", "rev"),
         (r_tot, "Total Tasks", f"=B{r_fwd}+B{r_rev}", "Forward (incl. Delayed) + Reverse", tot_status, "#,##0", "match"),
-        (r_del, "DELAYED_DELIVERY Rows (Included in Forward)", del_val, "Tickets_Delayed_Excluded tab", "INCLUDED", "#,##0", "excl"),
-        (r_raw, "Total Raw Rows", f"=B{r_tot}", "Forward (incl. Delayed) + Reverse", "", "#,##0", None),
+        (r_del, "DELAYED_DELIVERY Rows (Included in Forward)", del_val, "Included in Tickets tab & Forward total", "INCLUDED", "#,##0", "excl"),
+        (r_raw, "Total Raw Rows", f"=B{r_tot}", "All tickets (Forward + Delayed + Reverse)", "", "#,##0", None),
     ]
     for ri, label, val, note, st, num_fmt, badge in kpi_defs:
         c1 = ws.cell(row=ri, column=1, value=label)
@@ -445,14 +444,11 @@ def _build_ticket_summary_sheet(
         c_name = ws.cell(row=ri, column=1, value=cat.get("category_3"))
         c_leg = ws.cell(row=ri, column=2, value=cat.get("leg"))
         c_api = ws.cell(row=ri, column=3, value=int(cat.get("task_count") or 0))
-        delayed_cat_formula = (
-            f"+COUNTIF(Tickets_Delayed_Excluded!$H$2:$H${dl_last},A{ri})" if delayed else ""
-        )
         c_cnt = ws.cell(
             row=ri,
             column=4,
             value=(
-                f"=COUNTIF(Tickets_NonDelayed!$H$2:$H${nd_last},A{ri}){delayed_cat_formula}"
+                f"=COUNTIF(Tickets!$H$2:$H${tk_last},A{ri})"
                 if has_tickets
                 else int(cat.get("task_count") or 0)
             ),
@@ -505,14 +501,15 @@ def _build_ticket_summary_sheet(
             ws.cell(row=5, column=ci, value=h)
         _style_header_row(ws, 5, 3, start_col=7)
 
-        st_counts = Counter((_to_clean_str(r.get("status_status")) or "Unknown") for r in non_delayed)
+        all_tix = list(non_delayed) + list(delayed)
+        st_counts = Counter((_to_clean_str(r.get("status_status")) or "Unknown") for r in all_tix)
         st_items = sorted(st_counts.items(), key=lambda kv: (-kv[1], kv[0]))
         st_start = 6
         st_tot = st_start + len(st_items)
         for i, (st_name, _) in enumerate(st_items):
             ri = st_start + i
             ws.cell(row=ri, column=7, value=st_name).font = _F_REG
-            ws.cell(row=ri, column=8, value=f"=COUNTIF(Tickets_NonDelayed!$I$2:$I${nd_last},G{ri})").number_format = "#,##0"
+            ws.cell(row=ri, column=8, value=f"=COUNTIF(Tickets!$I$2:$I${tk_last},G{ri})").number_format = "#,##0"
             ws.cell(row=ri, column=9, value=f"=IF($H${st_tot}>0,H{ri}/$H${st_tot},0)").number_format = "0.00%"
             for col in range(7, 10):
                 ws.cell(row=ri, column=col).border = _BORDER_ALL
@@ -875,6 +872,65 @@ def _add_weekly_matrix_sheet(wb: Workbook, title: str, wk_data: Dict[str, Any], 
     )
 
 
+def _write_agent_defaulters_sheet(
+    wb: Workbook,
+    agents: Sequence[Dict[str, Any]],
+    banner_title: str,
+    sheet_name: str = "Agent_Defaulters",
+) -> None:
+    """Write ranked Agent Defaulters sheet (highest task count first) with Source DC, Dexter, OFD/OFP, EI, and Top Cat 3."""
+    if not agents:
+        return
+    ranked = sorted(
+        agents,
+        key=lambda a: (-(int(a.get("total_task") or 0)), -(int(a.get("forward_task") or 0)), str(a.get("agent_name") or "")),
+    )
+    grand_total = sum(int(a.get("total_task") or 0) for a in ranked) or 1
+    _write_generic_table_sheet(
+        wb,
+        sheet_name,
+        [
+            ("#", 6, "#,##0"),
+            ("Agent Name", 24, ""),
+            ("Casper FHR ID", 15, ""),
+            ("Source DC", 13, ""),
+            ("Dexter", 14, ""),
+            ("OFD", 10, "#,##0"),
+            ("Fwd Tasks", 11, "#,##0"),
+            ("Fwd EI (/1k)", 12, "0.00"),
+            ("OFP", 10, "#,##0"),
+            ("Rev Tasks", 11, "#,##0"),
+            ("Rev EI (/1k)", 12, "0.00"),
+            ("Total Tasks", 12, "#,##0"),
+            ("Share %", 10, "0.00%"),
+            ("Top Category 3", 34, ""),
+            ("Top Cat 3 Count", 13, "#,##0"),
+        ],
+        [
+            [
+                idx + 1,
+                a.get("agent_name") or "",
+                a.get("casper_fhr_id") or "",
+                a.get("source_dc") or "",
+                a.get("dexter") or a.get("dc") or "",
+                int(a.get("ofd") or 0),
+                int(a.get("forward_task") or 0),
+                _ei_num(int(a.get("forward_task") or 0), int(a.get("ofd") or 0)),
+                int(a.get("ofp") or 0),
+                int(a.get("reverse_task") or 0),
+                _ei_num(int(a.get("reverse_task") or 0), int(a.get("ofp") or 0)),
+                int(a.get("total_task") or 0),
+                (float(a.get("share_pct")) / 100.0) if a.get("share_pct") is not None else (int(a.get("total_task") or 0) / grand_total),
+                a.get("top_category_3") or "",
+                int(a.get("top_category_count") or 0),
+            ]
+            for idx, a in enumerate(ranked)
+        ],
+        banner_title=banner_title,
+        ei_cols={8: FWD_THRESHOLD, 11: REV_THRESHOLD},
+    )
+
+
 def build_escalation_xlsx(
     store: SupabaseStore,
     view: str = "overview",
@@ -954,37 +1010,8 @@ def build_escalation_xlsx(
         hub_weekly = SupabaseStore._build_weekly_trend(list(hub_daily)) if hub_daily else []
         _add_daily_weekly_sheets(wb, hub_daily, hub_weekly, f"{dexter} · {sub_base}")
         hub_agents = hub_data.get("top_agents") or []
-        if hub_agents:
-            _write_generic_table_sheet(
-                wb,
-                "Agent_Defaulters",
-                [
-                    ("#", 6, "#,##0"),
-                    ("Agent Name", 24, ""),
-                    ("Casper FHR ID", 15, ""),
-                    ("Fwd Tasks", 11, "#,##0"),
-                    ("Rev Tasks", 11, "#,##0"),
-                    ("Total Tasks", 12, "#,##0"),
-                    ("Share %", 10, "0.00%"),
-                    ("Top Category 3", 34, ""),
-                ],
-                [
-                    [
-                        int(a.get("rank") or idx + 1),
-                        a.get("agent_name") or "",
-                        a.get("casper_fhr_id") or "",
-                        int(a.get("forward_task") or 0),
-                        int(a.get("reverse_task") or 0),
-                        int(a.get("total_task") or 0),
-                        float(a.get("share_pct") or 0) / 100.0,
-                        a.get("top_category_3") or "",
-                    ]
-                    for idx, a in enumerate(hub_agents)
-                ],
-                banner_title=f"{dexter} — Agent Defaulters",
-            )
-        _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
-        _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
+        _write_agent_defaulters_sheet(wb, hub_agents, f"{dexter} — Agent Defaulters")
+        _write_ticket_sheet(wb, "Tickets", list(non_delayed) + list(delayed), _FILL_HDR, cap_note)
 
     elif v == "source_dc_detail":
         source_dc = clean_filters.get("source_dc")
@@ -1024,39 +1051,8 @@ def build_escalation_xlsx(
         _add_daily_weekly_sheets(wb, sdc_daily, sdc_weekly, f"{source_dc} · {sub_base}")
         _add_hub_ledger_sheet(wb, "Child_Dexters", sdc_dexters, f"Strictly mapped children of {source_dc} per dc_mapping")
         sdc_agents = sdc_data.get("top_agents") or []
-        if sdc_agents:
-            _write_generic_table_sheet(
-                wb,
-                "Defaulting_Agents",
-                [
-                    ("#", 6, "#,##0"),
-                    ("Agent Name", 24, ""),
-                    ("Casper FHR ID", 15, ""),
-                    ("Dexter", 14, ""),
-                    ("Fwd Tasks", 11, "#,##0"),
-                    ("Rev Tasks", 11, "#,##0"),
-                    ("Total Tasks", 12, "#,##0"),
-                    ("Share %", 10, "0.00%"),
-                    ("Top Category 3", 34, ""),
-                ],
-                [
-                    [
-                        int(a.get("rank") or idx + 1),
-                        a.get("agent_name") or "",
-                        a.get("casper_fhr_id") or "",
-                        a.get("dexter") or "",
-                        int(a.get("forward_task") or 0),
-                        int(a.get("reverse_task") or 0),
-                        int(a.get("total_task") or 0),
-                        float(a.get("share_pct") or 0) / 100.0,
-                        a.get("top_category_3") or "",
-                    ]
-                    for idx, a in enumerate(sdc_agents)
-                ],
-                banner_title=f"{source_dc} — Defaulting Agents",
-            )
-        _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
-        _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
+        _write_agent_defaulters_sheet(wb, sdc_agents, f"{source_dc} — Agent Defaulters")
+        _write_ticket_sheet(wb, "Tickets", list(non_delayed) + list(delayed), _FILL_HDR, cap_note)
 
     elif v == "agent_detail":
         casper = clean_filters.get("casper_fhr_id") or ""
@@ -1100,8 +1096,7 @@ def build_escalation_xlsx(
         )
         _add_daily_weekly_sheets(wb, ag_det.get("daily_trend") or [], ag_det.get("weekly_trend") or [], f"{label} · {sub_base}")
         _add_cat3_sheet(wb, "Category_3", ag_det.get("by_category_3") or [], f"{label} · Category 3 Breakdown")
-        _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, None)
-        _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, None)
+        _write_ticket_sheet(wb, "Tickets", list(non_delayed) + list(delayed), _FILL_HDR, None)
 
     elif v == "weekly":
         wk_dim = dimension if dimension in ("dexter", "source_dc", "al", "cl") else "dexter"
@@ -1330,9 +1325,7 @@ def build_escalation_xlsx(
         if clean_filters.get("casper_fhr_id"):
             non_delayed, delayed, cap_t = _fetch_raw_tickets_split(store, start_date, end_date, {"casper_fhr_id": clean_filters["casper_fhr_id"]})
             cap_note = f"Capped at {MAX_RAW_TICKETS:,} raw rows." if cap_t else None
-            _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
-            if delayed:
-                _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
+            _write_ticket_sheet(wb, "Tickets", list(non_delayed) + list(delayed), _FILL_HDR, cap_note)
 
     else:
         sm = store.get_escalation_summary(start_date=start_date, end_date=end_date, filters=clean_filters)
@@ -1428,16 +1421,26 @@ def build_escalation_xlsx(
             _add_source_dc_sheet(wb, "Source_DCs", dcs, sub_base)
             hubs_tab = "AL_Hubs" if v in ("al", "al_detail") else "Hubs"
             _add_hub_ledger_sheet(wb, hubs_tab, hubs, sub_base)
-            _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
-            _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
+            try:
+                scoped_ag_filters = {k: clean_filters[k] for k in ("region", "cl", "al", "source_dc", "dexter") if k in clean_filters}
+                ag_res = store.get_agent_analytics(
+                    start_date=start_date,
+                    end_date=end_date,
+                    granularity="daily",
+                    filters=scoped_ag_filters or None,
+                    limit=5000,
+                )
+                _write_agent_defaulters_sheet(wb, ag_res.get("agents") or [], f"{scope_tag} — Agent Defaulters (Highest Task Count First)")
+            except Exception:
+                pass
+            _write_ticket_sheet(wb, "Tickets", list(non_delayed) + list(delayed), _FILL_HDR, cap_note)
 
         elif v == "source_dc":
             _add_daily_weekly_sheets(wb, sm.get("daily_trend") or [], sm.get("weekly_trend") or [], sub_base)
             _add_source_dc_sheet(wb, "Source_DC_Summary", dcs, sub_base)
             _add_hub_ledger_sheet(wb, "Child_Hubs", hubs, sub_base)
             if include_tickets:
-                _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
-                _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
+                _write_ticket_sheet(wb, "Tickets", list(non_delayed) + list(delayed), _FILL_HDR, cap_note)
 
         elif v == "hubs":
             _add_hub_ledger_sheet(wb, "Hub_Ledger", hubs, sub_base + (f" · Min Vol ≥ {min_v}" if min_v > 0 else ""))
@@ -1461,12 +1464,10 @@ def build_escalation_xlsx(
             mat_dim = matrix_dimension if matrix_dimension in ("region", "cl", "al", "source_dc", "dexter") else "region"
             mat = store.get_escalation_matrix(dimension=mat_dim, start_date=start_date, end_date=end_date, filters=clean_filters)
             _add_matrix_sheet(wb, "Cross_Pivot_Matrix", mat)
-            _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
-            _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
+            _write_ticket_sheet(wb, "Tickets", list(non_delayed) + list(delayed), _FILL_HDR, cap_note)
 
         elif v == "audit":
-            _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
-            _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
+            _write_ticket_sheet(wb, "Tickets", list(non_delayed) + list(delayed), _FILL_HDR, cap_note)
             bl = store.get_escalation_backlog(start_date=start_date, end_date=end_date, filters=clean_filters)
             bl_hdrs = [("Category 3", 38, ""), ("Leg", 12, "center"), ("Total", 10, "#,##0"), ("Open", 10, "#,##0"), ("Closed", 10, "#,##0"), ("Open %", 10, "0.00%")]
             bl_rows = [
