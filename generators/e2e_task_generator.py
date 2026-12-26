@@ -63,7 +63,6 @@ RAW_REQUIRED_COLUMNS: List[str] = [
     "AL",
     "CL",
     "cts_cohort",
-    "item_mrp_value",
     "Final_Tracking_No",
     "Dexter",
     "fwd_agent_no",
@@ -125,7 +124,6 @@ RAW_COLUMN_ALIASES: Dict[str, Tuple[str, ...]] = {
     "AL": ("AL", "al", "area_lead", "area lead", "area_leader", "arealead"),
     "CL": ("CL", "cl", "cluster_lead", "cluster lead", "cluster_leader", "clusterlead"),
     "cts_cohort": ("cts_cohort", "cts cohort", "ctscohort", "cohort", "age_cohort", "aging_cohort"),
-    "item_mrp_value": ("item_mrp_value", "item mrp value", "item_mrp", "mrp_value", "mrp", "item_value"),
     "Final_Tracking_No": ("Final_Tracking_No", "final tracking no", "final_tracking_no", "tracking_no", "tracking_id", "awb", "awb_no", "waybill"),
     "Dexter": ("Dexter", "dexter", "dexter_dc", "dexter dc", "dexter_hub", "dexter hub", "mini_dc", "mini dc", "minidc", "hub", "dc"),
     "fwd_agent_no": (

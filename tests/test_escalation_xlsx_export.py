@@ -88,6 +88,7 @@ def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
     assert wb["Tickets_Delayed_Excluded"].max_row == 1  # Not Reached DC delayed row excluded from counts/export
     ticket_hdrs = [cell.value for cell in wb["Tickets_NonDelayed"][1]]
     assert "Manager" not in ticket_hdrs
+    assert "MRP (INR)" not in ticket_hdrs
     assert "Agent Name" in ticket_hdrs
     assert "Casper FHR ID" in ticket_hdrs
     assert wb["Tickets_NonDelayed"].cell(2, ticket_hdrs.index("Agent Name") + 1).value == "Rahul Kumar"
@@ -101,7 +102,6 @@ def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
     ]
     assert any("COUNTIF(Tickets_NonDelayed" in f for f in formulas)
     assert any("COUNTIFS(Tickets_NonDelayed" in f for f in formulas)
-    assert any("SUMIF(Tickets_NonDelayed" in f for f in formulas)
     assert all("#REF!" not in f for f in formulas)
 
     # All other views build cleanly without error

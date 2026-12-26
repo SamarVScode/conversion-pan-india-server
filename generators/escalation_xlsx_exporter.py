@@ -102,7 +102,6 @@ _TICKET_COLS: List[Tuple[str, str, int]] = [
     ("Category 3", "category_3", 36),
     ("Status", "status_status", 14),
     ("CTS Cohort", "cts_cohort", 14),
-    ("MRP (INR)", "item_mrp_value", 13),
     ("Source DC", "source_dc", 12),
     ("Dexter", "dexter", 13),
     ("Region", "region", 11),
@@ -274,9 +273,7 @@ def _write_ticket_sheet(
             cell.border = _BORDER_ALL
             if is_alt:
                 cell.fill = _FILL_ALT
-            if key == "item_mrp_value" and isinstance(val, (int, float)):
-                cell.number_format = "₹#,##0"
-            elif key == "leg_flag":
+            if key == "leg_flag":
                 cell.alignment = _ALIGN_CENTER
 
     if capped_note:
@@ -375,11 +372,11 @@ def _build_ticket_summary_sheet(
 
     delayed_count_formula = f"COUNTA(Tickets_Delayed_Excluded!$B$2:$B${dl_last})" if delayed else "0"
     fwd_val: Any = (
-        f'=COUNTIF(Tickets_NonDelayed!$E$2:$E${nd_last},"FORWARD")+{delayed_count_formula}'
+        f'=COUNTIF(Tickets_NonDelayed!$G$2:$G${nd_last},"FORWARD")+{delayed_count_formula}'
         if has_tickets
         else fwd_fallback
     )
-    rev_val: Any = f'=COUNTIF(Tickets_NonDelayed!$E$2:$E${nd_last},"REVERSE")' if has_tickets else rev_fallback
+    rev_val: Any = f'=COUNTIF(Tickets_NonDelayed!$G$2:$G${nd_last},"REVERSE")' if has_tickets else rev_fallback
     del_val: Any = f"={delayed_count_formula}"
     tot_status: Any = (
         f'=IF(B{r_tot}=COUNTA(Tickets_NonDelayed!$B$2:$B${nd_last})+{delayed_count_formula},"MATCH","CHECK")'
@@ -444,13 +441,13 @@ def _build_ticket_summary_sheet(
         c_leg = ws.cell(row=ri, column=2, value=cat.get("leg"))
         c_api = ws.cell(row=ri, column=3, value=int(cat.get("task_count") or 0))
         delayed_cat_formula = (
-            f"+COUNTIF(Tickets_Delayed_Excluded!$F$2:$F${dl_last},A{ri})" if delayed else ""
+            f"+COUNTIF(Tickets_Delayed_Excluded!$H$2:$H${dl_last},A{ri})" if delayed else ""
         )
         c_cnt = ws.cell(
             row=ri,
             column=4,
             value=(
-                f"=COUNTIF(Tickets_NonDelayed!$F$2:$F${nd_last},A{ri}){delayed_cat_formula}"
+                f"=COUNTIF(Tickets_NonDelayed!$H$2:$H${nd_last},A{ri}){delayed_cat_formula}"
                 if has_tickets
                 else int(cat.get("task_count") or 0)
             ),
@@ -498,10 +495,10 @@ def _build_ticket_summary_sheet(
 
     # Right panel: Status Breakdown & CTS Cohort Breakdown (when tickets exist)
     if has_tickets:
-        _section_banner(ws, 4, "4. Backlog Status Breakdown", 10, 7)
-        for ci, h in enumerate(("Status", "Count", "Share %", "MRP Sum (INR)"), start=7):
+        _section_banner(ws, 4, "4. Backlog Status Breakdown", 9, 7)
+        for ci, h in enumerate(("Status", "Count", "Share %"), start=7):
             ws.cell(row=5, column=ci, value=h)
-        _style_header_row(ws, 5, 4, start_col=7)
+        _style_header_row(ws, 5, 3, start_col=7)
 
         st_counts = Counter((_to_clean_str(r.get("status_status")) or "Unknown") for r in non_delayed)
         st_items = sorted(st_counts.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -510,26 +507,24 @@ def _build_ticket_summary_sheet(
         for i, (st_name, _) in enumerate(st_items):
             ri = st_start + i
             ws.cell(row=ri, column=7, value=st_name).font = _F_REG
-            ws.cell(row=ri, column=8, value=f"=COUNTIF(Tickets_NonDelayed!$G$2:$G${nd_last},G{ri})").number_format = "#,##0"
+            ws.cell(row=ri, column=8, value=f"=COUNTIF(Tickets_NonDelayed!$I$2:$I${nd_last},G{ri})").number_format = "#,##0"
             ws.cell(row=ri, column=9, value=f"=IF($H${st_tot}>0,H{ri}/$H${st_tot},0)").number_format = "0.00%"
-            ws.cell(row=ri, column=10, value=f"=SUMIF(Tickets_NonDelayed!$G$2:$G${nd_last},G{ri},Tickets_NonDelayed!$I$2:$I${nd_last})").number_format = "₹#,##0"
-            for col in range(7, 11):
+            for col in range(7, 10):
                 ws.cell(row=ri, column=col).border = _BORDER_ALL
         ws.cell(row=st_tot, column=7, value="Total")
         ws.cell(row=st_tot, column=8, value=f"=SUM(H{st_start}:H{st_tot-1})").number_format = "#,##0"
         ws.cell(row=st_tot, column=9, value=f"=SUM(I{st_start}:I{st_tot-1})").number_format = "0.00%"
-        ws.cell(row=st_tot, column=10, value=f"=SUM(J{st_start}:J{st_tot-1})").number_format = "₹#,##0"
-        for col in range(7, 11):
+        for col in range(7, 10):
             c = ws.cell(row=st_tot, column=col)
             c.font = _F_BOLD
             c.fill = _FILL_SEC
             c.border = _BORDER_ALL
 
         ch_sec = st_tot + 2
-        _section_banner(ws, ch_sec, "5. CTS Cohort Breakdown", 11, 7)
-        for ci, h in enumerate(("CTS Cohort", "Total", "Open", "Closed", "MRP Sum (INR)"), start=7):
+        _section_banner(ws, ch_sec, "5. CTS Cohort Breakdown", 10, 7)
+        for ci, h in enumerate(("CTS Cohort", "Total", "Open", "Closed"), start=7):
             ws.cell(row=ch_sec + 1, column=ci, value=h)
-        _style_header_row(ws, ch_sec + 1, 5, start_col=7)
+        _style_header_row(ws, ch_sec + 1, 4, start_col=7)
 
         co_counts = Counter((_to_clean_str(r.get("cts_cohort")) or "Unknown") for r in non_delayed)
         co_items = sorted(co_counts.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -539,29 +534,26 @@ def _build_ticket_summary_sheet(
             ri = ch_start + i
             ws.cell(row=ri, column=7, value=co_name).font = _F_REG
             if co_name == "Unknown":
-                ws.cell(row=ri, column=8, value=f"=COUNTBLANK(Tickets_NonDelayed!$H$2:$H${nd_last})").number_format = "#,##0"
-                ws.cell(row=ri, column=9, value=f'=COUNTIFS(Tickets_NonDelayed!$H$2:$H${nd_last},"",Tickets_NonDelayed!$G$2:$G${nd_last},"Open")').number_format = "#,##0"
-                ws.cell(row=ri, column=10, value=f'=COUNTIFS(Tickets_NonDelayed!$H$2:$H${nd_last},"",Tickets_NonDelayed!$G$2:$G${nd_last},"Closed")').number_format = "#,##0"
-                ws.cell(row=ri, column=11, value=f'=SUMIF(Tickets_NonDelayed!$H$2:$H${nd_last},"",Tickets_NonDelayed!$I$2:$I${nd_last})').number_format = "₹#,##0"
+                ws.cell(row=ri, column=8, value=f"=COUNTBLANK(Tickets_NonDelayed!$J$2:$J${nd_last})").number_format = "#,##0"
+                ws.cell(row=ri, column=9, value=f'=COUNTIFS(Tickets_NonDelayed!$J$2:$J${nd_last},"",Tickets_NonDelayed!$I$2:$I${nd_last},"Open")').number_format = "#,##0"
+                ws.cell(row=ri, column=10, value=f'=COUNTIFS(Tickets_NonDelayed!$J$2:$J${nd_last},"",Tickets_NonDelayed!$I$2:$I${nd_last},"Closed")').number_format = "#,##0"
             else:
-                ws.cell(row=ri, column=8, value=f"=COUNTIF(Tickets_NonDelayed!$H$2:$H${nd_last},G{ri})").number_format = "#,##0"
-                ws.cell(row=ri, column=9, value=f'=COUNTIFS(Tickets_NonDelayed!$H$2:$H${nd_last},G{ri},Tickets_NonDelayed!$G$2:$G${nd_last},"Open")').number_format = "#,##0"
-                ws.cell(row=ri, column=10, value=f'=COUNTIFS(Tickets_NonDelayed!$H$2:$H${nd_last},G{ri},Tickets_NonDelayed!$G$2:$G${nd_last},"Closed")').number_format = "#,##0"
-                ws.cell(row=ri, column=11, value=f"=SUMIF(Tickets_NonDelayed!$H$2:$H${nd_last},G{ri},Tickets_NonDelayed!$I$2:$I${nd_last})").number_format = "₹#,##0"
-            for col in range(7, 12):
+                ws.cell(row=ri, column=8, value=f"=COUNTIF(Tickets_NonDelayed!$J$2:$J${nd_last},G{ri})").number_format = "#,##0"
+                ws.cell(row=ri, column=9, value=f'=COUNTIFS(Tickets_NonDelayed!$J$2:$J${nd_last},G{ri},Tickets_NonDelayed!$I$2:$I${nd_last},"Open")').number_format = "#,##0"
+                ws.cell(row=ri, column=10, value=f'=COUNTIFS(Tickets_NonDelayed!$J$2:$J${nd_last},G{ri},Tickets_NonDelayed!$I$2:$I${nd_last},"Closed")').number_format = "#,##0"
+            for col in range(7, 11):
                 ws.cell(row=ri, column=col).border = _BORDER_ALL
         ws.cell(row=ch_tot, column=7, value="Total")
         ws.cell(row=ch_tot, column=8, value=f"=SUM(H{ch_start}:H{ch_tot-1})").number_format = "#,##0"
         ws.cell(row=ch_tot, column=9, value=f"=SUM(I{ch_start}:I{ch_tot-1})").number_format = "#,##0"
         ws.cell(row=ch_tot, column=10, value=f"=SUM(J{ch_start}:J{ch_tot-1})").number_format = "#,##0"
-        ws.cell(row=ch_tot, column=11, value=f"=SUM(K{ch_start}:K{ch_tot-1})").number_format = "₹#,##0"
-        for col in range(7, 12):
+        for col in range(7, 11):
             c = ws.cell(row=ch_tot, column=col)
             c.font = _F_BOLD
             c.fill = _FILL_SEC
             c.border = _BORDER_ALL
 
-    _auto_col_widths(ws, {1: 38, 2: 18, 3: 38, 4: 16, 5: 13, 6: 4, 7: 18, 8: 11, 9: 11, 10: 16, 11: 16})
+    _auto_col_widths(ws, {1: 38, 2: 18, 3: 38, 4: 16, 5: 13, 6: 4, 7: 18, 8: 11, 9: 11, 10: 14})
 
 
 def _add_hub_ledger_sheet(wb: Workbook, title: str, hubs: Sequence[Dict[str, Any]], banner_sub: str) -> None:
@@ -1338,9 +1330,9 @@ def build_escalation_xlsx(
             _write_ticket_sheet(wb, "Tickets_NonDelayed", non_delayed, _FILL_HDR, cap_note)
             _write_ticket_sheet(wb, "Tickets_Delayed_Excluded", delayed, _FILL_SLATE, cap_note)
             bl = store.get_escalation_backlog(start_date=start_date, end_date=end_date, filters=clean_filters)
-            bl_hdrs = [("Category 3", 38, ""), ("Leg", 12, "center"), ("Total", 10, "#,##0"), ("Open", 10, "#,##0"), ("Closed", 10, "#,##0"), ("Open %", 10, "0.00%"), ("MRP Sum (INR)", 15, "₹#,##0")]
+            bl_hdrs = [("Category 3", 38, ""), ("Leg", 12, "center"), ("Total", 10, "#,##0"), ("Open", 10, "#,##0"), ("Closed", 10, "#,##0"), ("Open %", 10, "0.00%")]
             bl_rows = [
-                [c.get("category_3"), c.get("leg"), int(c.get("total") or 0), int(c.get("open_count") or 0), int(c.get("closed_count") or 0), (float(c.get("open_pct") or 0) / 100.0), float(c.get("mrp_sum") or 0)]
+                [c.get("category_3"), c.get("leg"), int(c.get("total") or 0), int(c.get("open_count") or 0), int(c.get("closed_count") or 0), (float(c.get("open_pct") or 0) / 100.0)]
                 for c in bl.get("by_category_3_backlog") or []
             ]
             _write_generic_table_sheet(wb, "Backlog_By_Cat3", bl_hdrs, bl_rows, banner_title="Open Backlog by Category 3")

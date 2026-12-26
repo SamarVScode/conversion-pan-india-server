@@ -2051,37 +2051,24 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
         start_date="2026-12-13",
         end_date="2026-12-14",
         q="gur(gaon),",  # strips ,() -> gurgaon -> matches city Gurgaon
-        sort_by="item_mrp_value",
         limit=1,
         offset=0,
     )
     assert tot_q == 3
     assert len(rows_q) == 1
-    assert rows_q[0]["final_tracking_no"] == "TRK-DEL"  # delayed row included, 99999 > 3200.5
     assert raw_requests[-1][1] == {"Prefer": "count=exact"}
-    assert dict(raw_requests[-1][0])["order"] == "item_mrp_value.desc.nullslast,report_date.desc"
     assert ("or", "(final_tracking_no.ilike.*gurgaon*,fwd_tracking_no.ilike.*gurgaon*,rev_tracking_no.ilike.*gurgaon*,category_3.ilike.*gurgaon*,dexter.ilike.*gurgaon*,source_dc.ilike.*gurgaon*,city.ilike.*gurgaon*,agent_name.ilike.*gurgaon*,casper_fhr_id.ilike.*gurgaon*)") in raw_requests[-1][0]
-
-    # Nulls last when sorting by item_mrp_value
-    rows_mrp = store.query_raw_search(
-        start_date="2026-12-13",
-        end_date="2026-12-14",
-        sort_by="item_mrp_value",
-        limit=10,
-    )
-    assert [r["final_tracking_no"] for r in rows_mrp] == ["TRK-DEL", "TRK-A2", "TRK-A1", "TRK-B4", "TRK-A3"]
 
     # AL filter path computes exact total_count = len(all_filtered)
     rows_al, tot_al = store.query_raw_search_with_count(
         start_date="2026-12-13",
         end_date="2026-12-14",
         filters={"al": "AL_North"},
-        sort_by="item_mrp_value",
         limit=1,
         offset=1,
     )
     assert tot_al == 4
-    assert [r["final_tracking_no"] for r in rows_al] == ["TRK-A2"]
+    assert len(rows_al) == 1
 
     # 4. get_escalation_backlog
     backlog = store.get_escalation_backlog(start_date="2026-12-13", end_date="2026-12-14")
@@ -2091,7 +2078,7 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     assert backlog["total_reopened"] == 1
     assert backlog["total_closed"] == 1
     assert backlog["open_pct"] == 80.0
-    assert backlog["total_mrp_at_risk"] == pytest.approx(104699.5)  # 1500.0 + 3200.5 + 0.0 + 99999 (Closed 900 excluded)
+    assert "total_mrp_at_risk" not in backlog
     assert len(backlog["by_status"]) == 5
     assert len(backlog["by_cohort"]) == 5
     assert backlog["by_al_backlog"][0]["al"] == "AL_North"
@@ -2106,7 +2093,6 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     assert backlog_south["total_rows"] == 1
     assert backlog_south["total_open"] == 0
     assert backlog_south["total_closed"] == 1
-    assert backlog_south["total_mrp_at_risk"] == 0.0
 
     # 5. FastAPI TestClient routes for new endpoints
     app = create_app()
@@ -2124,13 +2110,12 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     assert r_trend.json()["summary"]["total_ofd"] == 4000
 
     r_raw = client.get(
-        "/e2e-task/raw-search?start_date=2026-12-13&end_date=2026-12-14&q=gurgaon&sort_by=item_mrp_value&limit=1",
+        "/e2e-task/raw-search?start_date=2026-12-13&end_date=2026-12-14&q=gurgaon&limit=1",
         headers=headers,
     )
     assert r_raw.status_code == 200
     assert r_raw.json()["count"] == 1
     assert r_raw.json()["total_count"] == 3
-    assert r_raw.json()["rows"][0]["final_tracking_no"] == "TRK-DEL"
 
     r_backlog = client.get(
         "/e2e-task/escalation-backlog?start_date=2026-12-13&end_date=2026-12-14",
@@ -2138,7 +2123,7 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     )
     assert r_backlog.status_code == 200
     assert r_backlog.json()["total_open"] == 4
-    assert r_backlog.json()["total_mrp_at_risk"] == pytest.approx(104699.5)
+    assert "total_mrp_at_risk" not in r_backlog.json()
 
 
 def test_ttl_cache_hit_invalidation_and_singleton_store(monkeypatch):

@@ -132,9 +132,9 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
         {
             "raw_data": [
                 raw_headers,
-                ["Incorrectly Marked Delivered", "2026-12-20 09:00:00", "FORWARD", None, "TRK_HIT", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 499, "TRK_HIT", "GRM-BDS", 778899.0, "Aman Singh", "#N/A", "#N/A"],
-                ["Disputing pick up attempt", "2026-12-20 10:00:00", "REVERSE", "TRK_REV_OTHER", "TRK_FWD_OTHER", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 299, "TRK_MISS", "GRM-BDS", 222.0, "Wrong Fwd Agent", "#N/A", "#N/A"],
-                ["Promise date crossed Reached DC", "2026-12-20 11:00:00", "DELAYED_DELIVERY", None, "TRK_DELAYED", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 199, "TRK_DELAYED", "GRM-BDS", 333.0, "Delayed Fwd Agent", "#N/A", "#N/A"],
+                ["Incorrectly Marked Delivered", "2026-12-20 09:00:00", "FORWARD", None, "TRK_HIT", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", "TRK_HIT", "GRM-BDS", 778899.0, "Aman Singh", "#N/A", "#N/A"],
+                ["Disputing pick up attempt", "2026-12-20 10:00:00", "REVERSE", "TRK_REV_OTHER", "TRK_FWD_OTHER", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", "TRK_MISS", "GRM-BDS", 222.0, "Wrong Fwd Agent", "#N/A", "#N/A"],
+                ["Promise date crossed Reached DC", "2026-12-20 11:00:00", "DELAYED_DELIVERY", None, "TRK_DELAYED", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", "TRK_DELAYED", "GRM-BDS", 333.0, "Delayed Fwd Agent", "#N/A", "#N/A"],
             ],
         },
     )

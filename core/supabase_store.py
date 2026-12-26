@@ -1240,7 +1240,6 @@ class SupabaseStore:
         idx_al = _find_col_idx(cmap, "AL", "al")
         idx_cl = _find_col_idx(cmap, "CL", "cl")
         idx_cohort = _find_col_idx(cmap, "cts_cohort")
-        idx_mrp = _find_col_idx(cmap, "item_mrp_value")
         idx_final_trk = _find_col_idx(cmap, "Final_Tracking_No", "final_tracking_no")
         idx_dex = _find_col_idx(cmap, "Dexter", "dexter")
         idx_agent_name = _find_col_idx(cmap, "Agent_Name", "agent_name", "AgentName")
@@ -1308,7 +1307,6 @@ class SupabaseStore:
                     "al": al_v,
                     "cl": cl_v,
                     "cts_cohort": _to_clean_str(_row_val(row, idx_cohort)),
-                    "item_mrp_value": _to_clean_float(_row_val(row, idx_mrp)),
                     "final_tracking_no": _to_clean_str(_row_val(row, idx_final_trk)),
                     "dexter": dex_v,
                 }
@@ -1829,7 +1827,6 @@ class SupabaseStore:
 
     _RAW_SORT_ORDERS: Dict[str, str] = {
         "report_date": "report_date.desc,id.desc",
-        "item_mrp_value": "item_mrp_value.desc.nullslast,report_date.desc",
     }
 
     @staticmethod
@@ -4899,7 +4896,7 @@ class SupabaseStore:
         filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Compute on-demand Open / Re-opened / CTS Cohort / High-MRP backlog breakdown
+        Compute on-demand Open / Re-opened / CTS Cohort backlog breakdown
         from lightweight columns of `e2e_raw_data` (DELAYED_DELIVERY rows included;
         a FORWARD leg filter covers FORWARD + DELAYED_DELIVERY).
         """
@@ -4910,7 +4907,6 @@ class SupabaseStore:
             "total_reopened": 0,
             "total_closed": 0,
             "open_pct": 0.0,
-            "total_mrp_at_risk": 0.0,
             "by_status": [],
             "by_cohort": [],
             "by_al_backlog": [],
@@ -4943,7 +4939,7 @@ class SupabaseStore:
             start_date=start_date,
             end_date=end_date,
             filters=db_filters,
-            select_cols="report_date,leg_flag,category_3,status_status,cts_cohort,item_mrp_value,source_dc,dexter,region",
+            select_cols="report_date,leg_flag,category_3,status_status,cts_cohort,source_dc,dexter,region",
         )
         raw_rows = self._paginated_get(
             "e2e_raw_data",
@@ -4988,7 +4984,6 @@ class SupabaseStore:
         total_open = 0
         total_reopened = 0
         total_closed = 0
-        total_mrp_at_risk = 0.0
 
         status_buckets: Dict[str, Dict[str, Any]] = {}
         cohort_buckets: Dict[str, Dict[str, Any]] = {}
@@ -5000,11 +4995,9 @@ class SupabaseStore:
             status_label, is_open, is_reopened, is_closed = self._classify_backlog_status(
                 r.get("status_status")
             )
-            mrp = _to_clean_float(r.get("item_mrp_value")) or 0.0
 
             if is_open:
                 total_open += 1
-                total_mrp_at_risk += mrp
             if is_reopened:
                 total_reopened += 1
             if is_closed:
@@ -5012,10 +5005,9 @@ class SupabaseStore:
 
             sb = status_buckets.setdefault(
                 status_label,
-                {"status_status": status_label, "count": 0, "mrp_sum": 0.0},
+                {"status_status": status_label, "count": 0},
             )
             sb["count"] += 1
-            sb["mrp_sum"] += mrp
 
             cohort = _to_clean_str(r.get("cts_cohort")) or "Unknown"
             cb = cohort_buckets.setdefault(
@@ -5026,14 +5018,12 @@ class SupabaseStore:
                     "open_count": 0,
                     "reopened_count": 0,
                     "closed_count": 0,
-                    "mrp_sum": 0.0,
                 },
             )
             cb["total"] += 1
             cb["open_count"] += int(is_open)
             cb["reopened_count"] += int(is_reopened)
             cb["closed_count"] += int(is_closed)
-            cb["mrp_sum"] += mrp
 
             al = _to_clean_str(r.get("al")) or "Unassigned"
             cl = _to_clean_str(r.get("cl")) or "Unassigned"
@@ -5046,7 +5036,6 @@ class SupabaseStore:
                     "open_count": 0,
                     "reopened_count": 0,
                     "closed_count": 0,
-                    "mrp_sum": 0.0,
                 },
             )
             if ab["cl"] == "Unassigned" and cl != "Unassigned":
@@ -5055,7 +5044,6 @@ class SupabaseStore:
             ab["open_count"] += int(is_open)
             ab["reopened_count"] += int(is_reopened)
             ab["closed_count"] += int(is_closed)
-            ab["mrp_sum"] += mrp
 
             src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
             reg = _to_clean_str(r.get("region")) or "Unassigned"
@@ -5070,7 +5058,6 @@ class SupabaseStore:
                     "open_count": 0,
                     "reopened_count": 0,
                     "closed_count": 0,
-                    "mrp_sum": 0.0,
                 },
             )
             if db["region"] == "Unassigned" and reg != "Unassigned":
@@ -5083,7 +5070,6 @@ class SupabaseStore:
             db["open_count"] += int(is_open)
             db["reopened_count"] += int(is_reopened)
             db["closed_count"] += int(is_closed)
-            db["mrp_sum"] += mrp
 
             raw_cat = _to_clean_str(r.get("category_3"))
             canon_cat = (
@@ -5100,13 +5086,11 @@ class SupabaseStore:
                     "total": 0,
                     "open_count": 0,
                     "closed_count": 0,
-                    "mrp_sum": 0.0,
                 },
             )
             kb["total"] += 1
             kb["open_count"] += int(is_open)
             kb["closed_count"] += int(is_closed)
-            kb["mrp_sum"] += mrp
 
         def _pct(num: int, den: int) -> float:
             return round((num / den) * 100.0, 2) if den > 0 else 0.0
@@ -5115,27 +5099,19 @@ class SupabaseStore:
             {
                 "status_status": b["status_status"],
                 "count": b["count"],
-                "mrp_sum": round(b["mrp_sum"], 2),
                 "pct": _pct(b["count"], total_rows),
             }
             for b in status_buckets.values()
         ]
         by_status.sort(key=lambda x: (-x["count"], x["status_status"]))
 
-        by_cohort = [
-            {
-                **b,
-                "mrp_sum": round(b["mrp_sum"], 2),
-            }
-            for b in cohort_buckets.values()
-        ]
+        by_cohort = [dict(b) for b in cohort_buckets.values()]
         by_cohort.sort(key=lambda x: (-x["open_count"], -x["total"], x["cts_cohort"]))
 
         by_al_backlog = [
             {
                 **b,
                 "open_pct": _pct(b["open_count"], b["total"]),
-                "mrp_sum": round(b["mrp_sum"], 2),
             }
             for b in al_buckets.values()
         ]
@@ -5146,7 +5122,6 @@ class SupabaseStore:
             {
                 **b,
                 "open_pct": _pct(b["open_count"], b["total"]),
-                "mrp_sum": round(b["mrp_sum"], 2),
             }
             for b in dc_buckets.values()
         ]
@@ -5159,7 +5134,6 @@ class SupabaseStore:
             {
                 **b,
                 "open_pct": _pct(b["open_count"], b["total"]),
-                "mrp_sum": round(b["mrp_sum"], 2),
             }
             for b in cat_buckets.values()
         ]
@@ -5176,7 +5150,6 @@ class SupabaseStore:
                 "total_reopened": total_reopened,
                 "total_closed": total_closed,
                 "open_pct": _pct(total_open, total_rows),
-                "total_mrp_at_risk": round(total_mrp_at_risk, 2),
                 "by_status": by_status,
                 "by_cohort": by_cohort,
                 "by_al_backlog": by_al_backlog,
