@@ -67,7 +67,7 @@ def _poll_job_done(client: TestClient, job_id: str, headers: dict, timeout_iters
     return job_data
 
 
-def _build_synthetic_task_sheets(raw_sheet_name: str = "Raw_Export_Dec16") -> dict:
+def _build_synthetic_task_sheets(raw_sheet_name: str = "Raw") -> dict:
     """
     Synthetic E2E Task workbook covering:
     - GUR-SNC raw Source_DC -> canonical GUR via D-1 Dexter_View (Dexter=GRM-BDS)
@@ -189,7 +189,7 @@ def _build_synthetic_conversion_tracker_sheets() -> dict:
 def test_raw_keyword_sheet_discovery_and_15_col_filtering(tmp_path):
     task_path = _write_workbook(
         tmp_path / "task_raw_keyword.xlsx",
-        _build_synthetic_task_sheets(raw_sheet_name="Raw_Export_Dec16"),
+        _build_synthetic_task_sheets(raw_sheet_name="raw data"),
     )
 
     assert extract_e2e_task_report_date(task_path) == "16-12-2026"
@@ -657,7 +657,7 @@ def test_e2e_task_upload_size_limit_cleanup(monkeypatch):
 def test_raw_only_sheet_synonyms_fuzzy_headers_and_source_dc_ei(tmp_path):
     """
     Verify:
-    - Sheet names like 'raw data', 'RAW', and arbitrary 'Daily_Tickets' work with no 'task_per_1k' sheet.
+    - Only 'raw', 'raw_data', 'raw data' tabs (case-insensitive) are accepted; 'raw_task_1K' is never used.
     - Heterogeneous header variants ('source dc', 'SourceDC', 'category 3', 'created date', 'leg', 'mini dc', 'mrp', 'awb')
       map cleanly to the 19 RAW_REQUIRED_COLUMNS.
     - build_source_dc_task_per_1k builds Source_DC EI directly from raw_data + DC_View while strictly excluding
@@ -714,10 +714,21 @@ def test_raw_only_sheet_synonyms_fuzzy_headers_and_source_dc_ei(tmp_path):
     assert raw_df.iloc[0]["Dexter"] == "GRM-BDS"
     assert raw_df.iloc[0]["Final_Tracking_No"] == "F1"
 
-    # 2. Test arbitrary sheet name resolved by fuzzy raw headers
-    task_hdr_path = _write_workbook(tmp_path / "custom_sheet.xlsx", {"Daily_Tickets": fuzzy_rows})
-    raw_hdr_df = extract_filtered_raw_data(task_hdr_path)
-    assert len(raw_hdr_df) == 9
+    # 2. Only raw / raw_data / raw data (case-insensitive) are allowed; raw_task_1K is ignored
+    task_bad_path = _write_workbook(tmp_path / "custom_sheet.xlsx", {"Daily_Tickets": fuzzy_rows})
+    with pytest.raises(ValueError, match="raw_data"):
+        extract_filtered_raw_data(task_bad_path)
+
+    task_raw_task_1k = _write_workbook(tmp_path / "raw_task_1k_only.xlsx", {"raw_task_1K": fuzzy_rows})
+    with pytest.raises(ValueError, match="raw_data"):
+        extract_filtered_raw_data(task_raw_task_1k)
+
+    task_mixed = _write_workbook(
+        tmp_path / "raw_mixed.xlsx",
+        {"raw_task_1K": [["category_3", "t_created_date"]], "RAW_DATA": fuzzy_rows},
+    )
+    raw_mixed_df = extract_filtered_raw_data(task_mixed)
+    assert len(raw_mixed_df) == 9
 
     # 3. Direct build_source_dc_task_per_1k + build_dexter_task_per_1k (aligned 8 cols, CAR != CAR-KHR)
     import pandas as pd

@@ -124,31 +124,6 @@ RAW_COLUMN_ALIASES: Dict[str, Tuple[str, ...]] = {
 _RAW_SHEET_CLEAN_SYNONYMS = {
     "rawdata",
     "raw",
-    "rawsheet",
-    "rawtickets",
-    "rawticket",
-    "rawexport",
-    "taskraw",
-    "e2erawdata",
-    "escalationsraw",
-    "rawdataexport",
-    "rawescalation",
-    "rawescalations",
-}
-
-_NON_RAW_SUMMARY_SHEETS = {
-    "taskper1k",
-    "dcview",
-    "agentview",
-    "dexterview",
-    "dextertaskper1k",
-    "dextercategory3",
-    "d1dcview",
-    "d1agentview",
-    "d1dexterview",
-    "samedaydcview",
-    "samedayagentview",
-    "samedaydexterview",
 }
 
 _DELAYED_CAT3_CLEAN_KEYS = {
@@ -501,41 +476,13 @@ def _resolve_raw_column_indices(headers: List[Any]) -> List[Optional[int]]:
 
 def _find_raw_data_sheet(file_path: Path) -> str:
     sheet_names = get_sheet_names(file_path)
-    # 1. Exact synonym match ("raw_data", "raw data", "raw", "Raw_Export", etc.)
+    # Strictly accept only 'raw', 'raw_data', or 'raw data' (case-insensitive).
+    # Never match tabs like 'raw_task_1K'.
     for name in sheet_names:
         if _clean_key(name) in _RAW_SHEET_CLEAN_SYNONYMS:
             return name
-    # 2. Substring match on "raw" or "escalat"
-    for name in sheet_names:
-        name_low = str(name).lower()
-        name_ck = _clean_key(name)
-        if "raw" in name_low or "escalat" in name_ck:
-            if name_ck not in _NON_RAW_SUMMARY_SHEETS:
-                return name
-    # 3. Header-based detection on non-summary sheets (supports Sheet1, Data, etc.)
-    best_sheet: Optional[str] = None
-    best_score = 0
-    core_positions = {
-        RAW_REQUIRED_COLUMNS.index(col)
-        for col in ("category_3", "Source_DC", "Dexter", "leg_flag", "Final_Tracking_No", "t_created_date")
-    }
-    for name in sheet_names:
-        if _clean_key(name) in _NON_RAW_SUMMARY_SHEETS:
-            continue
-        try:
-            with open_stream_reader(file_path, sheet_name=name) as (headers, _):
-                indices = _resolve_raw_column_indices(headers)
-                score = sum(1 for i in indices if i is not None)
-                core_hits = sum(1 for pos in core_positions if indices[pos] is not None)
-                if core_hits >= 2 and score >= 3 and score > best_score:
-                    best_score = score
-                    best_sheet = name
-        except Exception:
-            continue
-    if best_sheet is not None:
-        return best_sheet
     raise ValueError(
-        f"Required raw data sheet ('raw_data', 'raw data', 'raw', etc.) not found in {Path(file_path).name}. "
+        f"Required raw data sheet ('raw_data', 'raw data', or 'raw') not found in {Path(file_path).name}. "
         f"Available sheets: {sheet_names}"
     )
 
