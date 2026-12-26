@@ -72,6 +72,19 @@ RAW_REQUIRED_COLUMNS: List[str] = [
     "rev_agent_name",
 ]
 
+# Clean canonical output columns written to Excel `raw_data` and `e2e_raw_data`:
+# single acting agent pair (Agent_Name, Casper_FHR_ID) derived from FWD (FORWARD/DELAYED)
+# or REV (REVERSE) columns in the source Raw sheet.
+_RAW_HELPER_AGENT_COLUMNS = (
+    "fwd_agent_no",
+    "fwd_agent_name",
+    "rev_agent_no",
+    "rev_agent_name",
+)
+RAW_OUTPUT_COLUMNS: List[str] = [
+    c for c in RAW_REQUIRED_COLUMNS if c not in _RAW_HELPER_AGENT_COLUMNS
+] + ["Agent_Name", "Casper_FHR_ID"]
+
 DC_TASK_PER_1K_COLUMNS: List[str] = [
     "Date",
     "Source_DC",
@@ -115,10 +128,52 @@ RAW_COLUMN_ALIASES: Dict[str, Tuple[str, ...]] = {
     "item_mrp_value": ("item_mrp_value", "item mrp value", "item_mrp", "mrp_value", "mrp", "item_value"),
     "Final_Tracking_No": ("Final_Tracking_No", "final tracking no", "final_tracking_no", "tracking_no", "tracking_id", "awb", "awb_no", "waybill"),
     "Dexter": ("Dexter", "dexter", "dexter_dc", "dexter dc", "dexter_hub", "dexter hub", "mini_dc", "mini dc", "minidc", "hub", "dc"),
-    "fwd_agent_no": ("fwd_agent_no", "fwd agent no", "fwd_agent_no", "fw_agent_no", "forward_agent_no", "forward_agent_id", "fwd_agent_id", "fwdagentno"),
-    "fwd_agent_name": ("fwd_agent_name", "fwd agent name", "forward_agent_name", "fwdagentname", "delivery_agent_name"),
-    "rev_agent_no": ("rev_agent_no", "rev agent no", "reverse_agent_no", "reverse_agent_id", "rev_agent_id", "revagentno"),
-    "rev_agent_name": ("rev_agent_name", "rev agent name", "reverse_agent_name", "revagentname", "pickup_agent_name"),
+    "fwd_agent_no": (
+        "fwd_agent_no",
+        "fwd agent no",
+        "fw_agent_no",
+        "forward_agent_no",
+        "forward_agent_id",
+        "fwd_agent_id",
+        "fwdagentno",
+        "fwdagentid",
+        "fwagentno",
+        "fwagentid",
+        "delivery_agent_id",
+        "delivery_agent_no",
+    ),
+    "fwd_agent_name": (
+        "fwd_agent_name",
+        "fwd agent name",
+        "fw_agent_name",
+        "forward_agent_name",
+        "fwdagentname",
+        "fwagentname",
+        "delivery_agent_name",
+    ),
+    "rev_agent_no": (
+        "rev_agent_no",
+        "rev agent no",
+        "rv_agent_no",
+        "reverse_agent_no",
+        "reverse_agent_id",
+        "rev_agent_id",
+        "revagentno",
+        "revagentid",
+        "rvagentno",
+        "rvagentid",
+        "pickup_agent_id",
+        "pickup_agent_no",
+    ),
+    "rev_agent_name": (
+        "rev_agent_name",
+        "rev agent name",
+        "rv_agent_name",
+        "reverse_agent_name",
+        "revagentname",
+        "rvagentname",
+        "pickup_agent_name",
+    ),
 }
 
 _RAW_SHEET_CLEAN_SYNONYMS = {
@@ -149,6 +204,12 @@ _DATE_FORMATS = (
     "%Y/%m/%d",
     "%d-%b-%Y",
     "%d-%B-%Y",
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%d-%m-%Y %H:%M:%S.%f",
+    "%d/%m/%Y %H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M:%SZ",
+    "%Y-%m-%dT%H:%M:%S",
     "%Y-%m-%d %H:%M:%S",
     "%d-%m-%Y %H:%M:%S",
     "%d/%m/%Y %H:%M:%S",
@@ -335,15 +396,15 @@ def _clean_agent_no(val: Any) -> Optional[str]:
 
 
 def enrich_raw_with_agent_columns(raw_df: pd.DataFrame) -> pd.DataFrame:
-    """Derive acting agent + forward delivery agent from raw FWD/REV agent columns.
+    """Derive the single canonical acting agent pair (`Agent_Name`, `Casper_FHR_ID`)
+    directly from the source Raw sheet's FWD/REV agent columns.
 
-    - FORWARD / DELAYED_DELIVERY tasks: acting agent = FWD agent.
-    - REVERSE tasks: acting agent = REV agent; FWD agent is still kept separately
-      as the agent who delivered the shipment.
+    - FORWARD / DELAYED_DELIVERY tasks -> FWD agent name & no.
+    - REVERSE tasks -> REV agent name & no (never falls back to FWD agent).
     """
     out = raw_df.copy() if raw_df is not None else pd.DataFrame()
     if out.empty:
-        for col in ("Agent_Name", "Casper_FHR_ID", "Fwd_Agent_Name", "Fwd_Agent_No"):
+        for col in ("Agent_Name", "Casper_FHR_ID"):
             out[col] = pd.Series(dtype="object")
         return out
 
@@ -355,11 +416,17 @@ def enrich_raw_with_agent_columns(raw_df: pd.DataFrame) -> pd.DataFrame:
     c_leg = cols_lower.get("leg_flag")
     c_cat = cols_lower.get("category_3")
 
+    if not any((c_fwd_name, c_fwd_no, c_rev_name, c_rev_no)):
+        log.warning(
+            "Raw sheet has none of the expected agent columns (fwd_agent_name/no, rev_agent_name/no); "
+            "all rows will be marked NA."
+        )
+
     n = len(out)
     agent_names: List[str] = []
     agent_nos: List[str] = []
-    fwd_names: List[str] = []
-    fwd_nos: List[str] = []
+    leg_totals: Counter = Counter()
+    leg_mapped: Counter = Counter()
 
     col_lists = {
         key: (out[col].tolist() if col else [None] * n)
@@ -389,26 +456,40 @@ def enrich_raw_with_agent_columns(raw_df: pd.DataFrame) -> pd.DataFrame:
         leg_up = (_clean_str(leg_v) or "").upper()
         if leg_up == "REVERSE":
             acting_name, acting_no = rev_name, rev_no
+            bucket = "REVERSE"
         elif leg_up in ("FORWARD", "DELAYED_DELIVERY", "DELAYED DELIVERY"):
             acting_name, acting_no = fwd_name, fwd_no
+            bucket = "DELAYED_DELIVERY" if "DELAYED" in leg_up else "FORWARD"
         else:
             eff_leg = _effective_leg(cat_v, leg_v)
             if eff_leg == "REVERSE":
                 acting_name, acting_no = rev_name, rev_no
+                bucket = "REVERSE"
             elif eff_leg == "FORWARD":
                 acting_name, acting_no = fwd_name, fwd_no
+                bucket = "FORWARD"
             else:
                 acting_name, acting_no = None, None
+                bucket = leg_up or "OTHER"
+
+        leg_totals[bucket] += 1
+        if acting_name:
+            leg_mapped[bucket] += 1
 
         agent_names.append(acting_name or "NA")
         agent_nos.append(acting_no or "NA")
-        fwd_names.append(fwd_name or "NA")
-        fwd_nos.append(fwd_no or "NA")
 
     out["Agent_Name"] = agent_names
     out["Casper_FHR_ID"] = agent_nos
-    out["Fwd_Agent_Name"] = fwd_names
-    out["Fwd_Agent_No"] = fwd_nos
+
+    total_mapped = sum(leg_mapped.values())
+    stats_msg = ", ".join(
+        f"{k}: {leg_mapped.get(k, 0)}/{leg_totals[k]}" for k in sorted(leg_totals.keys())
+    )
+    if total_mapped == 0 and n > 0:
+        log.warning("Agent mapping produced 0 mapped names out of %d raw rows (%s).", n, stats_msg)
+    else:
+        log.info("Mapped agent names from Raw sheet (%d/%d rows; %s).", total_mapped, n, stats_msg)
     return out
 
 
@@ -515,6 +596,12 @@ def extract_filtered_raw_data(task_file: Path) -> pd.DataFrame:
 
     with open_stream_reader(task_path, sheet_name=matched_sheet) as (headers, row_iter):
         target_indices = _resolve_raw_column_indices(headers)
+        matched_log = {
+            req: (headers[idx] if (idx is not None and idx < len(headers)) else None)
+            for req, idx in zip(RAW_REQUIRED_COLUMNS, target_indices)
+            if req in ("t_created_date", "leg_flag", "Dexter", "fwd_agent_no", "fwd_agent_name", "rev_agent_no", "rev_agent_name")
+        }
+        log.info("Raw sheet '%s' resolved key columns: %s", matched_sheet, matched_log)
 
         rows: List[List[Any]] = []
         for r in row_iter:
@@ -1307,38 +1394,16 @@ def generate_e2e_task_report(
     report_date = _extract_date_from_df(raw_df, ("t_created_date", "date")) or extract_e2e_task_report_date(task_path)
 
     raw_df = enrich_raw_with_agent_columns(raw_df)
+    if agent_lookup_fn is not None:
+        log.info("Ignoring legacy agent_lookup_fn; agent columns are mapped directly from the Raw sheet.")
 
-    if agent_lookup_fn is not None and len(raw_df) > 0:
-        cols_lower = {str(c).strip().lower(): c for c in raw_df.columns}
-        seen_trks: List[str] = []
-        seen_set = set()
-        c_name = cols_lower.get("final_tracking_no")
-        c_leg = cols_lower.get("leg_flag")
-        if c_name:
-            legs_list = raw_df[c_leg].tolist() if c_leg else [""] * len(raw_df)
-            for v, leg_v in zip(raw_df[c_name].tolist(), legs_list):
-                if not _is_matchable_leg(leg_v):
-                    continue
-                s = str(v or "").strip()
-                if s and s.lower() not in ("nan", "none") and s not in seen_set:
-                    seen_set.add(s)
-                    seen_trks.append(s)
-        try:
-            agent_map = agent_lookup_fn(seen_trks) if seen_trks else {}
-        except Exception as lookup_err:
-            log.warning(f"Agent snapshot lookup failed (continuing without enrichment): {lookup_err}")
-            agent_map = {}
-        raw_df = enrich_raw_with_agent_lookup(raw_df, agent_map or {})
-    elif agent_lookup_fn is not None:
-        raw_df = enrich_raw_with_agent_lookup(raw_df, {})
-
-    # Partition raw rows by their own t_created_date.
+    # Partition raw rows by their own t_created_date and normalize dates to YYYY-MM-DD.
     if "t_created_date" in raw_df.columns and len(raw_df) > 0:
-        raw_date_iso = pd.Series(
-            [_format_e2e_date_iso(v) for v in raw_df["t_created_date"].tolist()],
-            index=raw_df.index,
-            dtype="object",
-        )
+        parsed_iso_list = [_format_e2e_date_iso(v) for v in raw_df["t_created_date"].tolist()]
+        raw_date_iso = pd.Series(parsed_iso_list, index=raw_df.index, dtype="object")
+        raw_df["t_created_date"] = [
+            iso if iso else v for iso, v in zip(parsed_iso_list, raw_df["t_created_date"].tolist())
+        ]
     else:
         raw_date_iso = pd.Series([None] * len(raw_df), index=raw_df.index, dtype="object")
 
@@ -1465,10 +1530,19 @@ def generate_e2e_task_report(
     del cat3_frames
     gc.collect()
 
-    _write_df_to_write_only_sheet(wb, "raw_data", raw_df)
-    for iso, df in raw_frames:
+    # Drop intermediate raw fwd/rev agent helper columns so Excel raw_data & Supabase
+    # keep strictly one canonical pair: Agent_Name & Casper_FHR_ID.
+    drop_helpers = [c for c in _RAW_HELPER_AGENT_COLUMNS if c in raw_df.columns]
+    raw_output_df = raw_df.drop(columns=drop_helpers) if drop_helpers else raw_df
+    raw_output_frames = [
+        (iso, (df.drop(columns=[c for c in _RAW_HELPER_AGENT_COLUMNS if c in df.columns]) if df is not None and not df.empty else df))
+        for iso, df in raw_frames
+    ]
+
+    _write_df_to_write_only_sheet(wb, "raw_data", raw_output_df)
+    for iso, df in raw_output_frames:
         _call_table_sink(table_sink, "raw_data", df, iso)
-    del raw_frames, raw_df
+    del raw_frames, raw_output_frames, raw_output_df, raw_df
     gc.collect()
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

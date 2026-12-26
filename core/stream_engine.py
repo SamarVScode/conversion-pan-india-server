@@ -464,7 +464,7 @@ def open_direct_xlsx_stream(
             get_shared_str = _get_str_from_mmap
 
         def row_generator() -> Iterator[List[Any]]:
-            c_re = re.compile(rb'<c\s+r="([A-Z]+)\d+"(?:[^>]*?t="([^"]*)")?[^>]*>(?:<f\b[^>]*?/>|<f\b[^>]*?>[^<]*</f>)?(?:<v>([^<]*)</v>|<is><t>([^<]*)</t></is>)?')
+            c_re = re.compile(rb'<c\s+r="([A-Z]+)\d+"(?:[^>]*?t="([^"]*)")?[^>]*>(?:<f\b[^>]*?/>|<f\b[^>]*?>[^<]*</f>)?(?:<v>([^<]*)</v>|<is><t[^>]*>([^<]*)</t></is>)?')
             with zf.open(worksheet_xml_path) as ws_f:
                 buf = b''
                 while True:

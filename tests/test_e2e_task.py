@@ -18,6 +18,7 @@ from generators.conversion_report_generator import generate_conversion_report
 from generators.e2e_task_generator import (
     DC_TASK_PER_1K_COLUMNS,
     DEXTER_TASK_PER_1K_COLUMNS,
+    RAW_OUTPUT_COLUMNS,
     RAW_REQUIRED_COLUMNS,
     build_dexter_category_3,
     build_dexter_task_per_1k,
@@ -456,9 +457,7 @@ def test_combined_and_standalone_report_generation(tmp_path):
     wb_gen = openpyxl.load_workbook(out_from_gen)
     assert wb_gen.sheetnames == expected_7_tabs
     ws_raw_out = wb_gen["raw_data"]
-    assert [c.value for c in ws_raw_out[1]] == list(RAW_REQUIRED_COLUMNS) + [
-        "Agent_Name", "Casper_FHR_ID", "Fwd_Agent_Name", "Fwd_Agent_No"
-    ]
+    assert [c.value for c in ws_raw_out[1]] == list(RAW_OUTPUT_COLUMNS)
     assert ws_raw_out.max_row == 8
     wb_gen.close()
 
@@ -876,17 +875,16 @@ def test_raw_agent_derivation_forward_reverse_delayed_and_na(tmp_path):
 
     by_final = enriched.set_index("Final_Tracking_No").to_dict(orient="index")
 
+    assert "Fwd_Agent_Name" not in enriched.columns
+    assert "Fwd_Agent_No" not in enriched.columns
+
     fwd = by_final["F1"]
     assert fwd["Agent_Name"] == "Forward Agent"
     assert fwd["Casper_FHR_ID"] == "20839"
-    assert fwd["Fwd_Agent_Name"] == "Forward Agent"
-    assert fwd["Fwd_Agent_No"] == "20839"
 
     rev = by_final["R1"]
     assert rev["Agent_Name"] == "Reverse Agent"
     assert rev["Casper_FHR_ID"] == "55555"
-    assert rev["Fwd_Agent_Name"] == "Delivered Agent"
-    assert rev["Fwd_Agent_No"] == "1364997"
 
     delayed = by_final["D1"]
     assert delayed["Agent_Name"] == "Delayed Forward Agent"
@@ -895,14 +893,11 @@ def test_raw_agent_derivation_forward_reverse_delayed_and_na(tmp_path):
     na_row = by_final["R2"]
     assert na_row["Agent_Name"] == "NA"
     assert na_row["Casper_FHR_ID"] == "NA"
-    assert na_row["Fwd_Agent_Name"] == "NA"
-    assert na_row["Fwd_Agent_No"] == "NA"
 
+    # REVERSE row with missing REV agent does NOT fall back to FWD agent
     rev_na_delivery = by_final["R3"]
     assert rev_na_delivery["Agent_Name"] == "NA"
     assert rev_na_delivery["Casper_FHR_ID"] == "NA"
-    assert rev_na_delivery["Fwd_Agent_Name"] == "Who Delivered"
-    assert rev_na_delivery["Fwd_Agent_No"] == "909"
 
 
 def test_generate_report_uses_only_latest_date_and_sinks_single_date(tmp_path):
@@ -985,14 +980,17 @@ def test_generate_report_uses_only_latest_date_and_sinks_single_date(tmp_path):
     ws_raw = wb["raw_data"]
     assert ws_raw.max_row == 3  # header + only latest-date rows
     raw_hdr = [c.value for c in ws_raw[1]]
-    for derived in ("Agent_Name", "Casper_FHR_ID", "Fwd_Agent_Name", "Fwd_Agent_No"):
-        assert derived in raw_hdr
+    assert raw_hdr == list(RAW_OUTPUT_COLUMNS)
+    for dropped in ("fwd_agent_no", "fwd_agent_name", "rev_agent_no", "rev_agent_name", "Fwd_Agent_Name", "Fwd_Agent_No"):
+        assert dropped not in raw_hdr
     raw_by_trk = {}
     for r in range(2, ws_raw.max_row + 1):
         vals = {raw_hdr[i]: ws_raw.cell(r, i + 1).value for i in range(len(raw_hdr))}
         raw_by_trk[vals["Final_Tracking_No"]] = vals
     assert set(raw_by_trk.keys()) == {"F21", "F21B"}
     assert raw_by_trk["F21"]["Agent_Name"] == "A3"
+    assert raw_by_trk["F21"]["Casper_FHR_ID"] == "303"
+    assert raw_by_trk["F21"]["t_created_date"] == "2026-12-21"
     assert "R20" not in raw_by_trk
     wb.close()
 

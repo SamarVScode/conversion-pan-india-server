@@ -46,6 +46,12 @@ _DATE_FORMATS = (
     "%Y/%m/%d",
     "%d-%b-%Y",
     "%d-%B-%Y",
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%d-%m-%Y %H:%M:%S.%f",
+    "%d/%m/%Y %H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M:%SZ",
+    "%Y-%m-%dT%H:%M:%S",
     "%Y-%m-%d %H:%M:%S",
     "%d-%m-%Y %H:%M:%S",
     "%d/%m/%Y %H:%M:%S",
@@ -1027,19 +1033,6 @@ class SupabaseStore:
         except Exception:
             return False
 
-    def _raw_supports_fwd_agent_cols(self) -> bool:
-        """Return True if live e2e_raw_data table has fwd_agent_name & fwd_agent_no columns."""
-        try:
-            r = self._request(
-                "GET",
-                "/rest/v1/e2e_raw_data",
-                params={"select": "fwd_agent_name,fwd_agent_no", "limit": "0"},
-                context="probe_raw_fwd_agent_cols",
-            )
-            return r.status_code == 200
-        except Exception:
-            return False
-
     def _supports_agent_tasks_table(self) -> bool:
         """Return True if live e2e_agent_tasks table exists in Supabase."""
         try:
@@ -1252,12 +1245,6 @@ class SupabaseStore:
         idx_dex = _find_col_idx(cmap, "Dexter", "dexter")
         idx_agent_name = _find_col_idx(cmap, "Agent_Name", "agent_name", "AgentName")
         idx_casper = _find_col_idx(cmap, "Casper_FHR_ID", "casper_fhr_id", "CasperFHRID")
-        idx_fwd_agent_name = _find_col_idx(
-            cmap, "Fwd_Agent_Name", "fwd_agent_name", "FWD_Agent name", "FwdAgentName"
-        )
-        idx_fwd_agent_no = _find_col_idx(
-            cmap, "Fwd_Agent_No", "fwd_agent_no", "FWD_Agent no", "FwdAgentNo"
-        )
 
         include_agent_cols = (
             (idx_agent_name is not None or idx_casper is not None)
@@ -1266,16 +1253,6 @@ class SupabaseStore:
         if (idx_agent_name is not None or idx_casper is not None) and not include_agent_cols:
             log.warning(
                 "e2e_raw_data in Supabase does not yet have agent_name/casper_fhr_id columns; "
-                "run supabase_schema.sql ALTER TABLE migration to persist them."
-            )
-        include_fwd_agent_cols = include_agent_cols and (
-            idx_fwd_agent_name is not None or idx_fwd_agent_no is not None
-        ) and self._raw_supports_fwd_agent_cols()
-        if include_agent_cols and not include_fwd_agent_cols and (
-            idx_fwd_agent_name is not None or idx_fwd_agent_no is not None
-        ):
-            log.warning(
-                "e2e_raw_data in Supabase does not yet have fwd_agent_name/fwd_agent_no columns; "
                 "run supabase_schema.sql ALTER TABLE migration to persist them."
             )
 
@@ -1315,10 +1292,12 @@ class SupabaseStore:
                 cat3_v = _to_clean_str(_row_val(row, idx_cat3))
                 leg_v = _to_clean_str(_row_val(row, idx_leg))
                 dex_v = _to_clean_str(_row_val(row, idx_dex))
+                raw_tdate = _row_val(row, idx_tdate)
+                norm_tdate = normalize_iso_date(raw_tdate) or _to_clean_str(raw_tdate)
                 rec: Dict[str, Any] = {
                     "report_date": iso_date,
                     "category_3": cat3_v,
-                    "t_created_date": _to_clean_str(_row_val(row, idx_tdate)),
+                    "t_created_date": norm_tdate,
                     "leg_flag": leg_v,
                     "rev_tracking_no": _to_clean_str(_row_val(row, idx_rev_trk)),
                     "fwd_tracking_no": _to_clean_str(_row_val(row, idx_fwd_trk)),
@@ -1334,31 +1313,27 @@ class SupabaseStore:
                     "dexter": dex_v,
                 }
                 if include_agent_cols:
-                    ag_v = _to_clean_str(_row_val(row, idx_agent_name)) if idx_agent_name is not None else ""
-                    fhr_v = _to_clean_str(_row_val(row, idx_casper)) if idx_casper is not None else ""
-                    rec["agent_name"] = ag_v
-                    rec["casper_fhr_id"] = fhr_v
-                    if include_fwd_agent_cols:
-                        rec["fwd_agent_name"] = (
-                            _to_clean_str(_row_val(row, idx_fwd_agent_name))
-                            if idx_fwd_agent_name is not None
-                            else None
-                        )
-                        rec["fwd_agent_no"] = (
-                            _to_clean_str(_row_val(row, idx_fwd_agent_no))
-                            if idx_fwd_agent_no is not None
-                            else None
-                        )
+                    ag_v = _to_clean_str(_row_val(row, idx_agent_name)) if idx_agent_name is not None else None
+                    fhr_v = _normalize_casper_id(_row_val(row, idx_casper)) if idx_casper is not None else ""
+                    rec["agent_name"] = ag_v or "NA"
+                    rec["casper_fhr_id"] = fhr_v or "NA"
                     self._accumulate_agent_task_row(
-                        agent_agg, iso_date, leg_v, ag_v, fhr_v, src_dc, dex_v, cat3_v
+                        agent_agg, iso_date, leg_v, rec["agent_name"], rec["casper_fhr_id"], src_dc, dex_v, cat3_v
                     )
                 yield rec
 
         inserted = self._post_chunks("e2e_raw_data", _raw_iter(), conflict_cols=None)
         if hierarchy:
             self._post_chunks("dc_hierarchy", hierarchy.values(), conflict_cols="source_dc")
-        if agent_agg:
-            self.persist_agent_tasks_for_date(iso_date, list(agent_agg.values()))
+        agent_task_rows = 0
+        if include_agent_cols:
+            agent_task_rows = self.persist_agent_tasks_for_date(iso_date, list(agent_agg.values()))
+        log.info(
+            "Persisted e2e_raw_data (%d rows) and e2e_agent_tasks (%d rows) for %s.",
+            inserted,
+            agent_task_rows,
+            iso_date,
+        )
         gc.collect()
         return inserted
 

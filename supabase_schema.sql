@@ -164,9 +164,7 @@ CREATE TABLE IF NOT EXISTS e2e_raw_data (
     final_tracking_no TEXT,
     dexter TEXT,
     agent_name TEXT,
-    casper_fhr_id TEXT,
-    fwd_agent_name TEXT,
-    fwd_agent_no TEXT
+    casper_fhr_id TEXT
 );
 
 ALTER TABLE e2e_raw_data
@@ -174,16 +172,16 @@ ALTER TABLE e2e_raw_data
     DROP COLUMN IF EXISTS gm,
     DROP COLUMN IF EXISTS cluster,
     DROP COLUMN IF EXISTS city_name_fk,
+    DROP COLUMN IF EXISTS fwd_agent_name,
+    DROP COLUMN IF EXISTS fwd_agent_no,
     ADD COLUMN IF NOT EXISTS agent_name TEXT,
-    ADD COLUMN IF NOT EXISTS casper_fhr_id TEXT,
-    ADD COLUMN IF NOT EXISTS fwd_agent_name TEXT,
-    ADD COLUMN IF NOT EXISTS fwd_agent_no TEXT;
+    ADD COLUMN IF NOT EXISTS casper_fhr_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_e2e_raw_data_agent_name
     ON e2e_raw_data (agent_name);
 
-CREATE INDEX IF NOT EXISTS idx_e2e_raw_data_fwd_agent_name
-    ON e2e_raw_data (fwd_agent_name);
+CREATE INDEX IF NOT EXISTS idx_e2e_raw_data_casper_fhr_id
+    ON e2e_raw_data (casper_fhr_id);
 
 CREATE INDEX IF NOT EXISTS idx_e2e_raw_data_report_date
     ON e2e_raw_data (report_date);

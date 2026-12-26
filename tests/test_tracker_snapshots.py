@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.supabase_store import SupabaseStore
 from core.tracker_snapshots import TrackerSnapshotStore, has_regional_tracker_tabs
-from generators.e2e_task_generator import RAW_REQUIRED_COLUMNS, generate_e2e_task_report
+from generators.e2e_task_generator import RAW_OUTPUT_COLUMNS, RAW_REQUIRED_COLUMNS, generate_e2e_task_report
 
 
 class _FakeResp:
@@ -132,9 +132,9 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
         {
             "raw_data": [
                 raw_headers,
-                ["Incorrectly Marked Delivered", "2026-12-20 09:00:00", "FORWARD", None, "TRK_HIT", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 499, "TRK_HIT", "GRM-BDS"],
-                ["Disputing pick up attempt", "2026-12-20 10:00:00", "REVERSE", "TRK_REV_OTHER", "TRK_FWD_OTHER", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 299, "TRK_MISS", "GRM-BDS"],
-                ["Promise date crossed Reached DC", "2026-12-20 11:00:00", "DELAYED_DELIVERY", None, "TRK_DELAYED", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 199, "TRK_DELAYED", "GRM-BDS"],
+                ["Incorrectly Marked Delivered", "2026-12-20 09:00:00", "FORWARD", None, "TRK_HIT", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 499, "TRK_HIT", "GRM-BDS", 778899.0, "Aman Singh", "#N/A", "#N/A"],
+                ["Disputing pick up attempt", "2026-12-20 10:00:00", "REVERSE", "TRK_REV_OTHER", "TRK_FWD_OTHER", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 299, "TRK_MISS", "GRM-BDS", 222.0, "Wrong Fwd Agent", "#N/A", "#N/A"],
+                ["Promise date crossed Reached DC", "2026-12-20 11:00:00", "DELAYED_DELIVERY", None, "TRK_DELAYED", "OPEN", "GUR", "North", "Gurgaon", "AL1", "CL1", "D0", 199, "TRK_DELAYED", "GRM-BDS", 333.0, "Delayed Fwd Agent", "#N/A", "#N/A"],
             ],
         },
     )
@@ -146,16 +146,9 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
         },
     )
 
-    queried_ids: List[str] = []
-
-    def _lookup(ids: List[str]) -> Dict[str, Any]:
-        queried_ids.extend(ids)
-        return {
-            "TRK_HIT": ("Aman Singh", "778899"),
-            "TRK_REV_OTHER": ("Wrong Rev Agent", "111"),
-            "TRK_FWD_OTHER": ("Wrong Fwd Agent", "222"),
-            "TRK_DELAYED": ("Should Not Match", "333"),
-        }
+    # Even if a legacy agent_lookup_fn is supplied, direct GSheet columns must win.
+    def _legacy_lookup(ids: List[str]) -> Dict[str, Any]:
+        raise AssertionError("legacy agent_lookup_fn must not be called")
 
     sunk: Dict[str, pd.DataFrame] = {}
     out_path = tmp_path / "out.xlsx"
@@ -165,26 +158,22 @@ def test_generate_e2e_task_enriches_raw_sheet_and_table_sink_with_na_fallback(tm
         conversion_file=conv_wb,
         sub_type="d-1",
         table_sink=lambda k, df: sunk.__setitem__(k, df.copy()),
-        agent_lookup_fn=_lookup,
+        agent_lookup_fn=_legacy_lookup,
     )
-
-    assert "TRK_DELAYED" in queried_ids
 
     wb = openpyxl.load_workbook(out_path)
     ws_raw = wb["raw_data"]
     hdrs = [c.value for c in ws_raw[1]]
-    assert hdrs == list(RAW_REQUIRED_COLUMNS) + [
-        "Agent_Name", "Casper_FHR_ID", "Fwd_Agent_Name", "Fwd_Agent_No"
-    ]
+    assert hdrs == list(RAW_OUTPUT_COLUMNS)
     assert ws_raw.cell(2, hdrs.index("Agent_Name") + 1).value == "Aman Singh"
     assert ws_raw.cell(2, hdrs.index("Casper_FHR_ID") + 1).value == "778899"
     assert ws_raw.cell(3, hdrs.index("Agent_Name") + 1).value == "NA"
     assert ws_raw.cell(3, hdrs.index("Casper_FHR_ID") + 1).value == "NA"
-    assert ws_raw.cell(4, hdrs.index("Agent_Name") + 1).value == "Should Not Match"
+    assert ws_raw.cell(4, hdrs.index("Agent_Name") + 1).value == "Delayed Fwd Agent"
     assert ws_raw.cell(4, hdrs.index("Casper_FHR_ID") + 1).value == "333"
     wb.close()
 
-    assert list(sunk["raw_data"]["Agent_Name"]) == ["Aman Singh", "NA", "Should Not Match"]
+    assert list(sunk["raw_data"]["Agent_Name"]) == ["Aman Singh", "NA", "Delayed Fwd Agent"]
     assert list(sunk["raw_data"]["Casper_FHR_ID"]) == ["778899", "NA", "333"]
 
 
