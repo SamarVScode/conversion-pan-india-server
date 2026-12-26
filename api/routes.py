@@ -1002,6 +1002,8 @@ async def export_e2e_escalation_xlsx(
     leg: Optional[str] = Query(None),
     status_status: Optional[str] = Query(None),
     casper_fhr_id: Optional[str] = Query(None),
+    agent_name: Optional[str] = Query(None),
+    dc: Optional[str] = Query(None),
     dimension: str = Query("dexter"),
     matrix_dimension: str = Query("region"),
     min_vol: int = Query(0, ge=0),
@@ -1021,6 +1023,8 @@ async def export_e2e_escalation_xlsx(
             "leg": leg,
             "status_status": status_status,
             "casper_fhr_id": casper_fhr_id,
+            "agent_name": agent_name,
+            "dc": dc,
         }
     )
     try:
