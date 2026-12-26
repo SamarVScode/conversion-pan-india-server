@@ -14,19 +14,18 @@ from core.supabase_store import (
 from generators.e2e_task_generator import _effective_leg as gen_effective_leg
 
 
-def test_not_reached_dc_delayed_category_is_excluded_case_insensitively():
+def test_not_reached_dc_delayed_category_is_included_as_forward():
     variants = (
         "Promise date crossed Not Reached DC",
         "promise date crossed not reached dc",
         "  PROMISE DATE CROSSED NOT REACHED DC  ",
     )
     for cat in variants:
-        assert _is_delayed_not_reached_category3(cat) is True
-        assert _effective_leg("DELAYED_DELIVERY", cat) == ""
-        assert _resolve_category3_leg(cat) == ""
-        assert gen_effective_leg(cat, "DELAYED_DELIVERY") == ""
+        assert _is_delayed_not_reached_category3(cat) is False
+        assert _effective_leg("DELAYED_DELIVERY", cat) == "FORWARD"
+        assert _resolve_category3_leg(cat) == "FORWARD"
+        assert gen_effective_leg(cat, "DELAYED_DELIVERY") == "FORWARD"
 
-    # Reached-DC delayed tickets still count toward Forward
     reached = "Promise date crossed Reached DC"
     assert _is_delayed_not_reached_category3(reached) is False
     assert _effective_leg("DELAYED_DELIVERY", reached) == "FORWARD"
@@ -34,7 +33,7 @@ def test_not_reached_dc_delayed_category_is_excluded_case_insensitively():
     assert gen_effective_leg(reached, "DELAYED_DELIVERY") == "FORWARD"
 
 
-def test_agent_task_accumulation_drops_not_reached_dc_rows():
+def test_agent_task_accumulation_includes_not_reached_dc_rows():
     agg = {}
     SupabaseStore._accumulate_agent_task_row(
         agg,
@@ -46,8 +45,6 @@ def test_agent_task_accumulation_drops_not_reached_dc_rows():
         "GRM-BDS",
         "Promise date crossed Not Reached DC",
     )
-    assert agg == {}
-
     SupabaseStore._accumulate_agent_task_row(
         agg,
         "2026-12-21",
@@ -59,5 +56,5 @@ def test_agent_task_accumulation_drops_not_reached_dc_rows():
         "Promise date crossed Reached DC",
     )
     entry = agg[("101", "Agent A", "GUR", "GRM-BDS")]
-    assert entry["forward_task"] == 1
-    assert entry["total_task"] == 1
+    assert entry["forward_task"] == 2
+    assert entry["total_task"] == 2

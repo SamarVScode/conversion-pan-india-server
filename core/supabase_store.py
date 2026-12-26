@@ -158,9 +158,8 @@ _FORWARD_LEGS = {"FORWARD", "DELAYED_DELIVERY", "DELAYED DELIVERY"}
 
 
 def _is_delayed_not_reached_category3(cat3: Any) -> bool:
-    """Delayed tickets that never reached the DC are excluded from escalation counts."""
-    s = _normalize_cat3_str(cat3).casefold()
-    return bool(s) and s in _DELAYED_NOT_REACHED_CATEGORY_KEYS
+    """Inclusion policy updated: delayed 'Not Reached DC' tickets are now INCLUDED in counts as Forward."""
+    return False
 
 
 def _is_forward_leg(leg_val: Any) -> bool:
@@ -170,11 +169,8 @@ def _is_forward_leg(leg_val: Any) -> bool:
 def _effective_leg(leg_val: Any, cat3: Any = None) -> str:
     """Normalize a raw row's leg to the counting bucket.
 
-    DELAYED_DELIVERY counts as FORWARD, except the "Promise date crossed
-    Not Reached DC" category, which is excluded from counting entirely.
+    DELAYED_DELIVERY (including "Promise date crossed Not Reached DC") counts as FORWARD.
     """
-    if _is_delayed_not_reached_category3(cat3):
-        return ""
     s = (_to_clean_str(leg_val) or "").upper()
     if s in ("DELAYED_DELIVERY", "DELAYED DELIVERY"):
         return "FORWARD"
@@ -192,12 +188,10 @@ def _effective_leg(leg_val: Any, cat3: Any = None) -> str:
 def _resolve_category3_leg(cat3: Any) -> str:
     """Classify a `category_3` label into its counting leg (`FORWARD` or `REVERSE`).
 
-    Delayed-delivery categories count toward FORWARD; use `_is_delayed_category3`
-    when the original delayed flag is needed for display.
+    Delayed-delivery categories (including Not Reached DC) count toward FORWARD;
+    use `_is_delayed_category3` when the original delayed flag is needed for display.
     """
     s = _normalize_cat3_str(cat3).casefold()
-    if s in _DELAYED_NOT_REACHED_CATEGORY_KEYS:
-        return ""
     if s in _DELAYED_CATEGORY_KEYS:
         return "FORWARD"
     if s in _REVERSE_CATEGORY_KEYS:

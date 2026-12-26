@@ -130,8 +130,8 @@ def _is_delayed_row(row: Dict[str, Any]) -> bool:
 
 
 def _is_not_reached_dc_row(row: Dict[str, Any]) -> bool:
-    cat = " ".join(str(row.get("category_3") or "").split()).casefold()
-    return cat == "promise date crossed not reached dc"
+    """Inclusion policy updated: delayed 'Not Reached DC' tickets are now INCLUDED in exports."""
+    return False
 
 
 def _style_header_row(ws, row_idx: int, ncols: int, fill: PatternFill = _FILL_HDR, start_col: int = 1) -> None:

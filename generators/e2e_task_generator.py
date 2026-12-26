@@ -321,9 +321,8 @@ _EXCLUDED_DELAYED_NOT_REACHED_KEYS = {
 
 
 def _is_not_reached_dc_row(cat_val: Any) -> bool:
-    """Delayed tickets that never reached the DC are excluded from counts."""
-    cat_norm = " ".join(_clean_str(cat_val).split()).lower()
-    return bool(cat_norm) and cat_norm in _EXCLUDED_DELAYED_NOT_REACHED_KEYS
+    """Inclusion policy updated: delayed 'Not Reached DC' tickets are now INCLUDED in counts as Forward."""
+    return False
 
 
 def _is_delayed_task_row(cat_val: Any, leg_val: Any) -> bool:
@@ -337,10 +336,8 @@ def _is_delayed_task_row(cat_val: Any, leg_val: Any) -> bool:
 def _effective_leg(cat_val: Any, leg_val: Any) -> str:
     """Normalize a raw row to the counting leg.
 
-    DELAYED_DELIVERY counts as FORWARD, except "Promise date crossed Not Reached DC".
+    DELAYED_DELIVERY (including "Promise date crossed Not Reached DC") counts as FORWARD.
     """
-    if _is_not_reached_dc_row(cat_val):
-        return ""
     if _is_delayed_task_row(cat_val, leg_val):
         return "FORWARD"
     leg_str = _clean_str(leg_val).upper()
