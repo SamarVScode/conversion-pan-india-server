@@ -1,0 +1,18 @@
+name: Keep Render Server Awake
+
+on:
+  schedule:
+    # Ping every 12 minutes to stay ahead of Render free-tier 15-minute idle spin-down
+    - cron: "*/12 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping public root endpoint
+        run: |
+          curl -fsS --retry 3 --retry-delay 10 --max-time 60 \
+            https://conversion-pan-india-server.onrender.com/
+          echo ""
