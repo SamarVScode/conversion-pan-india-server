@@ -1055,7 +1055,6 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
         "categories": [],
         "data_statuses": [],
         "statuses": [],
-        "cts_cohorts": [],
     }
     unconf_sum = unconf.get_escalation_summary()
     assert unconf_sum["success"] is False
@@ -1148,7 +1147,6 @@ def test_update_ingest_gsheet_url_and_e2e_analytics(monkeypatch):
         "categories": ["FWD_Alpha", "REV_Zeta"],
         "data_statuses": ["OK", "Zero OFP"],
         "statuses": [],
-        "cts_cohorts": [],
     }
 
     # 3. get_escalation_summary (canonical e2e_dexter_task_per_1k across KPIs/by_region/by_source_dc/by_dexter/daily_trend)
@@ -1804,13 +1802,13 @@ def test_escalation_intelligence_canonicalization_exclusion_trends_matrix_and_hu
     assert dict(raw_calls[-1])["order"] == "report_date.desc,id.desc"
     assert dict(raw_calls[-1])["limit"] == "50"
 
-    # 6. Raw search with al/cl, cts_cohort (delayed rows included by default)
+    # 6. Raw search with al/cl (delayed rows included by default)
     raw_excl = store.query_raw_search(
         start_date="2026-12-14",
         end_date="2026-12-14",
-        filters={"al": "abdul kuthush", "cts_cohort": "D0"},
+        filters={"al": "abdul kuthush"},
     )
-    assert [r["final_tracking_no"] for r in raw_excl] == ["TRK-101", "TRK-103"]
+    assert [r["final_tracking_no"] for r in raw_excl] == ["TRK-101", "TRK-102", "TRK-103"]
     assert raw_excl[0]["al"] == "Abdul Kuthush"
 
     raw_incl = store.query_raw_search(
@@ -1855,7 +1853,7 @@ def test_escalation_intelligence_canonicalization_exclusion_trends_matrix_and_hu
     assert client.get("/e2e-task/escalation-hub-detail?dexter=%20", headers=headers).status_code == 400
 
     r_raw = client.get(
-        "/e2e-task/raw-search?start_date=2026-12-14&end_date=2026-12-14&al=abdul%20kuthush&cts_cohort=D0&exclude_delayed=true",
+        "/e2e-task/raw-search?start_date=2026-12-14&end_date=2026-12-14&al=abdul%20kuthush&exclude_delayed=true",
         headers=headers,
     )
     assert r_raw.status_code == 200
@@ -1986,12 +1984,12 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
 
     store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
 
-    # 1. get_e2e_filters includes statuses & cts_cohorts from non-delayed rows (excludes DelayedOnlyStatus/Deboard)
+    # 1. get_e2e_filters includes statuses from raw rows
     flt = store.get_e2e_filters(start_date="2026-12-07", end_date="2026-12-14")
     assert flt["statuses"] == ["Closed", "Confirmation Pending", "DelayedOnlyStatus", "Open", "Re-opened"]
-    assert flt["cts_cohorts"] == ["Deboard", "Fair", "High Friction", "Low Friction", "Trusted"]
+    assert "cts_cohorts" not in flt
     raw_sel = dict(raw_requests[-1][0])["select"]
-    assert raw_sel == "status_status,cts_cohort,leg_flag"
+    assert raw_sel == "status_status,leg_flag"
     assert dict(raw_requests[-1][0])["limit"] == "1000"  # first page of 2000 limit (<1000 returned)
 
     # 2. get_escalation_trend (scoped by AL, weighted sums, with and without cat3)
@@ -2080,7 +2078,7 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
     assert backlog["open_pct"] == 80.0
     assert "total_mrp_at_risk" not in backlog
     assert len(backlog["by_status"]) == 5
-    assert len(backlog["by_cohort"]) == 5
+    assert "by_cohort" not in backlog
     assert backlog["by_al_backlog"][0]["al"] == "AL_North"
     assert backlog["by_al_backlog"][0]["open_count"] == 4
     assert backlog["by_source_dc_backlog"][0]["source_dc"] == "GUR"

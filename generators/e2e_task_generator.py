@@ -62,7 +62,6 @@ RAW_REQUIRED_COLUMNS: List[str] = [
     "City",
     "AL",
     "CL",
-    "cts_cohort",
     "Final_Tracking_No",
     "Dexter",
     "fwd_agent_no",
@@ -123,7 +122,6 @@ RAW_COLUMN_ALIASES: Dict[str, Tuple[str, ...]] = {
     "City": ("City", "city", "city_name"),
     "AL": ("AL", "al", "area_lead", "area lead", "area_leader", "arealead"),
     "CL": ("CL", "cl", "cluster_lead", "cluster lead", "cluster_leader", "clusterlead"),
-    "cts_cohort": ("cts_cohort", "cts cohort", "ctscohort", "cohort", "age_cohort", "aging_cohort"),
     "Final_Tracking_No": ("Final_Tracking_No", "final tracking no", "final_tracking_no", "tracking_no", "tracking_id", "awb", "awb_no", "waybill"),
     "Dexter": ("Dexter", "dexter", "dexter_dc", "dexter dc", "dexter_hub", "dexter hub", "mini_dc", "mini dc", "minidc", "hub", "dc"),
     "fwd_agent_no": (
@@ -683,6 +681,7 @@ def _prepare_dexter_context(
     raw_df: Optional[pd.DataFrame],
     dexter_df: Optional[pd.DataFrame],
     dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None,
+    dc_mapping_lookup: Optional[Dict[str, str]] = None,
 ):
     """
     Build shared lookups from raw_df and dexter_df:
@@ -690,7 +689,17 @@ def _prepare_dexter_context(
     - dexter_info: dexter_key -> {display, source_dc, ofd, ofp}
     - raw_source_counts: dexter_key -> Counter of non-empty raw Source_DC
     - raw_display: dexter_key -> first seen trimmed Dexter label in raw_df
+
+    When `dc_mapping_lookup` is provided (`DEXTER_UPPER -> canonical Source_DC`),
+    it is strictly authoritative for parent-child Source_DC ownership.
     """
+    strict_map: Dict[str, str] = {}
+    if dc_mapping_lookup:
+        for dk, sv in dc_mapping_lookup.items():
+            dk_clean = _clean_str(dk).upper()
+            sv_clean = _clean_str(sv)
+            if dk_clean and sv_clean:
+                strict_map[dk_clean] = sv_clean
     hierarchy_by_dc: Dict[str, List[str]] = {}
     raw_source_counts: Dict[str, Counter] = defaultdict(Counter)
     raw_display: Dict[str, str] = {}
@@ -782,7 +791,9 @@ def _prepare_dexter_context(
     def resolve_meta(dex_key: str) -> Tuple[str, str, str, str]:
         info = dexter_info.get(dex_key)
         display_name = (info["display"] if info else "") or raw_display.get(dex_key, dex_key)
-        canonical_src = info["source_dc"] if info else ""
+        canonical_src = strict_map.get(dex_key, "")
+        if not canonical_src:
+            canonical_src = info["source_dc"] if info else ""
         if not canonical_src:
             counts = raw_source_counts.get(dex_key)
             if counts:
@@ -813,13 +824,17 @@ def build_dexter_task_per_1k(
     dexter_df: Optional[pd.DataFrame],
     report_date: Optional[str],
     dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None,
+    dc_mapping_lookup: Optional[Dict[str, str]] = None,
 ) -> pd.DataFrame:
     """
     Build the dexter_task_per_1k summary DataFrame combining raw task counts
     with Dexter OFD/OFP denominators via FULL OUTER JOIN on Dexter.
     """
     dexter_info, raw_display, resolve_meta = _prepare_dexter_context(
-        raw_df, dexter_df, dc_hierarchy_fallback=dc_hierarchy_fallback
+        raw_df,
+        dexter_df,
+        dc_hierarchy_fallback=dc_hierarchy_fallback,
+        dc_mapping_lookup=dc_mapping_lookup,
     )
 
     fwd_counts: Counter = Counter()
@@ -904,22 +919,27 @@ def _collect_dc_denominators(
     dc_info: Dict[str, Dict[str, Any]],
     covered_norm_keys: set,
     skip_covered: bool = False,
+    dc_mapping_lookup: Optional[Dict[str, str]] = None,
 ) -> None:
-    """Aggregate OFD/OFP by exact uppercased Source_DC (preserving CAR vs CAR-KHR)."""
+    """Aggregate OFD/OFP by canonical Source_DC (strictly per dc_mapping when provided)."""
     if df is None or df.empty:
         return
     src_col = _find_col(df.columns, ("source_dc", "source dc", "sourcedc", "dc", "dc_code"))
     if not src_col:
         return
+    dex_col = _find_col(df.columns, ("dexter", "dc")) if dc_mapping_lookup else None
     ofd_col = _find_col(df.columns, ("ofd",))
     ofp_col = _find_col(df.columns, ("ofp",))
 
     s_vals = df[src_col].tolist()
+    d_vals = df[dex_col].tolist() if dex_col else [None] * len(df)
     ofd_vals = df[ofd_col].tolist() if ofd_col else [0] * len(df)
     ofp_vals = df[ofp_col].tolist() if ofp_col else [0] * len(df)
 
-    for s_v, ofd_v, ofp_v in zip(s_vals, ofd_vals, ofp_vals):
-        src_str = _clean_str(s_v)
+    for s_v, d_v, ofd_v, ofp_v in zip(s_vals, d_vals, ofd_vals, ofp_vals):
+        dex_str = _clean_str(d_v)
+        mapped_src = dc_mapping_lookup.get(dex_str.upper(), "") if (dc_mapping_lookup and dex_str) else ""
+        src_str = mapped_src or _clean_str(s_v)
         if not src_str:
             continue
         src_key = src_str.upper()
@@ -946,22 +966,55 @@ def build_source_dc_task_per_1k(
     dexter_df: Optional[pd.DataFrame] = None,
     report_date: Optional[str] = None,
     dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None,
+    dc_mapping_lookup: Optional[Dict[str, str]] = None,
 ) -> pd.DataFrame:
     """
     Build the Source_DC task_per_1k summary DataFrame aligned to e2e_task_per_1k
     (8 columns: Date, Source_DC, OFD, Forward_Task, Fwd_Task_per_1k, OFP,
-    Reverse_Task, Rev_Task_per_1k). Counts raw_data by Source_DC without alias
-    collapsing (keeping CAR-KHR separate) and prefers Dexter_View grouped by
-    Source_DC for unmerged OFD/OFP denominators, falling back to DC_View.
+    Reverse_Task, Rev_Task_per_1k).
+
+    When `dc_mapping_lookup` is provided, every row's parent Source_DC is strictly
+    resolved from `dc_mapping[Dexter]` so e2e_task_per_1k reconciles 100% with
+    sum(e2e_dexter_task_per_1k).
     """
+    strict_map: Dict[str, str] = {}
+    if dc_mapping_lookup:
+        for dk, sv in dc_mapping_lookup.items():
+            dk_clean = _clean_str(dk).upper()
+            sv_clean = _clean_str(sv)
+            if dk_clean and sv_clean:
+                strict_map[dk_clean] = sv_clean
+
+    # Fall back to dexter_df's Source_DC mapping when dc_mapping_lookup is absent
+    resolve_meta = None
+    if strict_map or (dexter_df is not None and not dexter_df.empty):
+        _, _, resolve_meta = _prepare_dexter_context(
+            raw_df,
+            dexter_df,
+            dc_hierarchy_fallback=dc_hierarchy_fallback,
+            dc_mapping_lookup=strict_map or None,
+        )
+
     dc_info: Dict[str, Dict[str, Any]] = {}
     covered_norm_keys: set = set()
 
-    # 1. Prefer Dexter_View grouped by exact Source_DC (preserves CAR vs CAR-KHR)
+    # 1. Prefer Dexter_View grouped by canonical Source_DC
     has_dexter_denom = dexter_df is not None and not dexter_df.empty
-    _collect_dc_denominators(dexter_df, dc_info, covered_norm_keys, skip_covered=False)
+    _collect_dc_denominators(
+        dexter_df,
+        dc_info,
+        covered_norm_keys,
+        skip_covered=False,
+        dc_mapping_lookup=strict_map or None,
+    )
     # 2. Fill any remaining DCs (or all DCs when dexter_df is absent) from DC_View
-    _collect_dc_denominators(dc_df, dc_info, covered_norm_keys, skip_covered=has_dexter_denom)
+    _collect_dc_denominators(
+        dc_df,
+        dc_info,
+        covered_norm_keys,
+        skip_covered=has_dexter_denom,
+        dc_mapping_lookup=strict_map or None,
+    )
 
     raw_display: Dict[str, str] = {}
     fwd_counts: Counter = Counter()
@@ -969,11 +1022,20 @@ def build_source_dc_task_per_1k(
 
     if raw_df is not None and not raw_df.empty:
         src_vals = raw_df["Source_DC"].tolist() if "Source_DC" in raw_df.columns else [None] * len(raw_df)
+        dex_vals = raw_df["Dexter"].tolist() if "Dexter" in raw_df.columns else [None] * len(raw_df)
         leg_vals = raw_df["leg_flag"].tolist() if "leg_flag" in raw_df.columns else [None] * len(raw_df)
         cat_vals = raw_df["category_3"].tolist() if "category_3" in raw_df.columns else [None] * len(raw_df)
 
-        for src_v, leg_v, cat_v in zip(src_vals, leg_vals, cat_vals):
-            src_str = _clean_str(src_v)
+        for src_v, dex_v, leg_v, cat_v in zip(src_vals, dex_vals, leg_vals, cat_vals):
+            dex_str = _clean_str(dex_v)
+            src_str = ""
+            if dex_str and strict_map:
+                src_str = strict_map.get(dex_str.upper(), "")
+            if not src_str and dex_str and resolve_meta is not None and strict_map:
+                _, _, resolved_src, _ = resolve_meta(dex_str.upper())
+                src_str = resolved_src
+            if not src_str:
+                src_str = _clean_str(src_v)
             if not src_str:
                 continue
             src_key = src_str.upper()
@@ -1032,6 +1094,7 @@ def build_dexter_category_3(
     dexter_df: Optional[pd.DataFrame],
     report_date: Optional[str],
     dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None,
+    dc_mapping_lookup: Optional[Dict[str, str]] = None,
 ) -> pd.DataFrame:
     """
     Build the dexter_category_3 pivot table across all raw_df rows, ordering
@@ -1040,7 +1103,10 @@ def build_dexter_category_3(
     """
     base_cols = ["Date", "Region", "City", "Source_DC", "Dexter"]
     _, raw_display, resolve_meta = _prepare_dexter_context(
-        raw_df, dexter_df, dc_hierarchy_fallback=dc_hierarchy_fallback
+        raw_df,
+        dexter_df,
+        dc_hierarchy_fallback=dc_hierarchy_fallback,
+        dc_mapping_lookup=dc_mapping_lookup,
     )
 
     if raw_df is None or raw_df.empty or not raw_display:
@@ -1353,6 +1419,7 @@ def generate_e2e_task_report(
     dexter_view_by_date: Optional[Dict[str, Optional[pd.DataFrame]]] = None,
     dexter_view_resolver: Optional[Callable[[str], Optional[pd.DataFrame]]] = None,
     report_meta: Optional[Dict[str, Any]] = None,
+    dc_mapping_lookup: Optional[Dict[str, str]] = None,
 ) -> Path:
     """
     Generate the E2E Task Report workbook.
@@ -1390,6 +1457,20 @@ def generate_e2e_task_report(
 
     raw_df = extract_filtered_raw_data(task_path)
     report_date = _extract_date_from_df(raw_df, ("t_created_date", "date")) or extract_e2e_task_report_date(task_path)
+
+    # Strictly enforce parent-child Source_DC ownership per dc_mapping when provided
+    strict_dc_map: Dict[str, str] = {}
+    if dc_mapping_lookup:
+        for dk, sv in dc_mapping_lookup.items():
+            dk_clean = _clean_str(dk).upper()
+            sv_clean = _clean_str(sv)
+            if dk_clean and sv_clean:
+                strict_dc_map[dk_clean] = sv_clean
+        if strict_dc_map and "Dexter" in raw_df.columns and "Source_DC" in raw_df.columns and len(raw_df) > 0:
+            raw_df["Source_DC"] = [
+                strict_dc_map.get(_clean_str(d_v).upper(), s_v)
+                for d_v, s_v in zip(raw_df["Dexter"].tolist(), raw_df["Source_DC"].tolist())
+            ]
 
     raw_df = enrich_raw_with_agent_columns(raw_df)
     if agent_lookup_fn is not None:
@@ -1495,16 +1576,25 @@ def generate_e2e_task_report(
             dexter_df=dex_date_df,
             report_date=display_date,
             dc_hierarchy_fallback=dc_hierarchy_fallback,
+            dc_mapping_lookup=strict_dc_map or None,
         )
         task_frames.append((iso or None, task_df))
 
         df_dexter_1k = build_dexter_task_per_1k(
-            raw_date_df, dex_date_df, display_date, dc_hierarchy_fallback=dc_hierarchy_fallback
+            raw_date_df,
+            dex_date_df,
+            display_date,
+            dc_hierarchy_fallback=dc_hierarchy_fallback,
+            dc_mapping_lookup=strict_dc_map or None,
         )
         dex1k_frames.append((iso or None, df_dexter_1k))
 
         df_dexter_cat3 = build_dexter_category_3(
-            raw_date_df, dex_date_df, display_date, dc_hierarchy_fallback=dc_hierarchy_fallback
+            raw_date_df,
+            dex_date_df,
+            display_date,
+            dc_hierarchy_fallback=dc_hierarchy_fallback,
+            dc_mapping_lookup=strict_dc_map or None,
         )
         cat3_frames.append((iso or None, df_dexter_cat3))
 

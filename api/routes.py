@@ -659,7 +659,6 @@ async def search_e2e_raw_data(
     city: Optional[str] = Query(None),
     al: Optional[str] = Query(None),
     cl: Optional[str] = Query(None),
-    cts_cohort: Optional[str] = Query(None),
     status_status: Optional[str] = Query(None),
     casper_fhr_id: Optional[str] = Query(None),
     agent_name: Optional[str] = Query(None),
@@ -681,7 +680,6 @@ async def search_e2e_raw_data(
             "city": city,
             "al": al,
             "cl": cl,
-            "cts_cohort": cts_cohort,
             "status_status": status_status,
             "casper_fhr_id": casper_fhr_id,
             "agent_name": agent_name,
@@ -848,7 +846,7 @@ async def get_e2e_escalation_hub_detail(
     dexter: str = Query(...),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
-    raw_limit: int = Query(150, ge=1, le=1000),
+    raw_limit: int = Query(500, ge=1, le=2000),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
@@ -869,7 +867,7 @@ async def get_e2e_source_dc_detail(
     source_dc: str = Query(...),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
-    raw_limit: int = Query(150, ge=1, le=1000),
+    raw_limit: int = Query(500, ge=1, le=2000),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
@@ -891,7 +889,7 @@ async def get_e2e_top_agents(
     dexter: Optional[str] = Query(None),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
-    limit: int = Query(10, ge=1, le=100),
+    limit: int = Query(100, ge=1, le=500),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
@@ -1003,7 +1001,6 @@ async def export_e2e_escalation_xlsx(
     category_3: Optional[str] = Query(None),
     leg: Optional[str] = Query(None),
     status_status: Optional[str] = Query(None),
-    cts_cohort: Optional[str] = Query(None),
     casper_fhr_id: Optional[str] = Query(None),
     dimension: str = Query("dexter"),
     matrix_dimension: str = Query("region"),
@@ -1023,7 +1020,6 @@ async def export_e2e_escalation_xlsx(
             "category_3": category_3,
             "leg": leg,
             "status_status": status_status,
-            "cts_cohort": cts_cohort,
             "casper_fhr_id": casper_fhr_id,
         }
     )

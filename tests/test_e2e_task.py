@@ -197,7 +197,7 @@ def test_raw_keyword_sheet_discovery_and_15_col_filtering(tmp_path):
 
     raw_df = extract_filtered_raw_data(task_path)
     assert list(raw_df.columns) == RAW_REQUIRED_COLUMNS
-    assert len(raw_df.columns) == 18
+    assert len(raw_df.columns) == 17
     assert "extra_col_before" not in raw_df.columns
     assert "extra_col_after" not in raw_df.columns
     for removed_col in ("Manager", "GM", "Cluster", "city_name_fk"):
@@ -830,7 +830,6 @@ def _raw_row_with_agents(
             "City": city,
             "AL": "AL1",
             "CL": "CL1",
-            "cts_cohort": "D0",
             "Final_Tracking_No": final,
             "Dexter": dexter,
             "fwd_agent_no": fwd_no,

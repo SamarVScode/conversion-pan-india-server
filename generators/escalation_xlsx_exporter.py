@@ -101,7 +101,6 @@ _TICKET_COLS: List[Tuple[str, str, int]] = [
     ("Leg", "leg_flag", 18),
     ("Category 3", "category_3", 36),
     ("Status", "status_status", 14),
-    ("CTS Cohort", "cts_cohort", 14),
     ("Source DC", "source_dc", 12),
     ("Dexter", "dexter", 13),
     ("Region", "region", 11),
@@ -295,7 +294,7 @@ def _fetch_raw_tickets_split(
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
     """Fetch raw tickets and split into non-delayed vs DELAYED_DELIVERY (both included; delayed counts as Forward)."""
     raw_filters: Dict[str, Any] = {}
-    for k in ("region", "city", "al", "cl", "source_dc", "dexter", "category_3", "leg_flag", "status_status", "cts_cohort"):
+    for k in ("region", "city", "al", "cl", "source_dc", "dexter", "category_3", "leg_flag", "status_status"):
         if filters.get(k):
             raw_filters[k] = filters[k]
     if "leg" in filters and "leg_flag" not in raw_filters and str(filters["leg"]).upper() in ("FORWARD", "REVERSE"):
@@ -493,7 +492,7 @@ def _build_ticket_summary_sheet(
                 if ri % 2 == 1:
                     cell.fill = _FILL_ALT
 
-    # Right panel: Status Breakdown & CTS Cohort Breakdown (when tickets exist)
+    # Right panel: Status Breakdown (when tickets exist)
     if has_tickets:
         _section_banner(ws, 4, "4. Backlog Status Breakdown", 9, 7)
         for ci, h in enumerate(("Status", "Count", "Share %"), start=7):
@@ -520,40 +519,7 @@ def _build_ticket_summary_sheet(
             c.fill = _FILL_SEC
             c.border = _BORDER_ALL
 
-        ch_sec = st_tot + 2
-        _section_banner(ws, ch_sec, "5. CTS Cohort Breakdown", 10, 7)
-        for ci, h in enumerate(("CTS Cohort", "Total", "Open", "Closed"), start=7):
-            ws.cell(row=ch_sec + 1, column=ci, value=h)
-        _style_header_row(ws, ch_sec + 1, 4, start_col=7)
-
-        co_counts = Counter((_to_clean_str(r.get("cts_cohort")) or "Unknown") for r in non_delayed)
-        co_items = sorted(co_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        ch_start = ch_sec + 2
-        ch_tot = ch_start + len(co_items)
-        for i, (co_name, _) in enumerate(co_items):
-            ri = ch_start + i
-            ws.cell(row=ri, column=7, value=co_name).font = _F_REG
-            if co_name == "Unknown":
-                ws.cell(row=ri, column=8, value=f"=COUNTBLANK(Tickets_NonDelayed!$J$2:$J${nd_last})").number_format = "#,##0"
-                ws.cell(row=ri, column=9, value=f'=COUNTIFS(Tickets_NonDelayed!$J$2:$J${nd_last},"",Tickets_NonDelayed!$I$2:$I${nd_last},"Open")').number_format = "#,##0"
-                ws.cell(row=ri, column=10, value=f'=COUNTIFS(Tickets_NonDelayed!$J$2:$J${nd_last},"",Tickets_NonDelayed!$I$2:$I${nd_last},"Closed")').number_format = "#,##0"
-            else:
-                ws.cell(row=ri, column=8, value=f"=COUNTIF(Tickets_NonDelayed!$J$2:$J${nd_last},G{ri})").number_format = "#,##0"
-                ws.cell(row=ri, column=9, value=f'=COUNTIFS(Tickets_NonDelayed!$J$2:$J${nd_last},G{ri},Tickets_NonDelayed!$I$2:$I${nd_last},"Open")').number_format = "#,##0"
-                ws.cell(row=ri, column=10, value=f'=COUNTIFS(Tickets_NonDelayed!$J$2:$J${nd_last},G{ri},Tickets_NonDelayed!$I$2:$I${nd_last},"Closed")').number_format = "#,##0"
-            for col in range(7, 11):
-                ws.cell(row=ri, column=col).border = _BORDER_ALL
-        ws.cell(row=ch_tot, column=7, value="Total")
-        ws.cell(row=ch_tot, column=8, value=f"=SUM(H{ch_start}:H{ch_tot-1})").number_format = "#,##0"
-        ws.cell(row=ch_tot, column=9, value=f"=SUM(I{ch_start}:I{ch_tot-1})").number_format = "#,##0"
-        ws.cell(row=ch_tot, column=10, value=f"=SUM(J{ch_start}:J{ch_tot-1})").number_format = "#,##0"
-        for col in range(7, 11):
-            c = ws.cell(row=ch_tot, column=col)
-            c.font = _F_BOLD
-            c.fill = _FILL_SEC
-            c.border = _BORDER_ALL
-
-    _auto_col_widths(ws, {1: 38, 2: 18, 3: 38, 4: 16, 5: 13, 6: 4, 7: 18, 8: 11, 9: 11, 10: 14})
+    _auto_col_widths(ws, {1: 38, 2: 18, 3: 38, 4: 16, 5: 13, 6: 4, 7: 18, 8: 11, 9: 11})
 
 
 def _add_hub_ledger_sheet(wb: Workbook, title: str, hubs: Sequence[Dict[str, Any]], banner_sub: str) -> None:

@@ -895,6 +895,17 @@ def background_e2e_task_job(
                 log.warning(f"Could not load d1_dexter_view for {iso_date}: {res_err}")
                 return None
 
+        dc_mapping_lookup: Dict[str, str] = {}
+        if should_persist_supabase:
+            try:
+                for mr in store.get_dc_mapping():
+                    dc_code = str(mr.get("dc_code") or "").strip().upper()
+                    src_dc = str(mr.get("source_dc") or "").strip()
+                    if dc_code and src_dc:
+                        dc_mapping_lookup[dc_code] = src_dc
+            except Exception as map_err:
+                log.warning(f"Could not load dc_mapping for strict parent-child lookup: {map_err}")
+
         job["progress"] = "Generating E2E Task Report..."
         _set_job(job_id, job)
 
@@ -912,6 +923,7 @@ def background_e2e_task_job(
             dexter_view_fallback=dexter_view_fallback,
             dexter_view_resolver=_dexter_view_resolver if should_persist_supabase else None,
             report_meta=report_meta,
+            dc_mapping_lookup=dc_mapping_lookup or None,
         )
         if report_meta.get("report_date"):
             report_date = report_meta["report_date"]
