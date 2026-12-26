@@ -1286,7 +1286,7 @@ async def get_e2e_agent_analytics(
     category_3: Optional[str] = Query(None),
     leg: Optional[str] = Query(None),
     q: Optional[str] = Query(None),
-    limit: int = Query(15000, ge=100, le=50000),
+    limit: int = Query(15000, ge=1, le=50000),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     """Return hierarchical Pan-India -> Region -> CL -> AL -> Source DC -> Dexter -> Agent analytics."""
@@ -1311,6 +1311,43 @@ async def get_e2e_agent_analytics(
             granularity=granularity,
             filters=clean_filters,
             limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/e2e-task/category-3-detail")
+async def get_e2e_category_3_detail(
+    category_3: str = Query(..., min_length=1),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    region: Optional[str] = Query(None),
+    cl: Optional[str] = Query(None),
+    al: Optional[str] = Query(None),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    raw_limit: int = Query(500, ge=1, le=2000),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    """Return full hierarchical breakdown (Region/CL/AL/Source DC/Dexter/Agents/Tickets) for one Category 3."""
+    store = _get_configured_supabase_store()
+    clean_filters = _clean_route_filters(
+        {
+            "region": region,
+            "cl": cl,
+            "al": al,
+            "source_dc": source_dc,
+            "dexter": dexter,
+        }
+    )
+    try:
+        return await _run_supabase_async(
+            store.get_category_3_detail,
+            category_3=category_3,
+            start_date=start_date,
+            end_date=end_date,
+            filters=clean_filters,
+            raw_limit=raw_limit,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
