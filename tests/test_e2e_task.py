@@ -250,8 +250,8 @@ def test_dexter_task_per_1k_full_outer_join_statuses_and_canonical_dc(tmp_path):
     assert grm["Region"] == "North"
     assert grm["City"] == "Gurgaon"
     assert grm["OFD"] == 500
-    assert grm["Forward_Task"] == 3
-    assert grm["Fwd_Task_per_1k"] == pytest.approx(6.0)
+    assert grm["Forward_Task"] == 2
+    assert grm["Fwd_Task_per_1k"] == pytest.approx(4.0)
     assert grm["OFP"] == 200
     assert grm["Reverse_Task"] == 1
     assert grm["Rev_Task_per_1k"] == pytest.approx(5.0)
@@ -309,7 +309,7 @@ def test_dexter_category_3_canonical_grouping_leg_order_and_grand_total(tmp_path
     df_cat3 = build_dexter_category_3(raw_df, dexter_df, "16-12-2026")
     expected_cols = [
         "Date", "Region", "City", "Source_DC", "Dexter",
-        "FWD_Alpha", "FWD_Beta", "REV_Zeta", "DEL_Omega", "Grand Total",
+        "FWD_Alpha", "FWD_Beta", "REV_Zeta", "Grand Total",
     ]
     assert list(df_cat3.columns) == expected_cols
 
@@ -318,8 +318,8 @@ def test_dexter_category_3_canonical_grouping_leg_order_and_grand_total(tmp_path
     assert by_dex["GRM-BDS"]["FWD_Alpha"] == 1
     assert by_dex["GRM-BDS"]["FWD_Beta"] == 1
     assert by_dex["GRM-BDS"]["REV_Zeta"] == 1
-    assert by_dex["GRM-BDS"]["DEL_Omega"] == 1
-    assert by_dex["GRM-BDS"]["Grand Total"] == 4
+    assert "DEL_Omega" not in by_dex["GRM-BDS"]
+    assert by_dex["GRM-BDS"]["Grand Total"] == 3
 
     assert by_dex["GUR"]["FWD_Beta"] == 1
     assert by_dex["GUR"]["Grand Total"] == 1
@@ -756,10 +756,10 @@ def test_raw_only_sheet_synonyms_fuzzy_headers_and_source_dc_ei(tmp_path):
     by_src = df_src_1k.set_index("Source_DC").to_dict(orient="index")
     assert set(by_src.keys()) == {"GUR", "GUI", "CAR", "CAR-KHR", "ORPHAN-DC"}
 
-    # GUR gets 4 Forward (2 FORWARD + delayed-category row + DELAYED_DELIVERY row) and 1 Reverse
-    assert by_src["GUR"]["Forward_Task"] == 4
+    # GUR gets 2 Forward (DELAYED_DELIVERY excluded from EI) and 1 Reverse
+    assert by_src["GUR"]["Forward_Task"] == 2
     assert by_src["GUR"]["Reverse_Task"] == 1
-    assert by_src["GUR"]["Fwd_Task_per_1k"] == pytest.approx(8.0)
+    assert by_src["GUR"]["Fwd_Task_per_1k"] == pytest.approx(4.0)
     assert by_src["GUR"]["Rev_Task_per_1k"] == pytest.approx(5.0)
 
     assert by_src["GUI"]["Forward_Task"] == 1
@@ -776,10 +776,10 @@ def test_raw_only_sheet_synonyms_fuzzy_headers_and_source_dc_ei(tmp_path):
     assert by_src["ORPHAN-DC"]["Forward_Task"] == 1
     assert by_src["ORPHAN-DC"]["Fwd_Task_per_1k"] is None
 
-    # Dexter EI counts delayed-delivery rows (both delayed category and DELAYED_DELIVERY leg) in Forward
+    # Dexter EI excludes delayed-delivery rows (both delayed category and DELAYED_DELIVERY leg)
     df_dex_1k = build_dexter_task_per_1k(raw_df, dexter_df, "18-12-2026")
     by_dex = df_dex_1k.set_index("Dexter").to_dict(orient="index")
-    assert by_dex["GRM-BDS"]["Forward_Task"] == 4
+    assert by_dex["GRM-BDS"]["Forward_Task"] == 2
     assert by_dex["GRM-BDS"]["Reverse_Task"] == 1
 
     # 4. End-to-end raw-only workbook (NO task_per_1k sheet!) + conversion tracker
@@ -802,7 +802,7 @@ def test_raw_only_sheet_synonyms_fuzzy_headers_and_source_dc_ei(tmp_path):
     src_idx = t1k_headers.index("Source_DC") + 1
     fwd_idx = t1k_headers.index("Forward_Task") + 1
     t1k_map = {ws_t1k.cell(row=r, column=src_idx).value: ws_t1k.cell(row=r, column=fwd_idx).value for r in range(2, ws_t1k.max_row + 1)}
-    assert t1k_map["GUR"] == 4
+    assert t1k_map["GUR"] == 2
     assert t1k_map["GUI"] == 1
     wb.close()
 

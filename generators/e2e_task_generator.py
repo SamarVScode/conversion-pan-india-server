@@ -334,12 +334,12 @@ def _is_delayed_task_row(cat_val: Any, leg_val: Any) -> bool:
 
 
 def _effective_leg(cat_val: Any, leg_val: Any) -> str:
-    """Normalize a raw row to the counting leg.
+    """Normalize a raw row to the EI counting leg.
 
-    DELAYED_DELIVERY (including "Promise date crossed Not Reached DC") counts as FORWARD.
+    DELAYED_DELIVERY is strictly excluded from EI/task counts; only FORWARD and REVERSE count.
     """
     if _is_delayed_task_row(cat_val, leg_val):
-        return "FORWARD"
+        return ""
     leg_str = _clean_str(leg_val).upper()
     if leg_str in ("FORWARD", "REVERSE"):
         return leg_str
@@ -1125,7 +1125,7 @@ def build_dexter_category_3(
         cat_raw = _clean_str(cat_v)
         if not cat_raw:
             continue
-        if _is_not_reached_dc_row(cat_raw):
+        if _is_delayed_task_row(cat_raw, leg_v):
             continue
         cat_clean = " ".join(cat_raw.split())
         cat_key = cat_clean.lower()

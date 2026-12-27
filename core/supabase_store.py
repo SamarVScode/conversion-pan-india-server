@@ -154,11 +154,11 @@ _DELAYED_NOT_REACHED_CATEGORY_KEYS: Set[str] = {
     "promise date crossed not reached dc",
 }
 
-_FORWARD_LEGS = {"FORWARD", "DELAYED_DELIVERY", "DELAYED DELIVERY"}
+_FORWARD_LEGS = {"FORWARD"}
 
 
 def _is_delayed_not_reached_category3(cat3: Any) -> bool:
-    """Inclusion policy updated: delayed 'Not Reached DC' tickets are now INCLUDED in counts as Forward."""
+    """Deprecated helper retained for compatibility; all DELAYED_DELIVERY is now excluded from EI."""
     return False
 
 
@@ -167,19 +167,19 @@ def _is_forward_leg(leg_val: Any) -> bool:
 
 
 def _effective_leg(leg_val: Any, cat3: Any = None) -> str:
-    """Normalize a raw row's leg to the counting bucket.
+    """Normalize a raw row's leg to the EI counting bucket.
 
-    DELAYED_DELIVERY (including "Promise date crossed Not Reached DC") counts as FORWARD.
+    DELAYED_DELIVERY is strictly excluded from EI/task counts; only FORWARD and REVERSE count.
     """
     s = (_to_clean_str(leg_val) or "").upper()
     if s in ("DELAYED_DELIVERY", "DELAYED DELIVERY"):
-        return "FORWARD"
+        return ""
     if s in ("FORWARD", "REVERSE"):
         return s
     if s:
         return ""
     if _is_delayed_category3(cat3):
-        return "FORWARD"
+        return ""
     if _normalize_cat3_str(cat3).casefold() in _REVERSE_CATEGORY_KEYS:
         return "REVERSE"
     return ""
@@ -188,12 +188,11 @@ def _effective_leg(leg_val: Any, cat3: Any = None) -> str:
 def _resolve_category3_leg(cat3: Any) -> str:
     """Classify a `category_3` label into its counting leg (`FORWARD` or `REVERSE`).
 
-    Delayed-delivery categories (including Not Reached DC) count toward FORWARD;
-    use `_is_delayed_category3` when the original delayed flag is needed for display.
+    Delayed-delivery categories return `""` (excluded from EI/task counts).
     """
     s = _normalize_cat3_str(cat3).casefold()
     if s in _DELAYED_CATEGORY_KEYS:
-        return "FORWARD"
+        return ""
     if s in _REVERSE_CATEGORY_KEYS:
         return "REVERSE"
     return "FORWARD"
@@ -1116,7 +1115,7 @@ class SupabaseStore:
         dates_iso: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """Rebuild `e2e_agent_tasks` (60-day table) from matched rows in `e2e_raw_data`
-        (DELAYED_DELIVERY counts toward forward_task)."""
+        (FORWARD and REVERSE only; DELAYED_DELIVERY is excluded from EI/task counts)."""
         self._require_configured()
         if not self._supports_agent_tasks_table():
             return {
@@ -1155,7 +1154,7 @@ class SupabaseStore:
                     params=[
                         ("select", "leg_flag,agent_name,casper_fhr_id,source_dc,dexter,category_3"),
                         ("report_date", f"eq.{dt}"),
-                        ("leg_flag", "in.(FORWARD,REVERSE,DELAYED_DELIVERY)"),
+                        ("leg_flag", "in.(FORWARD,REVERSE)"),
                         ("agent_name", "neq.NA"),
                         ("agent_name", "not.is.null"),
                         ("order", "id.asc"),
@@ -1879,9 +1878,9 @@ class SupabaseStore:
         leg_filter_val = _to_clean_str(db_filters.get("leg_flag")) or ""
         leg_filter_up = leg_filter_val.upper()
         if leg_filter_up == "FORWARD":
-            db_filters["leg_flag"] = "in.(FORWARD,DELAYED_DELIVERY)"
+            db_filters["leg_flag"] = "eq.FORWARD"
         elif leg_filter_up in ("DELAYED_DELIVERY", "DELAYED DELIVERY"):
-            db_filters["leg_flag"] = "in.(DELAYED_DELIVERY)"
+            db_filters["leg_flag"] = "eq.DELAYED_DELIVERY"
         if exclude_delayed and "leg_flag" not in db_filters:
             db_filters["leg_flag"] = "neq.DELAYED_DELIVERY"
 
@@ -3012,9 +3011,11 @@ class SupabaseStore:
             if not norm_cat:
                 continue
             canon_cat = cat3_canon.get(norm_cat.casefold(), norm_cat)
-            if _is_delayed_not_reached_category3(canon_cat):
+            if _is_delayed_category3(canon_cat):
                 continue
             leg = _resolve_category3_leg(canon_cat)
+            if not leg:
+                continue
             prepared.append(
                 {
                     **r,
@@ -3555,7 +3556,7 @@ class SupabaseStore:
                     val = _to_clean_str(r.get(src_col))
                     if not val:
                         continue
-                    if out_key == "categories" and _is_delayed_not_reached_category3(val):
+                    if out_key == "categories" and _is_delayed_category3(val):
                         continue
                     sets[out_key].add(val)
 
@@ -5526,12 +5527,19 @@ class SupabaseStore:
         filtered = self._filter_rows_by_cf(
             enriched, clean_filters, ("al", "cl", "category_3")
         )
-        filtered = [
-            r for r in filtered if not _is_delayed_not_reached_category3(r.get("category_3"))
-        ]
         leg_vals = self._parse_filter_values_cf(
             clean_filters.get("leg_flag") or clean_filters.get("leg")
         )
+        include_delayed_bl = bool(
+            leg_vals and ("delayed_delivery" in leg_vals or "delayed delivery" in leg_vals)
+        )
+        if not include_delayed_bl:
+            filtered = [
+                r
+                for r in filtered
+                if (_to_clean_str(r.get("leg_flag")) or "").upper() not in ("DELAYED_DELIVERY", "DELAYED DELIVERY")
+                and not _is_delayed_category3(r.get("category_3"))
+            ]
         if leg_vals and leg_vals != {"all"}:
             def _matches_leg_filter(row: Dict[str, Any]) -> bool:
                 eff = _effective_leg(row.get("leg_flag"), row.get("category_3"))
@@ -5842,7 +5850,7 @@ class SupabaseStore:
             if isinstance(cc, dict):
                 for ck, cv in cc.items():
                     nc = _normalize_cat3_str(ck)
-                    if nc and not _is_delayed_not_reached_category3(nc):
+                    if nc and not _is_delayed_category3(nc):
                         all_cats_iter.append((nc, _to_clean_int(cv) or 1))
         cat3_canon = _build_case_canonical_map(all_cats_iter)
 
@@ -5957,7 +5965,7 @@ class SupabaseStore:
             for raw_ck, raw_cv in raw_cats.items():
                 nc = _normalize_cat3_str(raw_ck)
                 cnt = _to_clean_int(raw_cv) or 0
-                if not nc or cnt <= 0 or _is_delayed_not_reached_category3(nc):
+                if not nc or cnt <= 0 or _is_delayed_category3(nc):
                     continue
                 canon_c = cat3_canon.get(nc.casefold(), nc)
                 c_leg = _resolve_category3_leg(canon_c)
@@ -6504,7 +6512,7 @@ class SupabaseStore:
                 for ck, cv in cc.items():
                     nc = _normalize_cat3_str(ck)
                     cnt = _to_clean_int(cv) or 0
-                    if nc and cnt > 0 and not _is_delayed_not_reached_category3(nc):
+                    if nc and cnt > 0 and not _is_delayed_category3(nc):
                         cat_counter[nc] += cnt
                         db["cat3_tasks"] += cnt
 

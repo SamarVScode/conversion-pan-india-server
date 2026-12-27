@@ -376,28 +376,28 @@ def _build_ticket_summary_sheet(
     r_raw = r_idx + 8
 
     fwd_val: Any = (
-        f'=COUNTIF(Tickets!$G$2:$G${tk_last},"FORWARD")+COUNTIF(Tickets!$G$2:$G${tk_last},"DELAYED_DELIVERY")'
+        f'=COUNTIF(Tickets!$G$2:$G${tk_last},"FORWARD")'
         if has_tickets
         else fwd_fallback
     )
     rev_val: Any = f'=COUNTIF(Tickets!$G$2:$G${tk_last},"REVERSE")' if has_tickets else rev_fallback
     del_val: Any = f'=COUNTIF(Tickets!$G$2:$G${tk_last},"DELAYED_DELIVERY")' if has_tickets else 0
     tot_status: Any = (
-        f'=IF(B{r_tot}=COUNTA(Tickets!$B$2:$B${tk_last}),"MATCH","CHECK")'
+        f'=IF(B{r_tot}+B{r_del}=COUNTA(Tickets!$B$2:$B${tk_last}),"MATCH","CHECK")'
         if has_tickets
         else "SUMMARY"
     )
 
     kpi_defs = [
         (r_ofd, "OFD (Denominator)", int(ofd), "Self OFD volume", "", "#,##0", None),
-        (r_fwd, "Forward Tasks (incl. Delayed Delivery)", fwd_val, "FORWARD + DELAYED_DELIVERY" if has_tickets else "Server summary", "", "#,##0", None),
-        (r_fei, "Fwd EI (/1k)", f"=IF(B{r_ofd}>0,(B{r_fwd}/B{r_ofd})*1000,0)", "(Fwd incl. Delayed / OFD) × 1000 · Limit ≤ 2.49", f'=IF(B{r_fei}>2.49,"HIGH (> 2.49)","OK (≤ 2.49)")', "0.00", "fwd"),
+        (r_fwd, "Forward Tasks (excl. Delayed)", fwd_val, "FORWARD only (DELAYED_DELIVERY excluded)" if has_tickets else "Server summary", "", "#,##0", None),
+        (r_fei, "Fwd EI (/1k)", f"=IF(B{r_ofd}>0,(B{r_fwd}/B{r_ofd})*1000,0)", "(Fwd / OFD) × 1000 · Limit ≤ 2.49", f'=IF(B{r_fei}>2.49,"HIGH (> 2.49)","OK (≤ 2.49)")', "0.00", "fwd"),
         (r_ofp, "OFP (Denominator)", int(ofp), "Self OFP volume", "", "#,##0", None),
-        (r_rev, "Reverse Tasks", rev_val, "Tickets COUNTIF" if has_tickets else "Server summary", "", "#,##0", None),
+        (r_rev, "Reverse Tasks", rev_val, "REVERSE only" if has_tickets else "Server summary", "", "#,##0", None),
         (r_rei, "Rev EI (/1k)", f"=IF(B{r_ofp}>0,(B{r_rev}/B{r_ofp})*1000,0)", "(Rev / OFP) × 1000 · Limit ≤ 6.10", f'=IF(B{r_rei}>6.1,"HIGH (> 6.1)","OK (≤ 6.1)")', "0.00", "rev"),
-        (r_tot, "Total Tasks", f"=B{r_fwd}+B{r_rev}", "Forward (incl. Delayed) + Reverse", tot_status, "#,##0", "match"),
-        (r_del, "DELAYED_DELIVERY Rows (Included in Forward)", del_val, "Included in Tickets tab & Forward total", "INCLUDED", "#,##0", "excl"),
-        (r_raw, "Total Raw Rows", f"=B{r_tot}", "All tickets (Forward + Delayed + Reverse)", "", "#,##0", None),
+        (r_tot, "Total EI Tasks", f"=B{r_fwd}+B{r_rev}", "Forward + Reverse (excl. DELAYED_DELIVERY)", tot_status, "#,##0", "match"),
+        (r_del, "DELAYED_DELIVERY Rows (Audit Only)", del_val, "Viewable in Tickets tab; excluded from EI", "EXCLUDED", "#,##0", "excl"),
+        (r_raw, "Total Raw Rows (incl. Delayed)", f"=B{r_tot}+B{r_del}", "Forward + Reverse + Delayed Delivery", "", "#,##0", None),
     ]
     for ri, label, val, note, st, num_fmt, badge in kpi_defs:
         c1 = ws.cell(row=ri, column=1, value=label)
@@ -432,7 +432,7 @@ def _build_ticket_summary_sheet(
 
     # Section 2: Category 3 Breakdown
     cat_sec = r_raw + 2
-    _section_banner(ws, cat_sec, "2. Category 3 Breakdown (DELAYED_DELIVERY counts as FORWARD)", 5, 1)
+    _section_banner(ws, cat_sec, "2. Category 3 Breakdown (DELAYED_DELIVERY excluded from EI)", 5, 1)
     for ci, h in enumerate(("Category 3", "Leg", "API Count", "Sheet COUNTIF" if has_tickets else "Count", "Share %"), start=1):
         ws.cell(row=cat_sec + 1, column=ci, value=h)
     _style_header_row(ws, cat_sec + 1, 5)
@@ -801,7 +801,7 @@ def _add_matrix_sheet(wb: Workbook, title: str, mat: Dict[str, Any]) -> None:
     _write_generic_table_sheet(
         wb, title, headers, rows,
         banner_title=f"Cross-Pivot Matrix ({dim_label} × Category 3)",
-        banner_sub="DELAYED_DELIVERY counts toward FORWARD",
+        banner_sub="FORWARD & REVERSE only (DELAYED_DELIVERY excluded from EI)",
         total_row=tot_row,
     )
 
@@ -967,7 +967,7 @@ def build_escalation_xlsx(
     filename = f"Escalation_{v}_{scope_tag}_{range_tag}.xlsx"
 
     wb = Workbook()
-    sub_base = f"Range: {s_iso or 'All'} to {e_iso or 'All'} · Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · Weighted EI /1k · Delayed Delivery counted in Forward"
+    sub_base = f"Range: {s_iso or 'All'} to {e_iso or 'All'} · Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · Weighted EI /1k · DELAYED_DELIVERY excluded from EI"
     min_v = max(0, int(min_vol or 0))
 
     if v == "hub_detail":
