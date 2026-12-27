@@ -486,6 +486,8 @@ class SupabaseStore:
         """Clear the short-TTL in-memory analytics cache on this store instance."""
         with self._cache_lock:
             self._analytics_cache.clear()
+            if hasattr(self, "_d1_agent_maps_cache"):
+                self._d1_agent_maps_cache.clear()
 
     def _cache_get(self, key: Tuple[Any, ...]) -> Tuple[bool, Any]:
         if self._analytics_cache_ttl <= 0:
@@ -4213,12 +4215,8 @@ class SupabaseStore:
           2) fallback `(report_date, casper_fhr_id)`
           3) fallback `(report_date, agent_name.lower(), dc.lower())`
         """
-        by_cid_dc: Dict[Tuple[str, str, str], List[int]] = {}
-        by_cid: Dict[Tuple[str, str], List[int]] = {}
-        by_name_dc: Dict[Tuple[str, str, str], List[int]] = {}
-        select_cols = "report_date,casper_fhr_id,agent_name,dc,ofd,ofp"
-
-        d1_rows: List[Dict[str, Any]] = []
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
         clean_cids = sorted(
             {
                 c.strip()
@@ -4226,7 +4224,28 @@ class SupabaseStore:
                 if c and c.strip() and c.strip().upper() != "NA"
             }
         )
-        if clean_cids and len(clean_cids) <= 800:
+
+        # Reuse cached full-range map when available (turns 3–8s HTTPS scans into <5ms hits)
+        full_cache_key = (s_iso, e_iso)
+        if s_iso and e_iso and (not clean_cids or len(clean_cids) > 25):
+            with self._cache_lock:
+                cache = getattr(self, "_d1_agent_maps_cache", None)
+                if cache is not None:
+                    entry = cache.get(full_cache_key)
+                    if entry is not None:
+                        exp, cached_maps = entry
+                        if time.monotonic() < exp:
+                            return cached_maps
+                        cache.pop(full_cache_key, None)
+
+        by_cid_dc: Dict[Tuple[str, str, str], List[int]] = {}
+        by_cid: Dict[Tuple[str, str], List[int]] = {}
+        by_name_dc: Dict[Tuple[str, str, str], List[int]] = {}
+        select_cols = "report_date,casper_fhr_id,agent_name,dc,ofd,ofp"
+
+        d1_rows: List[Dict[str, Any]] = []
+        used_full_range = False
+        if clean_cids and len(clean_cids) <= 25:
             chunk_size = 100
             for idx in range(0, len(clean_cids), chunk_size):
                 chunk = clean_cids[idx : idx + chunk_size]
@@ -4245,6 +4264,7 @@ class SupabaseStore:
                     )
                 )
         else:
+            used_full_range = True
             d1_rows = self._paginated_get(
                 "d1_agent_view",
                 params=self._build_query_params(
@@ -4257,7 +4277,7 @@ class SupabaseStore:
                 offset=0,
             )
 
-        if agent_names and clean_cids and len(clean_cids) <= 800:
+        if agent_names and not used_full_range and clean_cids and len(clean_cids) <= 25:
             clean_names = sorted({n.strip() for n in agent_names if n and n.strip() and n.strip().upper() != "NA"})
             if clean_names and len(clean_names) <= 150:
                 chunk_size = 50
@@ -4309,11 +4329,23 @@ class SupabaseStore:
                 acc3[0] += ofd
                 acc3[1] += ofp
 
-        return (
+        result_maps = (
             {k: (v[0], v[1]) for k, v in by_cid_dc.items()},
             {k: (v[0], v[1]) for k, v in by_cid.items()},
             {k: (v[0], v[1]) for k, v in by_name_dc.items()},
         )
+        if used_full_range and s_iso and e_iso and self._analytics_cache_ttl > 0:
+            with self._cache_lock:
+                cache = getattr(self, "_d1_agent_maps_cache", None)
+                if cache is None:
+                    cache = {}
+                    self._d1_agent_maps_cache = cache
+                # Bound cache to 3 date windows so Render Free 512 MB RAM stays lean
+                if len(cache) >= 3 and full_cache_key not in cache:
+                    oldest_key = next(iter(cache))
+                    cache.pop(oldest_key, None)
+                cache[full_cache_key] = (time.monotonic() + self._analytics_cache_ttl, result_maps)
+        return result_maps
 
     @staticmethod
     def _match_agent_day_ofd_ofp(
@@ -4541,16 +4573,20 @@ class SupabaseStore:
             limit=100000,
             offset=0,
         )
-        raw_rows = self._paginated_get(
-            "e2e_raw_data",
-            params=self._build_query_params(
-                start_date=start_date,
-                end_date=end_date,
-                filters={"dexter": f"eq.{dexter_clean}"},
-            ),
-            order="report_date.desc,id.desc",
-            limit=raw_limit,
-            offset=0,
+        raw_rows = (
+            self._paginated_get(
+                "e2e_raw_data",
+                params=self._build_query_params(
+                    start_date=start_date,
+                    end_date=end_date,
+                    filters={"dexter": f"eq.{dexter_clean}"},
+                ),
+                order="report_date.desc,id.desc",
+                limit=raw_limit,
+                offset=0,
+            )
+            if int(raw_limit) > 0
+            else []
         )
 
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
@@ -4658,16 +4694,20 @@ class SupabaseStore:
             limit=100000,
             offset=0,
         )
-        raw_rows = self._paginated_get(
-            "e2e_raw_data",
-            params=self._build_query_params(
-                start_date=start_date,
-                end_date=end_date,
-                filters=eq_filter,
-            ),
-            order="report_date.desc,id.desc",
-            limit=raw_limit,
-            offset=0,
+        raw_rows = (
+            self._paginated_get(
+                "e2e_raw_data",
+                params=self._build_query_params(
+                    start_date=start_date,
+                    end_date=end_date,
+                    filters=eq_filter,
+                ),
+                order="report_date.desc,id.desc",
+                limit=raw_limit,
+                offset=0,
+            )
+            if int(raw_limit) > 0
+            else []
         )
 
         dexter_rows = self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc, dexter_to_src)
@@ -5000,25 +5040,28 @@ class SupabaseStore:
             )
 
         # Recent raw tickets for this Category 3
-        raw_rows = self._paginated_get(
-            "e2e_raw_data",
-            params=self._build_query_params(
-                start_date=start_date,
-                end_date=end_date,
-                filters={"category_3": f"eq.{cat_clean}"},
-            ),
-            order="report_date.desc,id.desc",
-            limit=max(1, min(int(raw_limit), 2000)),
-            offset=0,
-        )
-        by_dexter_map, by_source_dc_map = self._load_dc_mapping_al_cl()
-        dexter_to_src = self._get_dc_mapping_code_maps()[2]
-        raw_rows = self._enrich_al_cl_rows(raw_rows, by_dexter_map, by_source_dc_map, dexter_to_src)
-        raw_rows = self._filter_rows_by_cf(
-            raw_rows,
-            dex_vol_filters,
-            ("region", "cl", "al", "source_dc", "dexter"),
-        )
+        if int(raw_limit) > 0:
+            raw_rows = self._paginated_get(
+                "e2e_raw_data",
+                params=self._build_query_params(
+                    start_date=start_date,
+                    end_date=end_date,
+                    filters={"category_3": f"eq.{cat_clean}"},
+                ),
+                order="report_date.desc,id.desc",
+                limit=max(1, min(int(raw_limit), 2000)),
+                offset=0,
+            )
+            by_dexter_map, by_source_dc_map = self._load_dc_mapping_al_cl()
+            dexter_to_src = self._get_dc_mapping_code_maps()[2]
+            raw_rows = self._enrich_al_cl_rows(raw_rows, by_dexter_map, by_source_dc_map, dexter_to_src)
+            raw_rows = self._filter_rows_by_cf(
+                raw_rows,
+                dex_vol_filters,
+                ("region", "cl", "al", "source_dc", "dexter"),
+            )
+        else:
+            raw_rows = []
 
         pan_den = _denom_for(pan_vol)
         summary = {

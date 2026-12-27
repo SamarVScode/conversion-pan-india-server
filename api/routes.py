@@ -847,7 +847,7 @@ async def get_e2e_escalation_hub_detail(
     dexter: str = Query(...),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
-    raw_limit: int = Query(500, ge=1, le=2000),
+    raw_limit: int = Query(500, ge=0, le=2000),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
@@ -868,7 +868,7 @@ async def get_e2e_source_dc_detail(
     source_dc: str = Query(...),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
-    raw_limit: int = Query(500, ge=1, le=2000),
+    raw_limit: int = Query(500, ge=0, le=2000),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
@@ -1420,7 +1420,7 @@ async def get_e2e_category_3_detail(
     al: Optional[str] = Query(None),
     source_dc: Optional[str] = Query(None),
     dexter: Optional[str] = Query(None),
-    raw_limit: int = Query(500, ge=1, le=2000),
+    raw_limit: int = Query(500, ge=0, le=2000),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     """Return full hierarchical breakdown (Region/CL/AL/Source DC/Dexter/Agents/Tickets) for one Category 3."""
