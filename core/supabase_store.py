@@ -7221,6 +7221,8 @@ class SupabaseStore:
         self,
         anchor_date: Any = None,
         include_agents: bool = False,
+        source_dc: Optional[str] = None,
+        dexter: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Compute rolling Sun–Sat period EI + IMD + PNDWH counts anchored to `anchor_date`
@@ -7231,6 +7233,7 @@ class SupabaseStore:
           - prev_week (Sun–Sat before `this_week`)
         Keyed by `network`, `by_region`, `by_cl`, `by_al`, `by_source_dc`, `by_dexter`
         (and optionally `by_agent` keyed by `"{casper_fhr_id}||{agent_name}||{dc}"` when `include_agents=True`).
+        Optional `source_dc` / `dexter` scope trims `e2e_agent_tasks` & `d1_agent_view` fetches when `include_agents=True`.
         """
         if not self.is_configured():
             return {
@@ -7256,7 +7259,9 @@ class SupabaseStore:
         if not anchor_iso:
             anchor_iso = (datetime.now(timezone(timedelta(hours=5, minutes=30))).date() - timedelta(days=1)).isoformat()
 
-        cache_key = ("get_period_ei_matrix", anchor_iso, bool(include_agents))
+        src_filter = _to_clean_str(source_dc)
+        dex_filter = _to_clean_str(dexter)
+        cache_key = ("get_period_ei_matrix", anchor_iso, bool(include_agents), src_filter or "", dex_filter or "")
         hit, cached = self._cache_get(cache_key)
         if hit:
             return cached
@@ -7439,27 +7444,70 @@ class SupabaseStore:
 
         ag_acc: Dict[str, Dict[str, Dict[str, Any]]] = {}
         if include_agents:
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                fut_at = executor.submit(
-                    self._paginated_get,
+            ag_db_filters: Dict[str, Any] = {}
+            if dex_filter:
+                ag_db_filters["dc"] = f"eq.{dex_filter}"
+            elif src_filter:
+                ag_db_filters["source_dc"] = f"eq.{src_filter}"
+
+            if ag_db_filters:
+                # Scoped hub/DC fetch: fetch matching agent tasks first, then only those agents' OFD/OFP rows
+                at_rows = self._paginated_get(
                     "e2e_agent_tasks",
                     params=self._build_query_params(
                         start_date=fetch_start,
                         end_date=fetch_end,
+                        filters=ag_db_filters,
                         select_cols="report_date,casper_fhr_id,agent_name,source_dc,dc,forward_task,reverse_task,cat3_counts",
                     ),
                     order="report_date.asc,id.asc",
-                    limit=200000,
+                    limit=100000,
                     offset=0,
                 )
-                fut_d1 = executor.submit(
-                    self._load_d1_agent_ofd_ofp_maps,
+                distinct_cids = sorted(
+                    {
+                        (_to_clean_str(r.get("casper_fhr_id")) or "")
+                        for r in at_rows
+                        if (_to_clean_str(r.get("casper_fhr_id")) or "").upper() not in ("", "NA")
+                    }
+                )
+                na_names = sorted(
+                    {
+                        (_to_clean_str(r.get("agent_name")) or "")
+                        for r in at_rows
+                        if (_to_clean_str(r.get("agent_name")) or "").upper() not in ("", "NA")
+                        and (_to_clean_str(r.get("casper_fhr_id")) or "").upper() in ("", "NA")
+                    }
+                )
+                by_cid_dc, by_cid, by_name_dc = self._load_d1_agent_ofd_ofp_maps(
                     start_date=fetch_start,
                     end_date=fetch_end,
+                    casper_ids=distinct_cids if distinct_cids and len(distinct_cids) <= 800 else None,
+                    agent_names=na_names if na_names and len(distinct_cids) <= 800 else None,
                     limit=150000,
-                )
-                at_rows = fut_at.result()
-                by_cid_dc, by_cid, by_name_dc = fut_d1.result()
+                ) if at_rows else ({}, {}, {})
+            else:
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    fut_at = executor.submit(
+                        self._paginated_get,
+                        "e2e_agent_tasks",
+                        params=self._build_query_params(
+                            start_date=fetch_start,
+                            end_date=fetch_end,
+                            select_cols="report_date,casper_fhr_id,agent_name,source_dc,dc,forward_task,reverse_task,cat3_counts",
+                        ),
+                        order="report_date.asc,id.asc",
+                        limit=200000,
+                        offset=0,
+                    )
+                    fut_d1 = executor.submit(
+                        self._load_d1_agent_ofd_ofp_maps,
+                        start_date=fetch_start,
+                        end_date=fetch_end,
+                        limit=150000,
+                    )
+                    at_rows = fut_at.result()
+                    by_cid_dc, by_cid, by_name_dc = fut_d1.result()
 
             cl_exact: Set[Tuple[str, str, str]] = set()
             cl_cid: Set[Tuple[str, str]] = set()
@@ -7494,19 +7542,18 @@ class SupabaseStore:
                     by_cid_dc, by_cid, by_name_dc,
                     cl_exact, cl_cid, cl_nm,
                 )
-                # Store under BOTH exact casper+name+dc key and casper+name fallback key for flexible lookup
+                # Store only canonical full key to keep RAM & JSON payload 50% smaller;
+                # frontend builds an O(1) short-key fallback map if needed.
                 full_key = f"{casper}||{agent}||{dc_v}"
-                short_key = f"{casper}||{agent}"
-                for k in (full_key, short_key):
-                    t = ag_acc.setdefault(k, _empty_row())
-                    for pk in pks:
-                        c = t[pk]
-                        c["ofd"] += ofd_v
-                        c["fwd"] += fwd
-                        c["ofp"] += ofp_v
-                        c["rev"] += rev
-                        c["imd_count"] += imd_v
-                        c["pndwh_count"] += pnd_v
+                t = ag_acc.setdefault(full_key, _empty_row())
+                for pk in pks:
+                    c = t[pk]
+                    c["ofd"] += ofd_v
+                    c["fwd"] += fwd
+                    c["ofp"] += ofp_v
+                    c["rev"] += rev
+                    c["imd_count"] += imd_v
+                    c["pndwh_count"] += pnd_v
 
         return self._cache_set(
             cache_key,

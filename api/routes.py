@@ -771,6 +771,8 @@ async def get_e2e_task_filters(
 async def get_e2e_period_ei_matrix(
     anchor_date: Optional[str] = Query(None),
     include_agents: bool = Query(False),
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
     fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
@@ -781,6 +783,8 @@ async def get_e2e_period_ei_matrix(
         store.get_period_ei_matrix,
         anchor_date=anchor_date,
         include_agents=include_agents,
+        source_dc=source_dc,
+        dexter=dexter,
     )
 
 

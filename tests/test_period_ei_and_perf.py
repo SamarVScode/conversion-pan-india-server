@@ -110,11 +110,37 @@ def test_period_ei_matrix_and_tracked_counts_with_agents():
     assert res["by_source_dc"]["GUR"]["today"]["fwd_ei"] == 4.0
     assert res["by_dexter"]["GRM-UBL"]["today"]["rev_ei"] == 10.0
 
+    assert "101||Aman" not in res["by_agent"]
     ag = res["by_agent"]["101||Aman||GRM-UBL"]
     assert ag["today"]["fwd_ei"] == 10.0  # 2/200*1000
     assert ag["today"]["rev_ei"] == 10.0  # 1/100*1000
     assert ag["today"]["imd_count"] == 2
     assert ag["today"]["pndwh_count"] == 1
+
+    # Scoped hub fetch filters e2e_agent_tasks & d1_agent_view by hub/casper
+    seen_agent_params = []
+    seen_d1_params = []
+
+    def fake_scoped(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/dc_mapping"):
+            return _make_resp(mapping)
+        if url.endswith("/e2e_dexter_task_per_1k"):
+            return _make_resp(dex_rows)
+        if url.endswith("/e2e_dexter_category_3"):
+            return _make_resp(cat_rows)
+        if url.endswith("/e2e_agent_tasks"):
+            seen_agent_params.append(params)
+            return _make_resp(at_rows)
+        if url.endswith("/d1_agent_view"):
+            seen_d1_params.append(params)
+            return _make_resp(d1_rows)
+        return _make_resp([])
+
+    store._session.request = fake_scoped
+    scoped = store.get_period_ei_matrix(anchor_date="2026-12-26", include_agents=True, dexter="GRM-UBL")
+    assert scoped["by_agent"]["101||Aman||GRM-UBL"]["today"]["fwd_ei"] == 10.0
+    assert any(k == "dc" and v == "eq.GRM-UBL" for k, v in (seen_agent_params[0] or []))
+    assert any(k == "casper_fhr_id" and "101" in v for k, v in (seen_d1_params[0] or []))
 
 
 def test_escalation_summary_and_fresh_cache_bypass():
