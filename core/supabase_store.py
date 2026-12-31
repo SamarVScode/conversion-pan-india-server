@@ -138,6 +138,46 @@ _REVERSE_CATEGORY_KEYS: Set[str] = {
     "disputing pick up attempt-rfr",
 }
 
+_IMD_CATEGORY_KEY = "incorrectly marked delivered"
+_PNDWH_CATEGORY_KEY = "picked up not delivered to wh"
+
+
+def _is_imd_cat3(cat3: Any) -> bool:
+    return _normalize_cat3_str(cat3).casefold() == _IMD_CATEGORY_KEY
+
+
+def _is_pndwh_cat3(cat3: Any) -> bool:
+    return _normalize_cat3_str(cat3).casefold() == _PNDWH_CATEGORY_KEY
+
+
+def _tracked_counts_from_counter(counter: Optional[Counter]) -> Tuple[int, int]:
+    """Return `(imd_count, pndwh_count)` from a Category 3 Counter."""
+    if not counter:
+        return 0, 0
+    imd = 0
+    pndwh = 0
+    for cat_name, cnt in counter.items():
+        if not cnt:
+            continue
+        cf = _normalize_cat3_str(cat_name).casefold()
+        if cf == _IMD_CATEGORY_KEY:
+            imd += int(cnt)
+        elif cf == _PNDWH_CATEGORY_KEY:
+            pndwh += int(cnt)
+    return imd, pndwh
+
+
+def _tracked_counts_from_cat3_rows(cat3_rows: List[Dict[str, Any]]) -> Tuple[int, int]:
+    imd = 0
+    pndwh = 0
+    for r in cat3_rows:
+        cf = _normalize_cat3_str(r.get("category_3")).casefold()
+        if cf == _IMD_CATEGORY_KEY:
+            imd += _to_clean_int(r.get("task_count")) or 0
+        elif cf == _PNDWH_CATEGORY_KEY:
+            pndwh += _to_clean_int(r.get("task_count")) or 0
+    return imd, pndwh
+
 
 def _normalize_cat3_str(val: Any) -> str:
     """Clean and collapse internal whitespace in a `category_3` label."""
@@ -467,9 +507,10 @@ class SupabaseStore:
         self._analytics_cache_ttl = max(0.0, float(analytics_cache_ttl))
         self._cache_lock = threading.RLock()
         self._analytics_cache: Dict[Tuple[Any, ...], Tuple[float, Any]] = {}
+        self._cache_local = threading.local()
 
         self._session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
         self._session.mount("https://", adapter)
         self._session.mount("http://", adapter)
         if self.service_role_key:
@@ -489,8 +530,21 @@ class SupabaseStore:
             if hasattr(self, "_d1_agent_maps_cache"):
                 self._d1_agent_maps_cache.clear()
 
+    def _is_cache_bypassed(self) -> bool:
+        return bool(getattr(self._cache_local, "bypass", False))
+
+    def _with_fresh(self, fresh: bool, fn, *args, **kwargs):
+        if not fresh:
+            return fn(*args, **kwargs)
+        prev = getattr(self._cache_local, "bypass", False)
+        self._cache_local.bypass = True
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self._cache_local.bypass = prev
+
     def _cache_get(self, key: Tuple[Any, ...]) -> Tuple[bool, Any]:
-        if self._analytics_cache_ttl <= 0:
+        if self._analytics_cache_ttl <= 0 or self._is_cache_bypassed():
             return False, None
         now = time.monotonic()
         with self._cache_lock:
@@ -502,11 +556,20 @@ class SupabaseStore:
                 self._analytics_cache.pop(key, None)
         return False, None
 
-    def _cache_set(self, key: Tuple[Any, ...], value: Any) -> Any:
-        if self._analytics_cache_ttl <= 0:
+    def _cache_set(self, key: Tuple[Any, ...], value: Any, ttl: Optional[float] = None) -> Any:
+        eff_ttl = self._analytics_cache_ttl if ttl is None else max(0.0, float(ttl))
+        if eff_ttl <= 0:
             return value
-        expires_at = time.monotonic() + self._analytics_cache_ttl
+        expires_at = time.monotonic() + eff_ttl
         with self._cache_lock:
+            if len(self._analytics_cache) > 160 and key not in self._analytics_cache:
+                now = time.monotonic()
+                expired_keys = [k for k, (exp, _) in self._analytics_cache.items() if now >= exp]
+                for ek in expired_keys:
+                    self._analytics_cache.pop(ek, None)
+                if len(self._analytics_cache) > 160:
+                    oldest_key = min(self._analytics_cache.items(), key=lambda kv: kv[1][0])[0]
+                    self._analytics_cache.pop(oldest_key, None)
             self._analytics_cache[key] = (expires_at, value)
         return value
 
@@ -1603,13 +1666,18 @@ class SupabaseStore:
         if not self.is_configured():
             return []
         safe_limit = max(1, int(limit))
-        return self._paginated_get(
+        cache_key = ("list_ingested_dates", safe_limit)
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+        rows = self._paginated_get(
             "e2e_ingest_runs",
             params=[("select", "*")],
             order="report_date.desc",
             limit=safe_limit,
             offset=0,
         )
+        return self._cache_set(cache_key, rows, ttl=min(60.0, self._analytics_cache_ttl))
 
     def _paginated_get_with_total(
         self,
@@ -1619,6 +1687,7 @@ class SupabaseStore:
         limit: int = 5000,
         offset: int = 0,
         extra_headers: Optional[Dict[str, str]] = None,
+        include_total: bool = True,
     ) -> Tuple[List[Dict[str, Any]], Optional[int]]:
         """Fetch rows from PostgREST across pages up to `limit`, using parallel workers after page 0."""
         target_limit = max(0, int(limit))
@@ -1652,12 +1721,13 @@ class SupabaseStore:
             return batch, page_total
 
         first_headers = dict(extra_headers) if extra_headers else {}
-        prefer_val = first_headers.get("Prefer", "")
-        if "count=" not in prefer_val:
-            first_headers["Prefer"] = f"{prefer_val},count=exact" if prefer_val else "count=exact"
+        if include_total:
+            prefer_val = first_headers.get("Prefer", "")
+            if "count=" not in prefer_val:
+                first_headers["Prefer"] = f"{prefer_val},count=exact" if prefer_val else "count=exact"
 
         first_limit = min(_PAGE_SIZE, target_limit)
-        first_batch, exact_total = _fetch_page(start_offset, first_limit, first_headers)
+        first_batch, exact_total = _fetch_page(start_offset, first_limit, first_headers or None)
         if not first_batch or len(first_batch) < first_limit or len(first_batch) >= target_limit:
             return first_batch[:target_limit], exact_total
 
@@ -1750,13 +1820,14 @@ class SupabaseStore:
         limit: int = 5000,
         offset: int = 0,
     ) -> List[Dict[str, Any]]:
-        """Fetch rows from PostgREST across multiple pages up to `limit`."""
+        """Fetch rows from PostgREST across multiple pages up to `limit` (skips slow COUNT(*))."""
         rows, _ = self._paginated_get_with_total(
             db_table,
             params=params,
             order=order,
             limit=limit,
             offset=offset,
+            include_total=False,
         )
         return rows
 
@@ -2546,16 +2617,50 @@ class SupabaseStore:
         return {"upserted": upserted, "deleted": deleted}
 
     def get_dc_mapping(self) -> List[Dict[str, Any]]:
-        """Return all `dc_mapping` rows ordered by `source_dc, dc_code`."""
+        """Return all `dc_mapping` rows ordered by `source_dc, dc_code` (cached)."""
         if not self.is_configured():
             return []
-        return self._paginated_get(
+        cache_key = ("get_dc_mapping",)
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+        rows = self._paginated_get(
             "dc_mapping",
-            params=[("select", "*")],
+            params=[("select", "dc_code,source_dc,mensa_al,mensa_cl,zone")],
             order="source_dc.asc,dc_code.asc",
             limit=100000,
             offset=0,
         )
+        return self._cache_set(cache_key, rows)
+
+    def _load_dc_hierarchy_map(self) -> Dict[str, Dict[str, str]]:
+        """Return cached `source_dc.lower() -> {region, city, al, cl}` map."""
+        if not self.is_configured():
+            return {}
+        cache_key = ("_load_dc_hierarchy_map",)
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+        hier_by_src: Dict[str, Dict[str, str]] = {}
+        for hr in self._paginated_get(
+            "dc_hierarchy",
+            params=[("select", "source_dc,region,city,al,cl")],
+            order="source_dc.asc",
+            limit=5000,
+            offset=0,
+        ):
+            sc = _to_clean_str(hr.get("source_dc"))
+            if not sc:
+                continue
+            meta = {
+                "region": _to_clean_str(hr.get("region")) or "Unassigned",
+                "city": _to_clean_str(hr.get("city")) or "",
+                "al": _to_clean_str(hr.get("al")) or "Unassigned",
+                "cl": _to_clean_str(hr.get("cl")) or "Unassigned",
+            }
+            hier_by_src[sc.lower()] = meta
+            hier_by_src.setdefault(normalize_dc_code(sc).lower(), meta)
+        return self._cache_set(cache_key, hier_by_src)
 
     def save_fake_activations_audit(
         self,
@@ -2947,6 +3052,8 @@ class SupabaseStore:
             "rev_task_per_1k": 0.0,
             "total_tasks": 0,
             "total_cat3_tasks": 0,
+            "imd_count": 0,
+            "pndwh_count": 0,
             "unique_source_dcs": 0,
             "unique_dexters": 0,
             "dates_count": 0,
@@ -3099,8 +3206,16 @@ class SupabaseStore:
             if _to_clean_str(r.get("dexter"))
         }
         total_cat3_tasks = 0
+        imd_count = 0
+        pndwh_count = 0
         for r in cat3_rows:
-            total_cat3_tasks += _to_clean_int(r.get("task_count")) or 0
+            cnt = _to_clean_int(r.get("task_count")) or 0
+            total_cat3_tasks += cnt
+            cf = _normalize_cat3_str(r.get("category_3")).casefold()
+            if cf == _IMD_CATEGORY_KEY:
+                imd_count += cnt
+            elif cf == _PNDWH_CATEGORY_KEY:
+                pndwh_count += cnt
             d_iso = normalize_iso_date(r.get("report_date"))
             if d_iso:
                 dates_seen.add(d_iso)
@@ -3115,6 +3230,8 @@ class SupabaseStore:
             "rev_task_per_1k": cls._rate_1k(total_rev, total_ofp),
             "total_tasks": total_fwd + total_rev,
             "total_cat3_tasks": total_cat3_tasks,
+            "imd_count": imd_count,
+            "pndwh_count": pndwh_count,
             "unique_source_dcs": len(dcs_seen),
             "unique_dexters": len(dexters_seen),
             "dates_count": len(sorted_dates),
@@ -3185,6 +3302,8 @@ class SupabaseStore:
                     "ofp": 0,
                     "reverse_task": 0,
                     "cat3_tasks": 0,
+                    "imd_count": 0,
+                    "pndwh_count": 0,
                 },
             )
 
@@ -3203,7 +3322,14 @@ class SupabaseStore:
             d_iso = normalize_iso_date(r.get("report_date"))
             if not d_iso:
                 continue
-            _ensure_day(d_iso)["cat3_tasks"] += _to_clean_int(r.get("task_count")) or 0
+            cnt = _to_clean_int(r.get("task_count")) or 0
+            day_b = _ensure_day(d_iso)
+            day_b["cat3_tasks"] += cnt
+            cf = _normalize_cat3_str(r.get("category_3")).casefold()
+            if cf == _IMD_CATEGORY_KEY:
+                day_b["imd_count"] += cnt
+            elif cf == _PNDWH_CATEGORY_KEY:
+                day_b["pndwh_count"] += cnt
 
         daily_trend = []
         for d_iso in sorted(daily_buckets.keys()):
@@ -3405,15 +3531,63 @@ class SupabaseStore:
             if not mapped_dexs:
                 dexter_filters["source_dc"] = clean_filters["source_dc"]
 
-        dexter_rows = self._paginated_get(
-            "e2e_dexter_task_per_1k",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=dexter_filters or None
-            ),
-            order="report_date.asc,dexter.asc",
-            limit=100000,
-            offset=0,
-        )
+        need_cat3 = fetch_cat3 or ("category_3" in clean_filters)
+        cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
+        if need_cat3 and "source_dc" in clean_filters and "dexter" not in cat3_filters:
+            src_vals = self._parse_filter_values(clean_filters["source_dc"]) or set()
+            mapped_dexs = set()
+            for sv in src_vals:
+                mapped_dexs.update(self._get_canonical_dexters_for_source_dc(sv))
+            if not mapped_dexs:
+                cat3_filters["source_dc"] = clean_filters["source_dc"]
+
+        dex_select = "report_date,region,city,source_dc,dexter,ofd,forward_task,ofp,reverse_task,data_status"
+        cat3_select = "report_date,region,city,source_dc,dexter,category_3,task_count"
+
+        if need_cat3:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                fut_dex = executor.submit(
+                    self._paginated_get,
+                    "e2e_dexter_task_per_1k",
+                    params=self._build_query_params(
+                        start_date=start_date,
+                        end_date=end_date,
+                        filters=dexter_filters or None,
+                        select_cols=dex_select,
+                    ),
+                    order="report_date.asc,dexter.asc",
+                    limit=100000,
+                    offset=0,
+                )
+                fut_cat = executor.submit(
+                    self._paginated_get,
+                    "e2e_dexter_category_3",
+                    params=self._build_query_params(
+                        start_date=start_date,
+                        end_date=end_date,
+                        filters=cat3_filters or None,
+                        select_cols=cat3_select,
+                    ),
+                    order="report_date.asc,dexter.asc,category_3.asc",
+                    limit=100000,
+                    offset=0,
+                )
+                dexter_rows = fut_dex.result()
+                raw_cat3_rows = fut_cat.result()
+        else:
+            dexter_rows = self._paginated_get(
+                "e2e_dexter_task_per_1k",
+                params=self._build_query_params(
+                    start_date=start_date,
+                    end_date=end_date,
+                    filters=dexter_filters or None,
+                    select_cols=dex_select,
+                ),
+                order="report_date.asc,dexter.asc",
+                limit=100000,
+                offset=0,
+            )
+            raw_cat3_rows = []
 
         dexter_rows = self._filter_rows_by_cf(
             self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc, dexter_to_src),
@@ -3422,25 +3596,7 @@ class SupabaseStore:
         )
 
         cat3_rows: List[Dict[str, Any]] = []
-        need_cat3 = fetch_cat3 or ("category_3" in clean_filters)
         if need_cat3:
-            cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
-            if "source_dc" in clean_filters and "dexter" not in cat3_filters:
-                src_vals = self._parse_filter_values(clean_filters["source_dc"]) or set()
-                mapped_dexs = set()
-                for sv in src_vals:
-                    mapped_dexs.update(self._get_canonical_dexters_for_source_dc(sv))
-                if not mapped_dexs:
-                    cat3_filters["source_dc"] = clean_filters["source_dc"]
-            raw_cat3_rows = self._paginated_get(
-                "e2e_dexter_category_3",
-                params=self._build_query_params(
-                    start_date=start_date, end_date=end_date, filters=cat3_filters or None
-                ),
-                order="report_date.asc,dexter.asc,category_3.asc",
-                limit=100000,
-                offset=0,
-            )
             cat3_rows = self._prepare_cat3_rows(
                 raw_cat3_rows, by_dexter, by_source_dc, clean_filters, leg_filter
             )
@@ -3510,28 +3666,35 @@ class SupabaseStore:
                 params.append(("report_date", f"lte.{e_iso}"))
             return params
 
-        dexter_rows = self._paginated_get(
-            "e2e_dexter_task_per_1k",
-            params=_date_params("region,source_dc,dexter,data_status"),
-            order="report_date.asc,dexter.asc",
-            limit=100000,
-            offset=0,
-        )
-        cat3_rows = self._paginated_get(
-            "e2e_dexter_category_3",
-            params=_date_params("region,source_dc,dexter,category_3"),
-            order="report_date.asc,dexter.asc,category_3.asc",
-            limit=100000,
-            offset=0,
-        )
         raw_params = _date_params("status_status,leg_flag")
-        raw_sample_rows = self._paginated_get(
-            "e2e_raw_data",
-            params=raw_params,
-            order="report_date.desc,id.desc",
-            limit=2000,
-            offset=0,
-        )
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            fut_dex = executor.submit(
+                self._paginated_get,
+                "e2e_dexter_task_per_1k",
+                params=_date_params("region,source_dc,dexter,data_status"),
+                order="report_date.asc,dexter.asc",
+                limit=100000,
+                offset=0,
+            )
+            fut_cat = executor.submit(
+                self._paginated_get,
+                "e2e_dexter_category_3",
+                params=_date_params("region,source_dc,dexter,category_3"),
+                order="report_date.asc,dexter.asc,category_3.asc",
+                limit=100000,
+                offset=0,
+            )
+            fut_raw = executor.submit(
+                self._paginated_get,
+                "e2e_raw_data",
+                params=raw_params,
+                order="report_date.desc,id.desc",
+                limit=2000,
+                offset=0,
+            )
+            dexter_rows = fut_dex.result()
+            cat3_rows = fut_cat.result()
+            raw_sample_rows = fut_raw.result()
 
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
         dexter_to_src = self._get_dc_mapping_code_maps()[2]
@@ -3805,7 +3968,9 @@ class SupabaseStore:
         by_region = []
         for b in reg_buckets.values():
             tot = b["forward_task"] + b["reverse_task"]
-            top_cat, top_cnt = self._top_category_for(reg_cats.get(b["region"]))
+            reg_ctr = reg_cats.get(b["region"])
+            top_cat, top_cnt = self._top_category_for(reg_ctr)
+            imd_cnt, pndwh_cnt = _tracked_counts_from_counter(reg_ctr)
             by_region.append(
                 {
                     "region": b["region"],
@@ -3816,6 +3981,8 @@ class SupabaseStore:
                     "reverse_task": b["reverse_task"],
                     "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
                     "total_tasks": tot,
+                    "imd_count": imd_cnt,
+                    "pndwh_count": pndwh_cnt,
                     "dexter_count": len(b["_dexters"]),
                     "source_dc_count": len(b["_dcs"]),
                     "top_category_3": top_cat,
@@ -3827,7 +3994,9 @@ class SupabaseStore:
         by_cl = []
         for b in cl_buckets.values():
             tot = b["forward_task"] + b["reverse_task"]
-            top_cat, top_cnt = self._top_category_for(cl_cats.get(b["cl"]))
+            cl_ctr = cl_cats.get(b["cl"])
+            top_cat, top_cnt = self._top_category_for(cl_ctr)
+            imd_cnt, pndwh_cnt = _tracked_counts_from_counter(cl_ctr)
             by_cl.append(
                 {
                     "cl": b["cl"],
@@ -3842,6 +4011,8 @@ class SupabaseStore:
                     "reverse_task": b["reverse_task"],
                     "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
                     "total_tasks": tot,
+                    "imd_count": imd_cnt,
+                    "pndwh_count": pndwh_cnt,
                     "top_category_3": top_cat,
                     "top_category_count": top_cnt,
                 }
@@ -3851,7 +4022,9 @@ class SupabaseStore:
         by_al = []
         for b in al_buckets.values():
             tot = b["forward_task"] + b["reverse_task"]
-            top_cat, top_cnt = self._top_category_for(al_cats.get(b["al"]))
+            al_ctr = al_cats.get(b["al"])
+            top_cat, top_cnt = self._top_category_for(al_ctr)
+            imd_cnt, pndwh_cnt = _tracked_counts_from_counter(al_ctr)
             by_al.append(
                 {
                     "al": b["al"],
@@ -3866,6 +4039,8 @@ class SupabaseStore:
                     "reverse_task": b["reverse_task"],
                     "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
                     "total_tasks": tot,
+                    "imd_count": imd_cnt,
+                    "pndwh_count": pndwh_cnt,
                     "top_category_3": top_cat,
                     "top_category_count": top_cnt,
                 }
@@ -3912,7 +4087,9 @@ class SupabaseStore:
         by_source_dc = []
         for b in dc_buckets.values():
             tot = b["forward_task"] + b["reverse_task"]
-            top_cat, top_cnt = self._top_category_for(dc_cats.get(b["source_dc"]))
+            dc_ctr = dc_cats.get(b["source_dc"])
+            top_cat, top_cnt = self._top_category_for(dc_ctr)
+            imd_cnt, pndwh_cnt = _tracked_counts_from_counter(dc_ctr)
             src_name = b["source_dc"]
             all_dex_set = dc_dexters.get(src_name, set())
             child_cnt = sum(1 for d in all_dex_set if d.casefold() != src_name.casefold())
@@ -3922,6 +4099,8 @@ class SupabaseStore:
                     "fwd_task_per_1k": self._rate_1k(b["forward_task"], b["ofd"]),
                     "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
                     "total_tasks": tot,
+                    "imd_count": imd_cnt,
+                    "pndwh_count": pndwh_cnt,
                     "dexter_count": len(all_dex_set),
                     "child_dexter_count": child_cnt,
                     "top_category_3": top_cat,
@@ -3964,7 +4143,9 @@ class SupabaseStore:
         by_dexter = []
         for b in dex_buckets.values():
             tot = b["forward_task"] + b["reverse_task"]
-            top_cat, top_cnt = self._top_category_for(dex_cats.get(b["dexter"]))
+            dex_ctr = dex_cats.get(b["dexter"])
+            top_cat, top_cnt = self._top_category_for(dex_ctr)
+            imd_cnt, pndwh_cnt = _tracked_counts_from_counter(dex_ctr)
             is_parent_dc = bool(
                 b["dexter"]
                 and b["source_dc"]
@@ -3977,6 +4158,8 @@ class SupabaseStore:
                     "fwd_task_per_1k": self._rate_1k(b["forward_task"], b["ofd"]),
                     "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
                     "total_tasks": tot,
+                    "imd_count": imd_cnt,
+                    "pndwh_count": pndwh_cnt,
                     "top_category_3": top_cat,
                     "top_category_count": top_cnt,
                 }
@@ -4057,15 +4240,53 @@ class SupabaseStore:
         cat3_filter_keys = ("region", "city", "source_dc", "dexter")
         cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
 
-        raw_cat3_rows = self._paginated_get(
-            "e2e_dexter_category_3",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=cat3_filters or None
-            ),
-            order="report_date.asc,dexter.asc,category_3.asc",
-            limit=100000,
-            offset=0,
-        )
+        cat3_select = "report_date,region,city,source_dc,dexter,category_3,task_count"
+        if "data_status" in clean_filters:
+            dex_filter_keys = ("region", "city", "source_dc", "dexter", "data_status")
+            dexter_filters = {k: clean_filters[k] for k in dex_filter_keys if k in clean_filters}
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                fut_cat = executor.submit(
+                    self._paginated_get,
+                    "e2e_dexter_category_3",
+                    params=self._build_query_params(
+                        start_date=start_date,
+                        end_date=end_date,
+                        filters=cat3_filters or None,
+                        select_cols=cat3_select,
+                    ),
+                    order="report_date.asc,dexter.asc,category_3.asc",
+                    limit=100000,
+                    offset=0,
+                )
+                fut_dex = executor.submit(
+                    self._paginated_get,
+                    "e2e_dexter_task_per_1k",
+                    params=self._build_query_params(
+                        start_date=start_date,
+                        end_date=end_date,
+                        filters=dexter_filters or None,
+                        select_cols="report_date,region,city,source_dc,dexter,data_status",
+                    ),
+                    order="report_date.asc,dexter.asc",
+                    limit=100000,
+                    offset=0,
+                )
+                raw_cat3_rows = fut_cat.result()
+                dexter_rows = fut_dex.result()
+        else:
+            raw_cat3_rows = self._paginated_get(
+                "e2e_dexter_category_3",
+                params=self._build_query_params(
+                    start_date=start_date,
+                    end_date=end_date,
+                    filters=cat3_filters or None,
+                    select_cols=cat3_select,
+                ),
+                order="report_date.asc,dexter.asc,category_3.asc",
+                limit=100000,
+                offset=0,
+            )
+            dexter_rows = []
 
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
         cat3_rows = self._prepare_cat3_rows(
@@ -4073,17 +4294,6 @@ class SupabaseStore:
         )
 
         if "data_status" in clean_filters:
-            dex_filter_keys = ("region", "city", "source_dc", "dexter", "data_status")
-            dexter_filters = {k: clean_filters[k] for k in dex_filter_keys if k in clean_filters}
-            dexter_rows = self._paginated_get(
-                "e2e_dexter_task_per_1k",
-                params=self._build_query_params(
-                    start_date=start_date, end_date=end_date, filters=dexter_filters or None
-                ),
-                order="report_date.asc,dexter.asc",
-                limit=100000,
-                offset=0,
-            )
             dexter_rows = self._filter_rows_by_cf(
                 self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc),
                 clean_filters,
@@ -4397,6 +4607,14 @@ class SupabaseStore:
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         """Top agents by total escalation task count for a Dexter hub or Source DC, enriched with OFD/OFP."""
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
+        dx_key = tuple(sorted(dexters)) if dexters else None
+        cache_key = ("_build_top_agents", s_iso, e_iso, dexter or "", source_dc or "", dx_key, int(limit))
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+
         db_filters: Dict[str, Any] = {}
         if dexter:
             db_filters["dc"] = f"eq.{_to_clean_str(dexter)}"
@@ -4498,6 +4716,7 @@ class SupabaseStore:
         out: List[Dict[str, Any]] = []
         for idx, b in enumerate(ranked, start=1):
             top_cat, top_cnt = self._top_category_for(b["_cats"])
+            imd_cnt, pndwh_cnt = _tracked_counts_from_counter(b["_cats"])
             ofd_val = b["ofd"]
             ofp_val = b["ofp"]
             out.append(
@@ -4514,6 +4733,8 @@ class SupabaseStore:
                     "reverse_task": b["reverse_task"],
                     "rev_task_per_1k": self._rate_1k(b["reverse_task"], ofp_val) if ofp_val > 0 else None,
                     "total_task": b["total_task"],
+                    "imd_count": imd_cnt,
+                    "pndwh_count": pndwh_cnt,
                     "share_pct": round((b["total_task"] / grand_total) * 100.0, 2)
                     if grand_total > 0
                     else 0.0,
@@ -4521,7 +4742,7 @@ class SupabaseStore:
                     "top_category_count": top_cnt,
                 }
             )
-        return out
+        return self._cache_set(cache_key, out)
 
     def get_escalation_hub_detail(
         self,
@@ -4554,40 +4775,68 @@ class SupabaseStore:
                 "raw_count": 0,
             }
 
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
+        cache_key = ("get_escalation_hub_detail", dexter_clean.casefold(), s_iso, e_iso, int(raw_limit))
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+
         eq_filter = {"dexter": f"eq.{dexter_clean}"}
-        dexter_rows = self._paginated_get(
-            "e2e_dexter_task_per_1k",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=eq_filter
-            ),
-            order="report_date.asc,dexter.asc",
-            limit=100000,
-            offset=0,
-        )
-        raw_cat3_rows = self._paginated_get(
-            "e2e_dexter_category_3",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=eq_filter
-            ),
-            order="report_date.asc,dexter.asc,category_3.asc",
-            limit=100000,
-            offset=0,
-        )
-        raw_rows = (
-            self._paginated_get(
-                "e2e_raw_data",
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            fut_dex = executor.submit(
+                self._paginated_get,
+                "e2e_dexter_task_per_1k",
                 params=self._build_query_params(
                     start_date=start_date,
                     end_date=end_date,
-                    filters={"dexter": f"eq.{dexter_clean}"},
+                    filters=eq_filter,
+                    select_cols="report_date,region,city,source_dc,dexter,ofd,forward_task,ofp,reverse_task,data_status",
                 ),
-                order="report_date.desc,id.desc",
-                limit=raw_limit,
+                order="report_date.asc,dexter.asc",
+                limit=100000,
                 offset=0,
             )
-            if int(raw_limit) > 0
-            else []
-        )
+            fut_cat = executor.submit(
+                self._paginated_get,
+                "e2e_dexter_category_3",
+                params=self._build_query_params(
+                    start_date=start_date,
+                    end_date=end_date,
+                    filters=eq_filter,
+                    select_cols="report_date,region,city,source_dc,dexter,category_3,task_count",
+                ),
+                order="report_date.asc,dexter.asc,category_3.asc",
+                limit=100000,
+                offset=0,
+            )
+            fut_raw = (
+                executor.submit(
+                    self._paginated_get,
+                    "e2e_raw_data",
+                    params=self._build_query_params(
+                        start_date=start_date,
+                        end_date=end_date,
+                        filters={"dexter": f"eq.{dexter_clean}"},
+                    ),
+                    order="report_date.desc,id.desc",
+                    limit=raw_limit,
+                    offset=0,
+                )
+                if int(raw_limit) > 0
+                else None
+            )
+            fut_ag = executor.submit(
+                self._build_top_agents,
+                start_date=start_date,
+                end_date=end_date,
+                dexter=dexter_clean,
+                limit=500,
+            )
+            dexter_rows = fut_dex.result()
+            raw_cat3_rows = fut_cat.result()
+            raw_rows = fut_raw.result() if fut_raw is not None else []
+            top_agents = fut_ag.result()
 
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
         dexter_to_src = self._get_dc_mapping_code_maps()[2]
@@ -4621,22 +4870,22 @@ class SupabaseStore:
         daily_trend = self._build_daily_trend(dexter_rows, cat3_rows, None)
         weekly_trend = self._build_weekly_trend(daily_trend)
         by_category_3 = self._build_by_category_3(cat3_rows, summary["total_cat3_tasks"])
-        top_agents = self._build_top_agents(
-            start_date=start_date, end_date=end_date, dexter=dexter_clean, limit=500
-        )
 
-        return {
-            "success": True,
-            "dexter": dexter_clean,
-            "hub": hub_meta,
-            "summary": summary,
-            "daily_trend": daily_trend,
-            "weekly_trend": weekly_trend,
-            "by_category_3": by_category_3,
-            "top_agents": top_agents,
-            "raw_rows": raw_rows,
-            "raw_count": len(raw_rows),
-        }
+        return self._cache_set(
+            cache_key,
+            {
+                "success": True,
+                "dexter": dexter_clean,
+                "hub": hub_meta,
+                "summary": summary,
+                "daily_trend": daily_trend,
+                "weekly_trend": weekly_trend,
+                "by_category_3": by_category_3,
+                "top_agents": top_agents,
+                "raw_rows": raw_rows,
+                "raw_count": len(raw_rows),
+            },
+        )
 
     def get_source_dc_detail(
         self,
@@ -4667,6 +4916,13 @@ class SupabaseStore:
         if not self.is_configured():
             return empty_resp
 
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
+        cache_key = ("get_source_dc_detail", src_clean.casefold(), s_iso, e_iso, int(raw_limit))
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
         dexter_to_src = self._get_dc_mapping_code_maps()[2]
         canonical_dexters = self._get_canonical_dexters_for_source_dc(src_clean)
@@ -4676,43 +4932,66 @@ class SupabaseStore:
             if canonical_dexters
             else {"source_dc": f"eq.{src_clean}"}
         )
-        dexter_rows = self._paginated_get(
-            "e2e_dexter_task_per_1k",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=eq_filter
-            ),
-            order="report_date.asc,dexter.asc",
-            limit=100000,
-            offset=0,
-        )
-        raw_cat3_rows = self._paginated_get(
-            "e2e_dexter_category_3",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=eq_filter
-            ),
-            order="report_date.asc,dexter.asc,category_3.asc",
-            limit=100000,
-            offset=0,
-        )
-        raw_rows = (
-            self._paginated_get(
-                "e2e_raw_data",
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            fut_dex = executor.submit(
+                self._paginated_get,
+                "e2e_dexter_task_per_1k",
                 params=self._build_query_params(
                     start_date=start_date,
                     end_date=end_date,
                     filters=eq_filter,
+                    select_cols="report_date,region,city,source_dc,dexter,ofd,forward_task,ofp,reverse_task,data_status",
                 ),
-                order="report_date.desc,id.desc",
-                limit=raw_limit,
+                order="report_date.asc,dexter.asc",
+                limit=100000,
                 offset=0,
             )
-            if int(raw_limit) > 0
-            else []
-        )
+            fut_cat = executor.submit(
+                self._paginated_get,
+                "e2e_dexter_category_3",
+                params=self._build_query_params(
+                    start_date=start_date,
+                    end_date=end_date,
+                    filters=eq_filter,
+                    select_cols="report_date,region,city,source_dc,dexter,category_3,task_count",
+                ),
+                order="report_date.asc,dexter.asc,category_3.asc",
+                limit=100000,
+                offset=0,
+            )
+            fut_raw = (
+                executor.submit(
+                    self._paginated_get,
+                    "e2e_raw_data",
+                    params=self._build_query_params(
+                        start_date=start_date,
+                        end_date=end_date,
+                        filters=eq_filter,
+                    ),
+                    order="report_date.desc,id.desc",
+                    limit=raw_limit,
+                    offset=0,
+                )
+                if int(raw_limit) > 0
+                else None
+            )
+            fut_ag = executor.submit(
+                self._build_top_agents,
+                start_date=start_date,
+                end_date=end_date,
+                source_dc=None if canonical_dexters else src_clean,
+                dexters=canonical_dexters or None,
+                limit=500,
+            )
+            dexter_rows = fut_dex.result()
+            raw_cat3_rows = fut_cat.result()
+            raw_rows = fut_raw.result() if fut_raw is not None else []
+            top_agents = fut_ag.result()
 
         dexter_rows = self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc, dexter_to_src)
         cat3_rows = self._prepare_cat3_rows(raw_cat3_rows, by_dexter, by_source_dc, {}, None)
         raw_rows = self._enrich_al_cl_rows(raw_rows, by_dexter, by_source_dc, dexter_to_src)
+        dex_cats = self._build_cat_counters(cat3_rows, lambda r: _to_clean_str(r.get("dexter")) or "")
 
         first_row = (
             dexter_rows[0]
@@ -4763,12 +5042,15 @@ class SupabaseStore:
             b["reverse_task"] += rev
         dexters = []
         for b in dex_buckets.values():
+            imd_cnt, pndwh_cnt = _tracked_counts_from_counter(dex_cats.get(b["dexter"]))
             dexters.append(
                 {
                     **b,
                     "fwd_task_per_1k": self._rate_1k(b["forward_task"], b["ofd"]),
                     "rev_task_per_1k": self._rate_1k(b["reverse_task"], b["ofp"]),
                     "total_tasks": b["forward_task"] + b["reverse_task"],
+                    "imd_count": imd_cnt,
+                    "pndwh_count": pndwh_cnt,
                 }
             )
         dexters.sort(key=lambda x: (-x["total_tasks"], x["dexter"]))
@@ -4777,27 +5059,23 @@ class SupabaseStore:
         daily_trend = self._build_daily_trend(dexter_rows, cat3_rows, None)
         weekly_trend = self._build_weekly_trend(daily_trend)
         by_category_3 = self._build_by_category_3(cat3_rows, summary["total_cat3_tasks"])
-        top_agents = self._build_top_agents(
-            start_date=start_date,
-            end_date=end_date,
-            source_dc=None if canonical_dexters else src_clean,
-            dexters=canonical_dexters or None,
-            limit=500,
-        )
 
-        return {
-            "success": True,
-            "source_dc": src_clean,
-            "meta": meta,
-            "summary": summary,
-            "daily_trend": daily_trend,
-            "weekly_trend": weekly_trend,
-            "by_category_3": by_category_3,
-            "dexters": dexters,
-            "top_agents": top_agents,
-            "raw_rows": raw_rows,
-            "raw_count": len(raw_rows),
-        }
+        return self._cache_set(
+            cache_key,
+            {
+                "success": True,
+                "source_dc": src_clean,
+                "meta": meta,
+                "summary": summary,
+                "daily_trend": daily_trend,
+                "weekly_trend": weekly_trend,
+                "by_category_3": by_category_3,
+                "dexters": dexters,
+                "top_agents": top_agents,
+                "raw_rows": raw_rows,
+                "raw_count": len(raw_rows),
+            },
+        )
 
     def get_category_3_detail(
         self,
@@ -4852,6 +5130,20 @@ class SupabaseStore:
             return empty_resp
 
         clean_filters = self._clean_filters_dict(filters)
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
+        cache_key = (
+            "get_category_3_detail",
+            cat_cf,
+            s_iso,
+            e_iso,
+            self._cache_filters_key(clean_filters),
+            int(raw_limit),
+        )
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+
         dex_vol_filters = {
             k: clean_filters[k]
             for k in ("region", "cl", "al", "source_dc", "dexter", "data_status")
@@ -5080,22 +5372,25 @@ class SupabaseStore:
             "dates_count": len(daily_trend),
         }
 
-        return {
-            "success": True,
-            "category_3": cat_clean,
-            "leg": leg_val,
-            "is_delayed": is_delayed,
-            "summary": summary,
-            "daily_trend": daily_trend,
-            "by_region": by_region,
-            "by_cl": by_cl,
-            "by_al": by_al,
-            "by_source_dc": by_source_dc,
-            "by_dexter": by_dexter,
-            "top_agents": top_agents,
-            "raw_rows": raw_rows,
-            "raw_count": len(raw_rows),
-        }
+        return self._cache_set(
+            cache_key,
+            {
+                "success": True,
+                "category_3": cat_clean,
+                "leg": leg_val,
+                "is_delayed": is_delayed,
+                "summary": summary,
+                "daily_trend": daily_trend,
+                "by_region": by_region,
+                "by_cl": by_cl,
+                "by_al": by_al,
+                "by_source_dc": by_source_dc,
+                "by_dexter": by_dexter,
+                "top_agents": top_agents,
+                "raw_rows": raw_rows,
+                "raw_count": len(raw_rows),
+            },
+        )
 
     def get_escalation_trend(
         self,
@@ -5835,21 +6130,28 @@ class SupabaseStore:
         if "casper_fhr_id" in clean_filters:
             db_filters["casper_fhr_id"] = clean_filters["casper_fhr_id"]
 
-        raw_agent_rows = self._paginated_get(
-            "e2e_agent_tasks",
-            params=self._build_query_params(
-                start_date=start_date,
-                end_date=end_date,
-                filters=db_filters or None,
-            ),
-            order="report_date.asc,total_task.desc,id.asc",
-            limit=200000,
-            offset=0,
-        )
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            fut_ag = executor.submit(
+                self._paginated_get,
+                "e2e_agent_tasks",
+                params=self._build_query_params(
+                    start_date=start_date,
+                    end_date=end_date,
+                    filters=db_filters or None,
+                    select_cols="report_date,casper_fhr_id,agent_name,source_dc,dc,forward_task,reverse_task,total_task,cat3_counts",
+                ),
+                order="report_date.asc,total_task.desc,id.asc",
+                limit=200000,
+                offset=0,
+            )
+            fut_map = executor.submit(self.get_dc_mapping)
+            fut_hier = executor.submit(self._load_dc_hierarchy_map)
+            raw_agent_rows = fut_ag.result()
+            mapping_rows = fut_map.result()
+            hier_by_src = fut_hier.result()
 
         # Build region / city / al / cl lookups consistently with Summary views
         by_dexter_cf, by_source_dc_cf = self._load_dc_mapping_al_cl()
-        mapping_rows = self.get_dc_mapping()
         zone_by_dex: Dict[str, str] = {}
         zone_by_src: Dict[str, str] = {}
         for m in mapping_rows:
@@ -5863,20 +6165,6 @@ class SupabaseStore:
             if sc_c:
                 zone_by_src.setdefault(sc_c, zn)
                 zone_by_src.setdefault(normalize_dc_code(sc_c).lower(), zn)
-
-        hier_by_src: Dict[str, Dict[str, str]] = {}
-        for hr in self._paginated_get("dc_hierarchy", params=[], order="source_dc.asc", limit=5000, offset=0):
-            sc = _to_clean_str(hr.get("source_dc"))
-            if not sc:
-                continue
-            meta = {
-                "region": _to_clean_str(hr.get("region")) or "Unassigned",
-                "city": _to_clean_str(hr.get("city")) or "",
-                "al": _to_clean_str(hr.get("al")) or "Unassigned",
-                "cl": _to_clean_str(hr.get("cl")) or "Unassigned",
-            }
-            hier_by_src[sc.lower()] = meta
-            hier_by_src.setdefault(normalize_dc_code(sc).lower(), meta)
 
         leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
         leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
@@ -6184,6 +6472,7 @@ class SupabaseStore:
             ag_cnt = len(b["_agents"])
             tot = b["total_task"]
             top_c, top_cnt = self._top_category_for(b["_cats"])
+            imd_cnt, pndwh_cnt = _tracked_counts_from_counter(b["_cats"])
             out: Dict[str, Any] = {k: b[k] for k in include_meta if k in b}
             if "regions" in include_meta:
                 out["regions"] = sorted(b["_regions"])
@@ -6197,6 +6486,8 @@ class SupabaseStore:
                     "forward_task": b["forward_task"],
                     "reverse_task": b["reverse_task"],
                     "total_task": tot,
+                    "imd_count": imd_cnt,
+                    "pndwh_count": pndwh_cnt,
                     "avg_per_agent": round(tot / ag_cnt, 2) if ag_cnt > 0 else 0.0,
                     "top_category_3": top_c,
                     "top_category_count": top_cnt,
@@ -6206,46 +6497,53 @@ class SupabaseStore:
             )
             return out
 
-        # Enrich individual agents with per-day OFD/OFP from d1_agent_view (no double-counting)
-        if ag_row_refs:
-            distinct_cids = sorted(
-                {ref[1] for ref in ag_row_refs if ref[1] and ref[1].upper() != "NA"}
-            )
-            na_names = sorted(
-                {ref[2] for ref in ag_row_refs if not ref[1] or ref[1].upper() == "NA"}
-            )
-            by_cid_dc, by_cid, by_name_dc = self._load_d1_agent_ofd_ofp_maps(
-                start_date=start_date,
-                end_date=end_date,
-                casper_ids=distinct_cids if len(distinct_cids) <= 800 else None,
-                agent_names=na_names if len(distinct_cids) <= 800 else None,
-                limit=150000,
-            )
-            cl_exact: Set[Tuple[str, str, str]] = set()
-            cl_cid: Set[Tuple[str, str]] = set()
-            cl_nm: Set[Tuple[str, str, str]] = set()
-            for d_iso, casper, agent, dc_v, ag_key4 in ag_row_refs:
-                ofd_v, ofp_v = self._match_agent_day_ofd_ofp(
-                    d_iso, casper, agent, dc_v,
-                    by_cid_dc, by_cid, by_name_dc,
-                    cl_exact, cl_cid, cl_nm,
-                )
-                agent_buckets[ag_key4]["ofd"] += ofd_v
-                agent_buckets[ag_key4]["ofp"] += ofp_v
-
-        # Enrich hierarchy nodes (pan_india/region/cl/al/source_dc/dexter) with exact OFD/OFP from e2e_dexter_task_per_1k
+        # Enrich individual agents (d1_agent_view) and hierarchy nodes (e2e_dexter_task_per_1k) in parallel
         dex_vol_filters = {
             k: clean_filters[k]
             for k in ("region", "cl", "al", "source_dc", "dexter", "data_status")
             if k in clean_filters
         }
-        dex_vol_rows, _, _, _ = self._load_scoped_dexter_and_cat3(
-            start_date=start_date,
-            end_date=end_date,
-            clean_filters=dex_vol_filters,
-            leg_filter=leg_filter,
-            fetch_cat3=False,
+        distinct_cids = sorted(
+            {ref[1] for ref in ag_row_refs if ref[1] and ref[1].upper() != "NA"}
         )
+        na_names = sorted(
+            {ref[2] for ref in ag_row_refs if not ref[1] or ref[1].upper() == "NA"}
+        )
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            fut_d1 = (
+                executor.submit(
+                    self._load_d1_agent_ofd_ofp_maps,
+                    start_date=start_date,
+                    end_date=end_date,
+                    casper_ids=distinct_cids if len(distinct_cids) <= 800 else None,
+                    agent_names=na_names if len(distinct_cids) <= 800 else None,
+                    limit=150000,
+                )
+                if ag_row_refs
+                else None
+            )
+            fut_vol = executor.submit(
+                self._load_scoped_dexter_and_cat3,
+                start_date=start_date,
+                end_date=end_date,
+                clean_filters=dex_vol_filters,
+                leg_filter=leg_filter,
+                fetch_cat3=False,
+            )
+            if fut_d1 is not None:
+                by_cid_dc, by_cid, by_name_dc = fut_d1.result()
+                cl_exact: Set[Tuple[str, str, str]] = set()
+                cl_cid: Set[Tuple[str, str]] = set()
+                cl_nm: Set[Tuple[str, str, str]] = set()
+                for d_iso, casper, agent, dc_v, ag_key4 in ag_row_refs:
+                    ofd_v, ofp_v = self._match_agent_day_ofd_ofp(
+                        d_iso, casper, agent, dc_v,
+                        by_cid_dc, by_cid, by_name_dc,
+                        cl_exact, cl_cid, cl_nm,
+                    )
+                    agent_buckets[ag_key4]["ofd"] += ofd_v
+                    agent_buckets[ag_key4]["ofp"] += ofp_v
+            dex_vol_rows, _, _, _ = fut_vol.result()
         pan_vol = [0, 0]
         reg_vol: Dict[str, List[int]] = {}
         cl_vol: Dict[str, List[int]] = {}
@@ -6327,6 +6625,7 @@ class SupabaseStore:
         matched_agent_ofp = 0
         for ag in agent_buckets.values():
             top_c, top_cnt = self._top_category_for(ag["_cats"])
+            imd_cnt, pndwh_cnt = _tracked_counts_from_counter(ag["_cats"])
             ofd_v = int(ag["ofd"])
             ofp_v = int(ag["ofp"])
             matched_agent_ofd += ofd_v
@@ -6348,6 +6647,8 @@ class SupabaseStore:
                     "forward_task": ag["forward_task"],
                     "reverse_task": ag["reverse_task"],
                     "total_task": ag["total_task"],
+                    "imd_count": imd_cnt,
+                    "pndwh_count": pndwh_cnt,
                     "top_category_3": top_c,
                     "top_category_count": top_cnt,
                     "cat3_counts": dict(ag["_cats"].most_common()),
@@ -6371,6 +6672,8 @@ class SupabaseStore:
             "total_forward_task": pan_bucket["forward_task"],
             "total_reverse_task": pan_bucket["reverse_task"],
             "total_tasks": pan_bucket["total_task"],
+            "imd_count": pan_india["imd_count"],
+            "pndwh_count": pan_india["pndwh_count"],
             "avg_tasks_per_agent": pan_india["avg_per_agent"],
             "unique_regions": len(by_region),
             "unique_cls": len(by_cl),
@@ -6456,6 +6759,21 @@ class SupabaseStore:
                 "raw_count": 0,
             }
 
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
+        cache_key = (
+            "get_agent_detail",
+            (casper_clean or "").casefold(),
+            (name_clean or "").casefold(),
+            (dc_clean or "").casefold(),
+            s_iso,
+            e_iso,
+            int(raw_limit),
+        )
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+
         at_filters: Dict[str, Any] = {}
         raw_filters: Dict[str, Any] = {}
         d1_filters: Dict[str, Any] = {}
@@ -6475,33 +6793,46 @@ class SupabaseStore:
             if not (casper_clean and casper_clean.upper() != "NA"):
                 d1_filters["dc"] = f"eq.{dc_clean}"
 
-        agent_task_rows = self._paginated_get(
-            "e2e_agent_tasks",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=at_filters
-            ),
-            order="report_date.asc,dc.asc",
-            limit=5000,
-            offset=0,
-        )
-        d1_rows = self._paginated_get(
-            "d1_agent_view",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=d1_filters
-            ),
-            order="report_date.asc",
-            limit=5000,
-            offset=0,
-        )
-        raw_rows = self._paginated_get(
-            "e2e_raw_data",
-            params=self._build_query_params(
-                start_date=start_date, end_date=end_date, filters=raw_filters
-            ),
-            order="report_date.desc,id.desc",
-            limit=max(1, min(int(raw_limit), 5000)),
-            offset=0,
-        )
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            fut_at = executor.submit(
+                self._paginated_get,
+                "e2e_agent_tasks",
+                params=self._build_query_params(
+                    start_date=start_date,
+                    end_date=end_date,
+                    filters=at_filters,
+                    select_cols="report_date,casper_fhr_id,agent_name,source_dc,dc,forward_task,reverse_task,total_task,cat3_counts",
+                ),
+                order="report_date.asc,dc.asc",
+                limit=5000,
+                offset=0,
+            )
+            fut_d1 = executor.submit(
+                self._paginated_get,
+                "d1_agent_view",
+                params=self._build_query_params(
+                    start_date=start_date,
+                    end_date=end_date,
+                    filters=d1_filters,
+                    select_cols="report_date,casper_fhr_id,agent_name,source_dc,dc,ofd,ofp",
+                ),
+                order="report_date.asc",
+                limit=5000,
+                offset=0,
+            )
+            fut_raw = executor.submit(
+                self._paginated_get,
+                "e2e_raw_data",
+                params=self._build_query_params(
+                    start_date=start_date, end_date=end_date, filters=raw_filters
+                ),
+                order="report_date.desc,id.desc",
+                limit=max(1, min(int(raw_limit), 5000)),
+                offset=0,
+            )
+            agent_task_rows = fut_at.result()
+            d1_rows = fut_d1.result()
+            raw_rows = fut_raw.result()
 
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
         dexter_to_src = self._get_dc_mapping_code_maps()[2]
@@ -6545,7 +6876,7 @@ class SupabaseStore:
 
             db = day_buckets.setdefault(
                 d_iso,
-                {"forward_task": 0, "reverse_task": 0, "cat3_tasks": 0},
+                {"forward_task": 0, "reverse_task": 0, "cat3_tasks": 0, "imd_count": 0, "pndwh_count": 0},
             )
             db["forward_task"] += fwd
             db["reverse_task"] += rev
@@ -6558,6 +6889,11 @@ class SupabaseStore:
                     if nc and cnt > 0 and not _is_delayed_category3(nc):
                         cat_counter[nc] += cnt
                         db["cat3_tasks"] += cnt
+                        cf = nc.casefold()
+                        if cf == _IMD_CATEGORY_KEY:
+                            db["imd_count"] += cnt
+                        elif cf == _PNDWH_CATEGORY_KEY:
+                            db["pndwh_count"] += cnt
 
         if not first_src and raw_rows:
             first_src = _to_clean_str(raw_rows[0].get("source_dc")) or ""
@@ -6579,14 +6915,12 @@ class SupabaseStore:
 
         hier_meta: Dict[str, Any] = {}
         if first_src:
-            hrs = self._paginated_get(
-                "dc_hierarchy",
-                params=[("source_dc", f"eq.{first_src}")],
-                limit=1,
-                offset=0,
+            hier_map = self._load_dc_hierarchy_map()
+            hier_meta = (
+                hier_map.get(first_src.lower())
+                or hier_map.get(normalize_dc_code(first_src).lower())
+                or {}
             )
-            if hrs:
-                hier_meta = hrs[0]
 
         mapped_al, mapped_cl = self._resolve_al_cl(first_dc, first_src, by_dexter, by_source_dc)
         if mapped_al == "Unassigned" and _to_clean_str(hier_meta.get("al")):
@@ -6614,7 +6948,10 @@ class SupabaseStore:
         total_ofd = 0
         total_ofp = 0
         for d_iso in all_days:
-            tb = day_buckets.get(d_iso, {"forward_task": 0, "reverse_task": 0, "cat3_tasks": 0})
+            tb = day_buckets.get(
+                d_iso,
+                {"forward_task": 0, "reverse_task": 0, "cat3_tasks": 0, "imd_count": 0, "pndwh_count": 0},
+            )
             vb = d1_by_day.get(d_iso, {"ofd": 0, "ofp": 0})
             ofd = vb["ofd"]
             ofp = vb["ofp"]
@@ -6630,6 +6967,8 @@ class SupabaseStore:
                     "ofp": ofp,
                     "reverse_task": rev,
                     "cat3_tasks": tb["cat3_tasks"],
+                    "imd_count": tb["imd_count"],
+                    "pndwh_count": tb["pndwh_count"],
                     "fwd_task_per_1k": self._rate_1k(fwd, ofd) if ofd > 0 else None,
                     "rev_task_per_1k": self._rate_1k(rev, ofp) if ofp > 0 else None,
                     "total_tasks": fwd + rev,
@@ -6639,6 +6978,7 @@ class SupabaseStore:
 
         total_tasks = total_fwd + total_rev
         total_cat3_tasks = sum(cat_counter.values())
+        imd_total, pndwh_total = _tracked_counts_from_counter(cat_counter)
         by_category_3 = sorted(
             (
                 {
@@ -6661,20 +7001,326 @@ class SupabaseStore:
             "rev_task_per_1k": self._rate_1k(total_rev, total_ofp) if total_ofp > 0 else None,
             "total_tasks": total_tasks,
             "total_cat3_tasks": total_cat3_tasks,
+            "imd_count": imd_total,
+            "pndwh_count": pndwh_total,
             "active_days": len(day_buckets),
             "dates_count": len(all_days),
         }
 
-        return {
-            "success": True,
-            "agent": agent_meta,
-            "summary": summary,
-            "daily_trend": daily_trend,
-            "weekly_trend": weekly_trend,
-            "by_category_3": by_category_3,
-            "raw_rows": raw_rows,
-            "raw_count": len(raw_rows),
+        return self._cache_set(
+            cache_key,
+            {
+                "success": True,
+                "agent": agent_meta,
+                "summary": summary,
+                "daily_trend": daily_trend,
+                "weekly_trend": weekly_trend,
+                "by_category_3": by_category_3,
+                "raw_rows": raw_rows,
+                "raw_count": len(raw_rows),
+            },
+        )
+
+    def get_period_ei_matrix(
+        self,
+        anchor_date: Any = None,
+        include_agents: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Compute rolling Sun–Sat period EI + IMD + PNDWH counts anchored to `anchor_date`
+        (defaults to latest ingested date) across:
+          - today (`anchor_date`)
+          - yesterday (`anchor_date - 1d`)
+          - this_week (Sun–Sat containing `anchor_date`)
+          - prev_week (Sun–Sat before `this_week`)
+        Keyed by `network`, `by_region`, `by_cl`, `by_al`, `by_source_dc`, `by_dexter`
+        (and optionally `by_agent` keyed by `"{casper_fhr_id}||{agent_name}||{dc}"` when `include_agents=True`).
+        """
+        if not self.is_configured():
+            return {
+                "success": False,
+                "anchor_date": None,
+                "periods": {},
+                "network": {},
+                "by_region": {},
+                "by_cl": {},
+                "by_al": {},
+                "by_source_dc": {},
+                "by_dexter": {},
+                "by_agent": {},
+            }
+
+        anchor_iso = normalize_iso_date(anchor_date) if anchor_date else None
+        if not anchor_iso:
+            ingested = self.list_ingested_dates(limit=10)
+            done = [r for r in ingested if str(r.get("status") or "done").lower() == "done"]
+            usable = done or ingested
+            if usable:
+                anchor_iso = normalize_iso_date(usable[0].get("report_date"))
+        if not anchor_iso:
+            anchor_iso = (datetime.now(timezone(timedelta(hours=5, minutes=30))).date() - timedelta(days=1)).isoformat()
+
+        cache_key = ("get_period_ei_matrix", anchor_iso, bool(include_agents))
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+
+        anchor_dt = date.fromisoformat(anchor_iso)
+        yest_dt = anchor_dt - timedelta(days=1)
+        diff_to_sun = (anchor_dt.weekday() + 1) % 7
+        this_sun = anchor_dt - timedelta(days=diff_to_sun)
+        this_sat = this_sun + timedelta(days=6)
+        prev_sun = this_sun - timedelta(days=7)
+        prev_sat = prev_sun + timedelta(days=6)
+
+        period_defs: Dict[str, Tuple[str, str]] = {
+            "today": (anchor_iso, anchor_iso),
+            "yesterday": (yest_dt.isoformat(), yest_dt.isoformat()),
+            "this_week": (this_sun.isoformat(), this_sat.isoformat()),
+            "prev_week": (prev_sun.isoformat(), prev_sat.isoformat()),
         }
+        fetch_start = min(prev_sun, yest_dt).isoformat()
+        fetch_end = anchor_iso
+
+        def _empty_cell() -> Dict[str, Any]:
+            return {
+                "ofd": 0,
+                "fwd": 0,
+                "ofp": 0,
+                "rev": 0,
+                "imd_count": 0,
+                "pndwh_count": 0,
+                "fwd_ei": None,
+                "rev_ei": None,
+            }
+
+        def _empty_row() -> Dict[str, Dict[str, Any]]:
+            return {pk: _empty_cell() for pk in period_defs}
+
+        def _matching_periods(d_iso: str) -> List[str]:
+            return [pk for pk, (ps, pe) in period_defs.items() if ps <= d_iso <= pe]
+
+        def _finalize_map(raw_map: Dict[str, Dict[str, Dict[str, Any]]]) -> Dict[str, Dict[str, Dict[str, Any]]]:
+            out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+            for entity_key, pmap in raw_map.items():
+                ep: Dict[str, Dict[str, Any]] = {}
+                for pk, cell in pmap.items():
+                    ep[pk] = {
+                        **cell,
+                        "fwd_ei": self._rate_1k(cell["fwd"], cell["ofd"]) if cell["ofd"] > 0 else None,
+                        "rev_ei": self._rate_1k(cell["rev"], cell["ofp"]) if cell["ofp"] > 0 else None,
+                    }
+                out[entity_key] = ep
+            return out
+
+        def _finalize_row(pmap: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+            return {
+                pk: {
+                    **cell,
+                    "fwd_ei": self._rate_1k(cell["fwd"], cell["ofd"]) if cell["ofd"] > 0 else None,
+                    "rev_ei": self._rate_1k(cell["rev"], cell["ofp"]) if cell["ofp"] > 0 else None,
+                }
+                for pk, cell in pmap.items()
+            }
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            fut_dex = executor.submit(
+                self._paginated_get,
+                "e2e_dexter_task_per_1k",
+                params=self._build_query_params(
+                    start_date=fetch_start,
+                    end_date=fetch_end,
+                    select_cols="report_date,region,source_dc,dexter,ofd,forward_task,ofp,reverse_task",
+                ),
+                order="report_date.asc,dexter.asc",
+                limit=100000,
+                offset=0,
+            )
+            fut_cat = executor.submit(
+                self._paginated_get,
+                "e2e_dexter_category_3",
+                params=[
+                    ("select", "report_date,region,source_dc,dexter,category_3,task_count"),
+                    ("report_date", f"gte.{fetch_start}"),
+                    ("report_date", f"lte.{fetch_end}"),
+                    ("or", "(category_3.ilike.*Incorrectly Marked Delivered*,category_3.ilike.*Picked Up Not Delivered To WH*)"),
+                ],
+                order="report_date.asc,dexter.asc",
+                limit=100000,
+                offset=0,
+            )
+            dex_rows = fut_dex.result()
+            cat_rows = fut_cat.result()
+
+        by_dexter_alcl, by_src_alcl = self._load_dc_mapping_al_cl()
+        dexter_to_src = self._get_dc_mapping_code_maps()[2]
+        dex_rows = self._enrich_al_cl_rows(dex_rows, by_dexter_alcl, by_src_alcl, dexter_to_src)
+        cat_rows = self._enrich_al_cl_rows(cat_rows, by_dexter_alcl, by_src_alcl, dexter_to_src)
+
+        net_acc = _empty_row()
+        reg_acc: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        cl_acc: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        al_acc: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        dc_acc: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        dex_acc: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+        for r in dex_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if not d_iso:
+                continue
+            pks = _matching_periods(d_iso)
+            if not pks:
+                continue
+            ofd, fwd, ofp, rev = self._leg_task_counts(r, None)
+            reg = _to_clean_str(r.get("region")) or "Unassigned"
+            cl = _to_clean_str(r.get("cl")) or "Unassigned"
+            al = _to_clean_str(r.get("al")) or "Unassigned"
+            src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
+            dex = _to_clean_str(r.get("dexter")) or ""
+
+            targets = [
+                net_acc,
+                reg_acc.setdefault(reg, _empty_row()),
+                cl_acc.setdefault(cl, _empty_row()),
+                al_acc.setdefault(al, _empty_row()),
+                dc_acc.setdefault(src_dc, _empty_row()),
+            ]
+            if dex:
+                targets.append(dex_acc.setdefault(dex, _empty_row()))
+            for pk in pks:
+                for t in targets:
+                    c = t[pk]
+                    c["ofd"] += ofd
+                    c["fwd"] += fwd
+                    c["ofp"] += ofp
+                    c["rev"] += rev
+
+        for r in cat_rows:
+            d_iso = normalize_iso_date(r.get("report_date"))
+            if not d_iso:
+                continue
+            pks = _matching_periods(d_iso)
+            if not pks:
+                continue
+            cf = _normalize_cat3_str(r.get("category_3")).casefold()
+            is_imd = cf == _IMD_CATEGORY_KEY
+            is_pnd = cf == _PNDWH_CATEGORY_KEY
+            if not is_imd and not is_pnd:
+                continue
+            cnt = _to_clean_int(r.get("task_count")) or 0
+            if cnt <= 0:
+                continue
+            reg = _to_clean_str(r.get("region")) or "Unassigned"
+            cl = _to_clean_str(r.get("cl")) or "Unassigned"
+            al = _to_clean_str(r.get("al")) or "Unassigned"
+            src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
+            dex = _to_clean_str(r.get("dexter")) or ""
+
+            targets = [
+                net_acc,
+                reg_acc.setdefault(reg, _empty_row()),
+                cl_acc.setdefault(cl, _empty_row()),
+                al_acc.setdefault(al, _empty_row()),
+                dc_acc.setdefault(src_dc, _empty_row()),
+            ]
+            if dex:
+                targets.append(dex_acc.setdefault(dex, _empty_row()))
+            for pk in pks:
+                for t in targets:
+                    c = t[pk]
+                    if is_imd:
+                        c["imd_count"] += cnt
+                    elif is_pnd:
+                        c["pndwh_count"] += cnt
+
+        ag_acc: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        if include_agents:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                fut_at = executor.submit(
+                    self._paginated_get,
+                    "e2e_agent_tasks",
+                    params=self._build_query_params(
+                        start_date=fetch_start,
+                        end_date=fetch_end,
+                        select_cols="report_date,casper_fhr_id,agent_name,source_dc,dc,forward_task,reverse_task,cat3_counts",
+                    ),
+                    order="report_date.asc,id.asc",
+                    limit=200000,
+                    offset=0,
+                )
+                fut_d1 = executor.submit(
+                    self._load_d1_agent_ofd_ofp_maps,
+                    start_date=fetch_start,
+                    end_date=fetch_end,
+                    limit=150000,
+                )
+                at_rows = fut_at.result()
+                by_cid_dc, by_cid, by_name_dc = fut_d1.result()
+
+            cl_exact: Set[Tuple[str, str, str]] = set()
+            cl_cid: Set[Tuple[str, str]] = set()
+            cl_nm: Set[Tuple[str, str, str]] = set()
+            for r in at_rows:
+                d_iso = normalize_iso_date(r.get("report_date"))
+                if not d_iso:
+                    continue
+                pks = _matching_periods(d_iso)
+                if not pks:
+                    continue
+                agent = _to_clean_str(r.get("agent_name"))
+                if not agent or agent.upper() == "NA":
+                    continue
+                casper = _to_clean_str(r.get("casper_fhr_id")) or "NA"
+                dc_v = _to_clean_str(r.get("dc")) or _to_clean_str(r.get("source_dc")) or ""
+                fwd = _to_clean_int(r.get("forward_task")) or 0
+                rev = _to_clean_int(r.get("reverse_task")) or 0
+                imd_v = 0
+                pnd_v = 0
+                cc = r.get("cat3_counts")
+                if isinstance(cc, dict):
+                    for ck, cv in cc.items():
+                        cf = _normalize_cat3_str(ck).casefold()
+                        if cf == _IMD_CATEGORY_KEY:
+                            imd_v += _to_clean_int(cv) or 0
+                        elif cf == _PNDWH_CATEGORY_KEY:
+                            pnd_v += _to_clean_int(cv) or 0
+
+                ofd_v, ofp_v = self._match_agent_day_ofd_ofp(
+                    d_iso, casper, agent, dc_v,
+                    by_cid_dc, by_cid, by_name_dc,
+                    cl_exact, cl_cid, cl_nm,
+                )
+                # Store under BOTH exact casper+name+dc key and casper+name fallback key for flexible lookup
+                full_key = f"{casper}||{agent}||{dc_v}"
+                short_key = f"{casper}||{agent}"
+                for k in (full_key, short_key):
+                    t = ag_acc.setdefault(k, _empty_row())
+                    for pk in pks:
+                        c = t[pk]
+                        c["ofd"] += ofd_v
+                        c["fwd"] += fwd
+                        c["ofp"] += ofp_v
+                        c["rev"] += rev
+                        c["imd_count"] += imd_v
+                        c["pndwh_count"] += pnd_v
+
+        return self._cache_set(
+            cache_key,
+            {
+                "success": True,
+                "anchor_date": anchor_iso,
+                "periods": {
+                    pk: {"start": ps, "end": pe} for pk, (ps, pe) in period_defs.items()
+                },
+                "network": _finalize_row(net_acc),
+                "by_region": _finalize_map(reg_acc),
+                "by_cl": _finalize_map(cl_acc),
+                "by_al": _finalize_map(al_acc),
+                "by_source_dc": _finalize_map(dc_acc),
+                "by_dexter": _finalize_map(dex_acc),
+                "by_agent": _finalize_map(ag_acc) if include_agents else {},
+            },
+        )
 
 
 _SHARED_STORE_LOCK = threading.Lock()

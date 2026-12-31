@@ -130,7 +130,7 @@ def _is_delayed_row(row: Dict[str, Any]) -> bool:
 
 
 def _is_not_reached_dc_row(row: Dict[str, Any]) -> bool:
-    """Inclusion policy updated: delayed 'Not Reached DC' tickets are now INCLUDED in exports."""
+    """Deprecated helper retained for compatibility; DELAYED_DELIVERY is now excluded from EI."""
     return False
 
 
@@ -298,7 +298,7 @@ def _fetch_raw_tickets_split(
     filters: Dict[str, Any],
     max_rows: int = MAX_RAW_TICKETS,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
-    """Fetch raw tickets and split into non-delayed vs DELAYED_DELIVERY (both included; delayed counts as Forward)."""
+    """Fetch raw tickets and split into non-delayed (EI) vs DELAYED_DELIVERY (audit only)."""
     raw_filters: Dict[str, Any] = {}
     for k in ("region", "city", "al", "cl", "source_dc", "dexter", "category_3", "leg_flag", "status_status"):
         if filters.get(k):
@@ -638,7 +638,7 @@ def _add_cat3_sheet(wb: Workbook, title: str, cats: Sequence[Dict[str, Any]], ba
     ]
     _write_generic_table_sheet(
         wb, title, headers, rows,
-        banner_title="All Category 3 Breakdown (Delayed Delivery counts as FORWARD)",
+        banner_title="All Category 3 Breakdown (DELAYED_DELIVERY excluded from EI)",
         banner_sub=banner_sub,
         total_row=["", f"Total ({len(cats)} categories)", "FWD + REV", "", sum(int(c.get("task_count") or 0) for c in cats), 1.0 if cats else 0.0, ""],
     )
@@ -1002,8 +1002,8 @@ def build_escalation_xlsx(
             delayed,
             reconciliation_rows=[
                 ("escalation-hub-detail", int(hsum.get("total_tasks") or 0), int(hsum.get("total_forward_task") or 0), int(hsum.get("total_reverse_task") or 0), int(hsum.get("total_cat3_tasks") or 0)),
-                ("raw-search (FORWARD + DELAYED in forward)", len(non_delayed) + len(delayed), sum(1 for r in non_delayed if str(r.get("leg_flag") or "").upper() == "FORWARD") + len(delayed), sum(1 for r in non_delayed if str(r.get("leg_flag") or "").upper() == "REVERSE"), len(non_delayed) + len(delayed)),
-                ("raw-search (delayed rows)", len(delayed), len(delayed), "", ""),
+                ("raw-search (FORWARD + REVERSE)", len(non_delayed), sum(1 for r in non_delayed if str(r.get("leg_flag") or "").upper() == "FORWARD"), sum(1 for r in non_delayed if str(r.get("leg_flag") or "").upper() == "REVERSE"), len(non_delayed)),
+                ("raw-search (delayed audit only)", len(delayed), "", "", ""),
             ],
         )
         hub_daily = hub_data.get("daily_trend") or []

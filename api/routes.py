@@ -491,10 +491,11 @@ async def get_l4d_baseline_from_db_route(
 @router.get("/e2e-task/dates")
 async def get_e2e_task_dates(
     limit: int = Query(60, ge=1, le=365),
+    fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    dates = await _run_supabase_async(store.list_ingested_dates, limit=limit)
+    dates = await _run_supabase_async(store._with_fresh, fresh, store.list_ingested_dates, limit=limit)
     return {"success": True, "count": len(dates), "dates": dates}
 
 
@@ -752,15 +753,35 @@ async def update_e2e_gsheet_url(
 async def get_e2e_task_filters(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
+    fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
     filters_data = await _run_supabase_async(
+        store._with_fresh,
+        fresh,
         store.get_e2e_filters,
         start_date=start_date,
         end_date=end_date,
     )
     return {"success": True, **filters_data}
+
+
+@router.get("/e2e-task/period-ei-matrix")
+async def get_e2e_period_ei_matrix(
+    anchor_date: Optional[str] = Query(None),
+    include_agents: bool = Query(False),
+    fresh: bool = Query(False),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    store = _get_configured_supabase_store()
+    return await _run_supabase_async(
+        store._with_fresh,
+        fresh,
+        store.get_period_ei_matrix,
+        anchor_date=anchor_date,
+        include_agents=include_agents,
+    )
 
 
 @router.get("/e2e-task/escalation-summary")
@@ -776,6 +797,7 @@ async def get_e2e_escalation_summary(
     data_status: Optional[str] = Query(None),
     category_3: Optional[str] = Query(None),
     leg: Optional[str] = Query(None),
+    fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
@@ -793,6 +815,8 @@ async def get_e2e_escalation_summary(
         }
     )
     return await _run_supabase_async(
+        store._with_fresh,
+        fresh,
         store.get_escalation_summary,
         start_date=start_date,
         end_date=end_date,
@@ -848,11 +872,14 @@ async def get_e2e_escalation_hub_detail(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     raw_limit: int = Query(500, ge=0, le=2000),
+    fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
     try:
         return await _run_supabase_async(
+            store._with_fresh,
+            fresh,
             store.get_escalation_hub_detail,
             dexter=dexter,
             start_date=start_date,
@@ -869,11 +896,14 @@ async def get_e2e_source_dc_detail(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     raw_limit: int = Query(500, ge=0, le=2000),
+    fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
     try:
         return await _run_supabase_async(
+            store._with_fresh,
+            fresh,
             store.get_source_dc_detail,
             source_dc=source_dc,
             start_date=start_date,
@@ -922,6 +952,7 @@ async def get_e2e_escalation_trend(
     category_3: Optional[str] = Query(None),
     leg: Optional[str] = Query(None),
     include_cat3: bool = Query(True),
+    fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
@@ -939,6 +970,8 @@ async def get_e2e_escalation_trend(
         }
     )
     return await _run_supabase_async(
+        store._with_fresh,
+        fresh,
         store.get_escalation_trend,
         start_date=start_date,
         end_date=end_date,
@@ -1381,6 +1414,7 @@ async def get_e2e_agent_analytics(
     leg: Optional[str] = Query(None),
     q: Optional[str] = Query(None),
     limit: int = Query(15000, ge=1, le=50000),
+    fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     """Return hierarchical Pan-India -> Region -> CL -> AL -> Source DC -> Dexter -> Agent analytics."""
@@ -1399,6 +1433,8 @@ async def get_e2e_agent_analytics(
     )
     try:
         return await _run_supabase_async(
+            store._with_fresh,
+            fresh,
             store.get_agent_analytics,
             start_date=start_date,
             end_date=end_date,
@@ -1421,6 +1457,7 @@ async def get_e2e_category_3_detail(
     source_dc: Optional[str] = Query(None),
     dexter: Optional[str] = Query(None),
     raw_limit: int = Query(500, ge=0, le=2000),
+    fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     """Return full hierarchical breakdown (Region/CL/AL/Source DC/Dexter/Agents/Tickets) for one Category 3."""
@@ -1436,6 +1473,8 @@ async def get_e2e_category_3_detail(
     )
     try:
         return await _run_supabase_async(
+            store._with_fresh,
+            fresh,
             store.get_category_3_detail,
             category_3=category_3,
             start_date=start_date,
@@ -1455,12 +1494,15 @@ async def get_e2e_agent_detail(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     raw_limit: int = Query(500, ge=1, le=5000),
+    fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     """Return complete agent profile (EI, trends, Cat 3 breakdown, and raw tracking numbers)."""
     store = _get_configured_supabase_store()
     try:
         return await _run_supabase_async(
+            store._with_fresh,
+            fresh,
             store.get_agent_detail,
             casper_fhr_id=casper_fhr_id,
             agent_name=agent_name,

@@ -268,13 +268,13 @@ def test_agent_tasks_rollup_excludes_na_and_delayed_and_uses_10d_snapshot_retent
 
     assert len(agg) == 2
     bds = agg[("101", "Aman", "GUR", "GRM-BDS")]
-    assert bds["forward_task"] == 3
+    # DELAYED_DELIVERY is excluded from e2e_agent_tasks (excluded from EI)
+    assert bds["forward_task"] == 2
     assert bds["reverse_task"] == 1
-    assert bds["total_task"] == 4
+    assert bds["total_task"] == 3
     assert bds["cat3_counts"] == {
         "Disputing delivery attempt": 2,
         "Disputing pick up attempt": 1,
-        "Promise date crossed Reached DC": 1,
     }
     snc = agg[("101", "Aman", "GUR", "GUR-SNC")]
     assert snc["forward_task"] == 0
@@ -313,7 +313,7 @@ def test_agent_tasks_rollup_excludes_na_and_delayed_and_uses_10d_snapshot_retent
     assert len(deleted_dates) == 1
     assert len(posted) == 2
     assert posted[0]["agent_name"] == "Aman"
-    assert posted[0]["total_task"] == 4
+    assert posted[0]["total_task"] == 3
 
 
 def test_get_agent_analytics_hierarchy_daily_weekly_and_cat3(monkeypatch):
