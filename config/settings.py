@@ -105,3 +105,7 @@ RAW_RETENTION_DAYS = int(os.getenv("RAW_RETENTION_DAYS", "10"))
 SUMMARY_RETENTION_DAYS = int(os.getenv("SUMMARY_RETENTION_DAYS", "60"))
 AGENT_RETENTION_DAYS = int(os.getenv("AGENT_RETENTION_DAYS", "30"))
 SUPABASE_BATCH_SIZE = int(os.getenv("SUPABASE_BATCH_SIZE", "1000"))
+# Long-lived RAM-safe hot cache for Render free tier (invalidated immediately on ingest/sync/clear-cache/?fresh=1)
+ANALYTICS_CACHE_TTL = float(os.getenv("ANALYTICS_CACHE_TTL", "21600"))  # 6 hours
+HOT_SNAPSHOT_DAYS = int(os.getenv("HOT_SNAPSHOT_DAYS", "30"))
+PREWARM_ON_BOOT = os.getenv("PREWARM_ON_BOOT", "true").strip().lower() in ("1", "true", "yes", "on")

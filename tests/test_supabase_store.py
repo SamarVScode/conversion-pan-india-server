@@ -2123,7 +2123,7 @@ def test_ttl_cache_hit_invalidation_and_singleton_store(monkeypatch):
     from core.supabase_store import get_supabase_store
 
     store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
-    assert store._analytics_cache_ttl == 300.0
+    assert store._analytics_cache_ttl == 21600.0
     https_adapter = store._session.get_adapter("https://demo.supabase.co")
     assert https_adapter._pool_connections == 24
     assert https_adapter._pool_maxsize == 24

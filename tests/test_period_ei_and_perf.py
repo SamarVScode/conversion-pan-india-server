@@ -160,3 +160,44 @@ def test_escalation_summary_and_fresh_cache_bypass():
     # fresh=True bypasses cache
     store._with_fresh(True, store.get_escalation_summary, start_date="2026-12-26", end_date="2026-12-26")
     assert calls["dex"] == 2
+
+
+def test_hot_snapshot_serves_summary_and_period_matrix_without_supabase():
+    store = _make_store()
+    calls = {"dex": 0, "cat": 0}
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "status": "done"}])
+        if url.endswith("/dc_mapping"):
+            return _make_resp([
+                {"dc_code": "GRM-UBL", "source_dc": "GUR", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
+            ])
+        if url.endswith("/dc_hierarchy"):
+            return _make_resp([
+                {"source_dc": "GUR", "region": "North", "city": "Gurgaon", "al": "AL1", "cl": "CL1"},
+            ])
+        if url.endswith("/e2e_dexter_task_per_1k"):
+            calls["dex"] += 1
+            return _make_resp([
+                {"report_date": "2026-12-26", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-UBL", "ofd": 1000, "forward_task": 4, "ofp": 500, "reverse_task": 3, "data_status": "OK"},
+            ])
+        if url.endswith("/e2e_dexter_category_3"):
+            calls["cat"] += 1
+            return _make_resp([
+                {"report_date": "2026-12-26", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Incorrectly Marked Delivered", "task_count": 2},
+                {"report_date": "2026-12-26", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Picked Up Not Delivered To WH", "task_count": 1},
+            ])
+        return _make_resp([])
+
+    store._session.request = fake_request
+
+    warm = store.warm_hot_snapshot(days=14, force=True)
+    assert warm["hot_snapshot_warm"] is True
+    assert calls == {"dex": 1, "cat": 1}
+
+    # Unseen date range inside snapshot must NOT hit Supabase at all
+    trend = store.get_escalation_trend(start_date="2026-12-25", end_date="2026-12-26", include_cat3=True)
+    assert trend["summary"]["imd_count"] == 2
+    assert trend["summary"]["pndwh_count"] == 1
+    assert calls == {"dex": 1, "cat": 1}

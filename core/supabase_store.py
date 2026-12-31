@@ -24,6 +24,8 @@ from requests.adapters import HTTPAdapter
 from config.dc_config import DC_ALIASES_MAP, normalize_dc_code
 from config.settings import (
     AGENT_RETENTION_DAYS,
+    ANALYTICS_CACHE_TTL,
+    HOT_SNAPSHOT_DAYS,
     RAW_RETENTION_DAYS,
     SUMMARY_RETENTION_DAYS,
     SUPABASE_BATCH_SIZE,
@@ -121,7 +123,7 @@ _POSTGREST_OPS = (
 
 _PAGE_SIZE = 1000
 _PAGINATED_MAX_WORKERS = 6
-_ANALYTICS_CACHE_TTL_SECONDS = 300.0
+_ANALYTICS_CACHE_TTL_SECONDS = ANALYTICS_CACHE_TTL
 _RAW_AL_CL_SCAN_CAP = 50000
 
 _DELAYED_CATEGORY_KEYS: Set[str] = {
@@ -508,6 +510,8 @@ class SupabaseStore:
         self._cache_lock = threading.RLock()
         self._analytics_cache: Dict[Tuple[Any, ...], Tuple[float, Any]] = {}
         self._cache_local = threading.local()
+        self._hot_snapshot_lock = threading.Lock()
+        self._hot_snapshot: Optional[Dict[str, Any]] = None
 
         self._session = requests.Session()
         adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
@@ -524,11 +528,186 @@ class SupabaseStore:
             self._session.headers.update(headers)
 
     def clear_analytics_cache(self) -> None:
-        """Clear the short-TTL in-memory analytics cache on this store instance."""
+        """Clear the in-memory analytics cache and hot snapshot on this store instance."""
         with self._cache_lock:
             self._analytics_cache.clear()
+            self._hot_snapshot = None
             if hasattr(self, "_d1_agent_maps_cache"):
                 self._d1_agent_maps_cache.clear()
+
+    def get_cache_status(self) -> Dict[str, Any]:
+        """Lightweight diagnostics for the in-memory analytics cache & hot snapshot."""
+        now = time.monotonic()
+        with self._cache_lock:
+            snap = self._hot_snapshot
+            active_keys = sum(1 for exp, _ in self._analytics_cache.values() if now < exp)
+            d1_keys = len(getattr(self, "_d1_agent_maps_cache", {}) or {})
+        if snap is None:
+            return {
+                "hot_snapshot_warm": False,
+                "analytics_cache_ttl_seconds": self._analytics_cache_ttl,
+                "cached_entries": active_keys,
+                "d1_agent_maps_cached": d1_keys,
+            }
+        return {
+            "hot_snapshot_warm": now < snap["expires_at"],
+            "snapshot_start_date": snap["start_date"],
+            "snapshot_end_date": snap["end_date"],
+            "snapshot_dexter_rows": snap["dexter_count"],
+            "snapshot_cat3_rows": snap["cat3_count"],
+            "snapshot_age_seconds": round(max(0.0, now - snap["loaded_at"]), 1),
+            "analytics_cache_ttl_seconds": self._analytics_cache_ttl,
+            "cached_entries": active_keys,
+            "d1_agent_maps_cached": d1_keys,
+        }
+
+    def warm_hot_snapshot(self, days: Optional[int] = None, force: bool = False) -> Dict[str, Any]:
+        """
+        Load the latest `days` (default `HOT_SNAPSHOT_DAYS`) of summary tables
+        (`e2e_dexter_task_per_1k`, `e2e_dexter_category_3`, `dc_mapping`, `dc_hierarchy`,
+        `e2e_ingest_runs`) into RAM once, indexed by date for sub-5ms slicing with zero
+        Supabase roundtrips. Single-flight locked so concurrent callers never double-scan.
+        """
+        if not self.is_configured() or self._analytics_cache_ttl <= 0:
+            return {"warm": False, "reason": "unconfigured_or_disabled"}
+
+        win_days = max(14, int(days if days is not None else HOT_SNAPSHOT_DAYS))
+        now = time.monotonic()
+        with self._cache_lock:
+            snap = self._hot_snapshot
+            if not force and snap is not None and now < snap["expires_at"]:
+                return {"warm": True, "reused": True, **self.get_cache_status()}
+
+        with self._hot_snapshot_lock:
+            now = time.monotonic()
+            with self._cache_lock:
+                snap = self._hot_snapshot
+                if not force and snap is not None and now < snap["expires_at"]:
+                    return {"warm": True, "reused": True, **self.get_cache_status()}
+
+            t0 = time.monotonic()
+            ingested = self.list_ingested_dates(limit=60)
+            done = [r for r in ingested if str(r.get("status") or "done").lower() == "done"]
+            usable = done or ingested
+            if not usable:
+                return {"warm": False, "reason": "no_ingested_dates"}
+
+            anchor_iso = normalize_iso_date(usable[0].get("report_date"))
+            if not anchor_iso:
+                return {"warm": False, "reason": "invalid_anchor_date"}
+            end_dt = date.fromisoformat(anchor_iso)
+            start_iso = (end_dt - timedelta(days=win_days - 1)).isoformat()
+
+            dex_select = "report_date,region,city,source_dc,dexter,ofd,forward_task,ofp,reverse_task,data_status"
+            cat3_select = "report_date,region,city,source_dc,dexter,category_3,task_count"
+
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                fut_dex = executor.submit(
+                    self._paginated_get,
+                    "e2e_dexter_task_per_1k",
+                    params=self._build_query_params(
+                        start_date=start_iso,
+                        end_date=anchor_iso,
+                        select_cols=dex_select,
+                    ),
+                    order="report_date.asc,dexter.asc",
+                    limit=200000,
+                    offset=0,
+                )
+                fut_cat = executor.submit(
+                    self._paginated_get,
+                    "e2e_dexter_category_3",
+                    params=self._build_query_params(
+                        start_date=start_iso,
+                        end_date=anchor_iso,
+                        select_cols=cat3_select,
+                    ),
+                    order="report_date.asc,dexter.asc,category_3.asc",
+                    limit=250000,
+                    offset=0,
+                )
+                fut_map = executor.submit(self._load_dc_mapping_al_cl)
+                fut_hier = executor.submit(self._load_dc_hierarchy_map)
+                dex_rows = fut_dex.result()
+                cat_rows = fut_cat.result()
+                fut_map.result()
+                fut_hier.result()
+
+            dex_by_date: Dict[str, List[Dict[str, Any]]] = {}
+            for r in dex_rows:
+                d_iso = normalize_iso_date(r.get("report_date"))
+                if d_iso:
+                    dex_by_date.setdefault(d_iso, []).append(r)
+
+            cat_by_date: Dict[str, List[Dict[str, Any]]] = {}
+            for r in cat_rows:
+                d_iso = normalize_iso_date(r.get("report_date"))
+                if d_iso:
+                    cat_by_date.setdefault(d_iso, []).append(r)
+
+            loaded_at = time.monotonic()
+            snapshot = {
+                "start_date": start_iso,
+                "end_date": anchor_iso,
+                "loaded_at": loaded_at,
+                "expires_at": loaded_at + self._analytics_cache_ttl,
+                "dex_by_date": dex_by_date,
+                "cat_by_date": cat_by_date,
+                "dexter_count": len(dex_rows),
+                "cat3_count": len(cat_rows),
+            }
+            with self._cache_lock:
+                self._hot_snapshot = snapshot
+
+            elapsed = round(time.monotonic() - t0, 2)
+            log.info(
+                f"Hot snapshot warm ({start_iso}..{anchor_iso}): "
+                f"dexter={len(dex_rows)}, cat3={len(cat_rows)} in {elapsed}s"
+            )
+            # Pre-compute the two hottest default views so the very first browser load is <20ms
+            try:
+                self.get_period_ei_matrix(anchor_date=anchor_iso, include_agents=False)
+                diff_to_sun = (end_dt.weekday() + 1) % 7
+                wk_sun = (end_dt - timedelta(days=diff_to_sun)).isoformat()
+                wk_sat = (end_dt - timedelta(days=diff_to_sun) + timedelta(days=6)).isoformat()
+                self.get_escalation_summary(start_date=wk_sun, end_date=wk_sat)
+                self.get_escalation_summary(start_date=anchor_iso, end_date=anchor_iso)
+            except Exception as exc:
+                log.warning(f"Hot snapshot post-warm failed (non-fatal): {exc}")
+            return {"warm": True, "reused": False, "elapsed_seconds": elapsed, **self.get_cache_status()}
+
+    def _slice_hot_snapshot(
+        self,
+        start_date: Any,
+        end_date: Any,
+        need_cat3: bool = True,
+    ) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]:
+        """
+        Return `(dexter_rows, cat3_rows)` sliced from RAM if the requested date range
+        falls completely inside the warm hot snapshot; otherwise return `None`.
+        """
+        if self._is_cache_bypassed():
+            return None
+        s_iso = normalize_iso_date(start_date) if start_date is not None else None
+        e_iso = normalize_iso_date(end_date) if end_date is not None else None
+        if not s_iso or not e_iso:
+            return None
+        with self._cache_lock:
+            snap = self._hot_snapshot
+            if snap is None or time.monotonic() >= snap["expires_at"]:
+                return None
+            if s_iso < snap["start_date"] or e_iso > snap["end_date"]:
+                return None
+            dex_out: List[Dict[str, Any]] = []
+            for d_iso in sorted(snap["dex_by_date"].keys()):
+                if s_iso <= d_iso <= e_iso:
+                    dex_out.extend(snap["dex_by_date"][d_iso])
+            cat_out: List[Dict[str, Any]] = []
+            if need_cat3:
+                for d_iso in sorted(snap["cat_by_date"].keys()):
+                    if s_iso <= d_iso <= e_iso:
+                        cat_out.extend(snap["cat_by_date"][d_iso])
+            return dex_out, cat_out
 
     def _is_cache_bypassed(self) -> bool:
         return bool(getattr(self._cache_local, "bypass", False))
@@ -1677,7 +1856,7 @@ class SupabaseStore:
             limit=safe_limit,
             offset=0,
         )
-        return self._cache_set(cache_key, rows, ttl=min(60.0, self._analytics_cache_ttl))
+        return self._cache_set(cache_key, rows, ttl=min(1800.0, self._analytics_cache_ttl))
 
     def _paginated_get_with_total(
         self,
@@ -3544,7 +3723,24 @@ class SupabaseStore:
         dex_select = "report_date,region,city,source_dc,dexter,ofd,forward_task,ofp,reverse_task,data_status"
         cat3_select = "report_date,region,city,source_dc,dexter,category_3,task_count"
 
-        if need_cat3:
+        snap_hit = self._slice_hot_snapshot(start_date, end_date, need_cat3=need_cat3)
+        if snap_hit is not None:
+            raw_dex_snap, raw_cat_snap = snap_hit
+            dexter_rows = (
+                self._filter_rows_by_cf(raw_dex_snap, dexter_filters, tuple(dexter_filters.keys()))
+                if dexter_filters
+                else list(raw_dex_snap)
+            )
+            raw_cat3_rows = (
+                (
+                    self._filter_rows_by_cf(raw_cat_snap, cat3_filters, tuple(cat3_filters.keys()))
+                    if cat3_filters
+                    else list(raw_cat_snap)
+                )
+                if need_cat3
+                else []
+            )
+        elif need_cat3:
             with ThreadPoolExecutor(max_workers=2) as executor:
                 fut_dex = executor.submit(
                     self._paginated_get,
@@ -7123,34 +7319,42 @@ class SupabaseStore:
                 for pk, cell in pmap.items()
             }
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            fut_dex = executor.submit(
-                self._paginated_get,
-                "e2e_dexter_task_per_1k",
-                params=self._build_query_params(
-                    start_date=fetch_start,
-                    end_date=fetch_end,
-                    select_cols="report_date,region,source_dc,dexter,ofd,forward_task,ofp,reverse_task",
-                ),
-                order="report_date.asc,dexter.asc",
-                limit=100000,
-                offset=0,
-            )
-            fut_cat = executor.submit(
-                self._paginated_get,
-                "e2e_dexter_category_3",
-                params=[
-                    ("select", "report_date,region,source_dc,dexter,category_3,task_count"),
-                    ("report_date", f"gte.{fetch_start}"),
-                    ("report_date", f"lte.{fetch_end}"),
-                    ("or", "(category_3.ilike.*Incorrectly Marked Delivered*,category_3.ilike.*Picked Up Not Delivered To WH*)"),
-                ],
-                order="report_date.asc,dexter.asc",
-                limit=100000,
-                offset=0,
-            )
-            dex_rows = fut_dex.result()
-            cat_rows = fut_cat.result()
+        snap_hit = self._slice_hot_snapshot(fetch_start, fetch_end, need_cat3=True)
+        if snap_hit is not None:
+            dex_rows, all_cat_snap = snap_hit
+            cat_rows = [
+                r for r in all_cat_snap
+                if _normalize_cat3_str(r.get("category_3")).casefold() in (_IMD_CATEGORY_KEY, _PNDWH_CATEGORY_KEY)
+            ]
+        else:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                fut_dex = executor.submit(
+                    self._paginated_get,
+                    "e2e_dexter_task_per_1k",
+                    params=self._build_query_params(
+                        start_date=fetch_start,
+                        end_date=fetch_end,
+                        select_cols="report_date,region,source_dc,dexter,ofd,forward_task,ofp,reverse_task",
+                    ),
+                    order="report_date.asc,dexter.asc",
+                    limit=100000,
+                    offset=0,
+                )
+                fut_cat = executor.submit(
+                    self._paginated_get,
+                    "e2e_dexter_category_3",
+                    params=[
+                        ("select", "report_date,region,source_dc,dexter,category_3,task_count"),
+                        ("report_date", f"gte.{fetch_start}"),
+                        ("report_date", f"lte.{fetch_end}"),
+                        ("or", "(category_3.ilike.*Incorrectly Marked Delivered*,category_3.ilike.*Picked Up Not Delivered To WH*)"),
+                    ],
+                    order="report_date.asc,dexter.asc",
+                    limit=100000,
+                    offset=0,
+                )
+                dex_rows = fut_dex.result()
+                cat_rows = fut_cat.result()
 
         by_dexter_alcl, by_src_alcl = self._load_dc_mapping_al_cl()
         dexter_to_src = self._get_dc_mapping_code_maps()[2]

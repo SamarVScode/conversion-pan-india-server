@@ -1,5 +1,7 @@
+import os
 import sys
 import logging
+import threading
 from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -18,17 +20,31 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+from config.settings import PREWARM_ON_BOOT
 from core.jobs import recover_jobs_from_disk
+from core.supabase_store import get_supabase_store
 from api.routes import router as api_router
 from api.ui import router as ui_router
 
 log = logging.getLogger("conversion_report_server.app")
 
 
+def _background_prewarm() -> None:
+    try:
+        store = get_supabase_store()
+        if store.is_configured():
+            store.warm_hot_snapshot()
+    except Exception as exc:
+        log.warning(f"Background hot snapshot pre-warm skipped: {exc}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     log.info("Booting Conversion Report Stream Server: recovering job state from disk...")
     recover_jobs_from_disk()
+    if PREWARM_ON_BOOT and not os.getenv("PYTEST_CURRENT_TEST"):
+        log.info("Starting background hot-snapshot pre-warm thread...")
+        threading.Thread(target=_background_prewarm, name="hot-snapshot-prewarm", daemon=True).start()
     yield
     log.info("Shutting down Conversion Report Stream Server.")
 

@@ -1515,6 +1515,24 @@ async def get_e2e_agent_detail(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@router.get("/cache/status")
+async def cache_status_endpoint(x_api_key: Optional[str] = Depends(verify_api_key)):
+    """Diagnostic status for the in-memory hot snapshot & analytics cache."""
+    store = get_supabase_store()
+    return {"success": True, **store.get_cache_status()}
+
+
+@router.post("/cache/warm")
+async def cache_warm_endpoint(
+    days: Optional[int] = Query(None, ge=14, le=60),
+    force: bool = Query(True),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    """Force-refresh the in-memory hot snapshot from Supabase."""
+    store = _get_configured_supabase_store()
+    return await _run_supabase_async(store.warm_hot_snapshot, days=days, force=force)
+
+
 @router.post("/clear-cache")
 @router.get("/clear-cache")
 async def clear_cache_endpoint(x_api_key: Optional[str] = Depends(verify_api_key)):
