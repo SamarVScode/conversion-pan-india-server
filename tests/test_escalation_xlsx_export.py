@@ -112,8 +112,13 @@ def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
     )
     assert "Source DC" in ag_hdrs
     assert "Dexter" in ag_hdrs
-    assert "OFD" in ag_hdrs
-    assert "OFP" in ag_hdrs
+    assert "OFD" not in ag_hdrs
+    assert "OFP" not in ag_hdrs
+    assert "Fwd EI (/1k)" not in ag_hdrs
+    assert "Rev EI (/1k)" not in ag_hdrs
+    assert "IMD" in ag_hdrs
+    assert "PNDWH" in ag_hdrs
+    assert "Delayed >3BD" in ag_hdrs
     assert "Top Category 3" in ag_hdrs
     ws = wb["Summary"]
     formulas = [
@@ -161,8 +166,10 @@ def test_export_xlsx_all_views_auth_and_formulas(monkeypatch):
                 ([c.value for c in wbi["Agent_Defaulters"][r]] for r in range(1, 6) if "Agent Name" in [c.value for c in wbi["Agent_Defaulters"][r]]),
                 [],
             )
-            for req_col in ("Agent Name", "Source DC", "Dexter", "OFD", "OFP", "Total Tasks", "Top Category 3"):
+            for req_col in ("Agent Name", "Source DC", "Dexter", "Fwd Tasks", "Rev Tasks", "Total Tasks", "IMD", "PNDWH", "Delayed >3BD", "Top Category 3"):
                 assert req_col in hdrs_i, f"view={v} Agent_Defaulters missing {req_col}: {hdrs_i}"
+            assert "OFD" not in hdrs_i
+            assert "OFP" not in hdrs_i
         if v == "cat3":
             # Verify Safety/Critical tagging
             cat_ws = wbi["All_Category_3"]

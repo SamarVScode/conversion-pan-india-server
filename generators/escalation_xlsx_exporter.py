@@ -333,6 +333,7 @@ def _build_ticket_summary_sheet(
     non_delayed: Sequence[Dict[str, Any]],
     delayed: Sequence[Dict[str, Any]],
     reconciliation_rows: Optional[Sequence[Tuple[str, Any, Any, Any, Any]]] = None,
+    counts_only: bool = False,
 ) -> None:
     """Build the signature Swiss Daylight Summary sheet with live Excel formulas."""
     ws = wb.active
@@ -365,47 +366,76 @@ def _build_ticket_summary_sheet(
                 c.fill = _FILL_ALT
         r_idx += 1
 
-    r_ofd = r_idx
-    r_fwd = r_idx + 1
-    r_fei = r_idx + 2
-    r_ofp = r_idx + 3
-    r_rev = r_idx + 4
-    r_rei = r_idx + 5
-    r_tot = r_idx + 6
-    r_del = r_idx + 7
-    r_raw = r_idx + 8
+    if counts_only:
+        r_fwd = r_idx
+        r_rev = r_idx + 1
+        r_tot = r_idx + 2
+        r_del = r_idx + 3
+        r_raw = r_idx + 4
 
-    fwd_val: Any = (
-        f'=COUNTIF(Tickets!$G$2:$G${tk_last},"FORWARD")'
-        if has_tickets
-        else fwd_fallback
-    )
-    rev_val: Any = f'=COUNTIF(Tickets!$G$2:$G${tk_last},"REVERSE")' if has_tickets else rev_fallback
-    del_val: Any = f'=COUNTIF(Tickets!$G$2:$G${tk_last},"DELAYED_DELIVERY")' if has_tickets else 0
-    tot_status: Any = (
-        f'=IF(B{r_tot}+B{r_del}=COUNTA(Tickets!$B$2:$B${tk_last}),"MATCH","CHECK")'
-        if has_tickets
-        else "SUMMARY"
-    )
+        fwd_val = (
+            f'=COUNTIF(Tickets!$G$2:$G${tk_last},"FORWARD")'
+            if has_tickets
+            else fwd_fallback
+        )
+        rev_val = f'=COUNTIF(Tickets!$G$2:$G${tk_last},"REVERSE")' if has_tickets else rev_fallback
+        del_val = f'=COUNTIF(Tickets!$G$2:$G${tk_last},"DELAYED_DELIVERY")' if has_tickets else 0
+        tot_status = (
+            f'=IF(B{r_tot}+B{r_del}=COUNTA(Tickets!$B$2:$B${tk_last}),"MATCH","CHECK")'
+            if has_tickets
+            else "SUMMARY"
+        )
+        kpi_defs = [
+            (r_fwd, "Forward Tasks (excl. Delayed)", fwd_val, "FORWARD only (DELAYED_DELIVERY excluded)" if has_tickets else "Server summary", "", "#,##0", None),
+            (r_rev, "Reverse Tasks", rev_val, "REVERSE only" if has_tickets else "Server summary", "", "#,##0", None),
+            (r_tot, "Total Escalation Tasks", f"=B{r_fwd}+B{r_rev}", "Forward + Reverse (excl. DELAYED_DELIVERY)", tot_status, "#,##0", "match"),
+            (r_del, "DELAYED_DELIVERY Rows (Audit Only)", del_val, "Viewable in Tickets tab; excluded from task totals", "EXCLUDED", "#,##0", "excl"),
+            (r_raw, "Total Raw Rows (incl. Delayed)", f"=B{r_tot}+B{r_del}", "Forward + Reverse + Delayed Delivery", "", "#,##0", None),
+        ]
+        bold_rows = (r_tot, r_raw)
+    else:
+        r_ofd = r_idx
+        r_fwd = r_idx + 1
+        r_fei = r_idx + 2
+        r_ofp = r_idx + 3
+        r_rev = r_idx + 4
+        r_rei = r_idx + 5
+        r_tot = r_idx + 6
+        r_del = r_idx + 7
+        r_raw = r_idx + 8
 
-    kpi_defs = [
-        (r_ofd, "OFD (Denominator)", int(ofd), "Self OFD volume", "", "#,##0", None),
-        (r_fwd, "Forward Tasks (excl. Delayed)", fwd_val, "FORWARD only (DELAYED_DELIVERY excluded)" if has_tickets else "Server summary", "", "#,##0", None),
-        (r_fei, "Fwd EI (/1k)", f"=IF(B{r_ofd}>0,(B{r_fwd}/B{r_ofd})*1000,0)", "(Fwd / OFD) × 1000 · Limit ≤ 2.49", f'=IF(B{r_fei}>2.49,"HIGH (> 2.49)","OK (≤ 2.49)")', "0.00", "fwd"),
-        (r_ofp, "OFP (Denominator)", int(ofp), "Self OFP volume", "", "#,##0", None),
-        (r_rev, "Reverse Tasks", rev_val, "REVERSE only" if has_tickets else "Server summary", "", "#,##0", None),
-        (r_rei, "Rev EI (/1k)", f"=IF(B{r_ofp}>0,(B{r_rev}/B{r_ofp})*1000,0)", "(Rev / OFP) × 1000 · Limit ≤ 6.10", f'=IF(B{r_rei}>6.1,"HIGH (> 6.1)","OK (≤ 6.1)")', "0.00", "rev"),
-        (r_tot, "Total EI Tasks", f"=B{r_fwd}+B{r_rev}", "Forward + Reverse (excl. DELAYED_DELIVERY)", tot_status, "#,##0", "match"),
-        (r_del, "DELAYED_DELIVERY Rows (Audit Only)", del_val, "Viewable in Tickets tab; excluded from EI", "EXCLUDED", "#,##0", "excl"),
-        (r_raw, "Total Raw Rows (incl. Delayed)", f"=B{r_tot}+B{r_del}", "Forward + Reverse + Delayed Delivery", "", "#,##0", None),
-    ]
+        fwd_val = (
+            f'=COUNTIF(Tickets!$G$2:$G${tk_last},"FORWARD")'
+            if has_tickets
+            else fwd_fallback
+        )
+        rev_val = f'=COUNTIF(Tickets!$G$2:$G${tk_last},"REVERSE")' if has_tickets else rev_fallback
+        del_val = f'=COUNTIF(Tickets!$G$2:$G${tk_last},"DELAYED_DELIVERY")' if has_tickets else 0
+        tot_status = (
+            f'=IF(B{r_tot}+B{r_del}=COUNTA(Tickets!$B$2:$B${tk_last}),"MATCH","CHECK")'
+            if has_tickets
+            else "SUMMARY"
+        )
+
+        kpi_defs = [
+            (r_ofd, "OFD (Denominator)", int(ofd), "Self OFD volume", "", "#,##0", None),
+            (r_fwd, "Forward Tasks (excl. Delayed)", fwd_val, "FORWARD only (DELAYED_DELIVERY excluded)" if has_tickets else "Server summary", "", "#,##0", None),
+            (r_fei, "Fwd EI (/1k)", f"=IF(B{r_ofd}>0,(B{r_fwd}/B{r_ofd})*1000,0)", "(Fwd / OFD) × 1000 · Limit ≤ 2.49", f'=IF(B{r_fei}>2.49,"HIGH (> 2.49)","OK (≤ 2.49)")', "0.00", "fwd"),
+            (r_ofp, "OFP (Denominator)", int(ofp), "Self OFP volume", "", "#,##0", None),
+            (r_rev, "Reverse Tasks", rev_val, "REVERSE only" if has_tickets else "Server summary", "", "#,##0", None),
+            (r_rei, "Rev EI (/1k)", f"=IF(B{r_ofp}>0,(B{r_rev}/B{r_ofp})*1000,0)", "(Rev / OFP) × 1000 · Limit ≤ 6.10", f'=IF(B{r_rei}>6.1,"HIGH (> 6.1)","OK (≤ 6.1)")', "0.00", "rev"),
+            (r_tot, "Total EI Tasks", f"=B{r_fwd}+B{r_rev}", "Forward + Reverse (excl. DELAYED_DELIVERY)", tot_status, "#,##0", "match"),
+            (r_del, "DELAYED_DELIVERY Rows (Audit Only)", del_val, "Viewable in Tickets tab; excluded from EI", "EXCLUDED", "#,##0", "excl"),
+            (r_raw, "Total Raw Rows (incl. Delayed)", f"=B{r_tot}+B{r_del}", "Forward + Reverse + Delayed Delivery", "", "#,##0", None),
+        ]
+        bold_rows = (r_fei, r_rei, r_tot, r_raw)
     for ri, label, val, note, st, num_fmt, badge in kpi_defs:
         c1 = ws.cell(row=ri, column=1, value=label)
         c2 = ws.cell(row=ri, column=2, value=val)
         c3 = ws.cell(row=ri, column=3, value=note)
         c4 = ws.cell(row=ri, column=4, value=st)
         c1.font = _F_BOLD
-        c2.font = _F_BOLD if ri in (r_fei, r_rei, r_tot, r_raw) else _F_REG
+        c2.font = _F_BOLD if ri in bold_rows else _F_REG
         c2.number_format = num_fmt
         c3.font = _F_SUB
         for c in (c1, c2, c3, c4):
@@ -649,6 +679,7 @@ def _add_daily_weekly_sheets(
     daily: Sequence[Dict[str, Any]],
     weekly: Sequence[Dict[str, Any]],
     banner_sub: str,
+    counts_only: bool = False,
 ) -> None:
     """Create dedicated formula-backed `Daily_Trend` and `Weekly_Trend` (Sun–Sat) tabs."""
     def _write_one(sheet_name: str, title: str, first_col: str, rows_src: Sequence[Dict[str, Any]], key_name: str, include_days: bool) -> None:
@@ -656,6 +687,65 @@ def _add_daily_weekly_sheets(
         ws.cell(row=1, column=1, value=title).font = _F_TITLE
         ws.cell(row=2, column=1, value=banner_sub).font = _F_SUB
         hdr_row = 4
+        if counts_only:
+            hdrs = (
+                [(first_col, 22, ""), ("Days", 8, "#,##0")]
+                if include_days
+                else [(first_col, 14, "")]
+            ) + [
+                ("Fwd Tasks", 11, "#,##0"),
+                ("Rev Tasks", 11, "#,##0"),
+                ("Total Tasks", 12, "#,##0"),
+                ("IMD", 9, "#,##0"),
+                ("PNDWH", 9, "#,##0"),
+                ("Delayed >3BD", 12, "#,##0"),
+            ]
+            for ci, (lbl, w, _) in enumerate(hdrs, start=1):
+                ws.cell(row=hdr_row, column=ci, value=lbl)
+                ws.column_dimensions[get_column_letter(ci)].width = w
+            _style_header_row(ws, hdr_row, len(hdrs))
+            c_off = 1 if include_days else 0
+            L = get_column_letter
+            for idx, r in enumerate(rows_src):
+                ri = hdr_row + 1 + idx
+                is_alt = idx % 2 == 1
+                fwd = int(r.get("forward_task") or 0)
+                rev = int(r.get("reverse_task") or 0)
+                ws.cell(row=ri, column=1, value=r.get(key_name) or "")
+                if include_days:
+                    cd = ws.cell(row=ri, column=2, value=int(r.get("days_count") or 0))
+                    cd.number_format = "#,##0"
+                    cd.alignment = _ALIGN_CENTER
+                ws.cell(row=ri, column=2 + c_off, value=fwd).number_format = "#,##0"
+                ws.cell(row=ri, column=3 + c_off, value=rev).number_format = "#,##0"
+                ws.cell(row=ri, column=4 + c_off, value=f"={L(2 + c_off)}{ri}+{L(3 + c_off)}{ri}").number_format = "#,##0"
+                ws.cell(row=ri, column=5 + c_off, value=int(r.get("imd_count") or 0)).number_format = "#,##0"
+                ws.cell(row=ri, column=6 + c_off, value=int(r.get("pndwh_count") or 0)).number_format = "#,##0"
+                ws.cell(row=ri, column=7 + c_off, value=int(r.get("delayed_3bd_count") or 0)).number_format = "#,##0"
+                for ci in range(1, len(hdrs) + 1):
+                    cell = ws.cell(row=ri, column=ci)
+                    cell.border = _BORDER_ALL
+                    cell.font = _F_REG
+                    if is_alt:
+                        cell.fill = _FILL_ALT
+            if rows_src:
+                first_d = hdr_row + 1
+                last_d = hdr_row + len(rows_src)
+                tr = last_d + 1
+                ws.cell(row=tr, column=1, value="Total")
+                if include_days:
+                    ws.cell(row=tr, column=2, value=f"=SUM(B{first_d}:B{last_d})").number_format = "#,##0"
+                for ci in range(2 + c_off, len(hdrs) + 1):
+                    ws.cell(row=tr, column=ci, value=f"=SUM({L(ci)}{first_d}:{L(ci)}{last_d})").number_format = "#,##0"
+                for ci in range(1, len(hdrs) + 1):
+                    c = ws.cell(row=tr, column=ci)
+                    c.font = _F_BOLD
+                    c.fill = _FILL_SEC
+                    c.border = _BORDER_ALL
+                ws.auto_filter.ref = f"A{hdr_row}:{L(len(hdrs))}{last_d}"
+            ws.freeze_panes = f"A{hdr_row + 1}"
+            return
+
         hdrs = (
             [(first_col, 22, ""), ("Days", 8, "#,##0")]
             if include_days
@@ -878,7 +968,7 @@ def _write_agent_defaulters_sheet(
     banner_title: str,
     sheet_name: str = "Agent_Defaulters",
 ) -> None:
-    """Write ranked Agent Defaulters sheet (highest task count first) with Source DC, Dexter, OFD/OFP, EI, and Top Cat 3."""
+    """Write ranked Agent Defaulters sheet (highest task count first, counts only — no individual EI)."""
     if not agents:
         return
     ranked = sorted(
@@ -895,13 +985,12 @@ def _write_agent_defaulters_sheet(
             ("Casper FHR ID", 15, ""),
             ("Source DC", 13, ""),
             ("Dexter", 14, ""),
-            ("OFD", 10, "#,##0"),
             ("Fwd Tasks", 11, "#,##0"),
-            ("Fwd EI (/1k)", 12, "0.00"),
-            ("OFP", 10, "#,##0"),
             ("Rev Tasks", 11, "#,##0"),
-            ("Rev EI (/1k)", 12, "0.00"),
             ("Total Tasks", 12, "#,##0"),
+            ("IMD", 9, "#,##0"),
+            ("PNDWH", 9, "#,##0"),
+            ("Delayed >3BD", 12, "#,##0"),
             ("Share %", 10, "0.00%"),
             ("Top Category 3", 34, ""),
             ("Top Cat 3 Count", 13, "#,##0"),
@@ -913,13 +1002,12 @@ def _write_agent_defaulters_sheet(
                 a.get("casper_fhr_id") or "",
                 a.get("source_dc") or "",
                 a.get("dexter") or a.get("dc") or "",
-                int(a.get("ofd") or 0),
                 int(a.get("forward_task") or 0),
-                _ei_num(int(a.get("forward_task") or 0), int(a.get("ofd") or 0)),
-                int(a.get("ofp") or 0),
                 int(a.get("reverse_task") or 0),
-                _ei_num(int(a.get("reverse_task") or 0), int(a.get("ofp") or 0)),
                 int(a.get("total_task") or 0),
+                int(a.get("imd_count") or 0),
+                int(a.get("pndwh_count") or 0),
+                int(a.get("delayed_3bd_count") or 0),
                 (float(a.get("share_pct")) / 100.0) if a.get("share_pct") is not None else (int(a.get("total_task") or 0) / grand_total),
                 a.get("top_category_3") or "",
                 int(a.get("top_category_count") or 0),
@@ -927,7 +1015,6 @@ def _write_agent_defaulters_sheet(
             for idx, a in enumerate(ranked)
         ],
         banner_title=banner_title,
-        ei_cols={8: FWD_THRESHOLD, 11: REV_THRESHOLD},
     )
 
 
@@ -1086,15 +1173,16 @@ def build_escalation_xlsx(
                 ("Active Days", int(asum.get("active_days") or asum.get("dates_count") or 0)),
                 ("Date Range", f"{s_iso or 'All'} to {e_iso or 'All'}"),
             ],
-            int(asum.get("total_ofd") or 0),
-            int(asum.get("total_ofp") or 0),
+            0,
+            0,
             int(asum.get("total_forward_task") or 0),
             int(asum.get("total_reverse_task") or 0),
             ag_det.get("by_category_3") or [],
             non_delayed,
             delayed,
+            counts_only=True,
         )
-        _add_daily_weekly_sheets(wb, ag_det.get("daily_trend") or [], ag_det.get("weekly_trend") or [], f"{label} · {sub_base}")
+        _add_daily_weekly_sheets(wb, ag_det.get("daily_trend") or [], ag_det.get("weekly_trend") or [], f"{label} · {sub_base}", counts_only=True)
         _add_cat3_sheet(wb, "Category_3", ag_det.get("by_category_3") or [], f"{label} · Category 3 Breakdown")
         _write_ticket_sheet(wb, "Tickets", list(non_delayed) + list(delayed), _FILL_HDR, None)
 
@@ -1170,6 +1258,7 @@ def build_escalation_xlsx(
             cat_list,
             [],
             [],
+            counts_only=True,
         )
 
         # Period trend sheet (Daily or Weekly + Category 3 mix)

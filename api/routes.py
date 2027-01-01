@@ -1,11 +1,12 @@
+import hashlib
 import json
 import logging
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
-from fastapi import APIRouter, Depends, Query, File, Form, UploadFile, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi import APIRouter, Depends, Query, File, Form, Request, UploadFile, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -21,6 +22,8 @@ from core.jobs import (
 )
 from core.logger import get_job_log_lines
 from core.supabase_store import (
+    ActionCapExceededError,
+    MissingTableError,
     SupabaseStore,
     clear_shared_analytics_cache,
     get_supabase_store,
@@ -76,6 +79,84 @@ class L4DDashboardComputeRequest(BaseModel):
     force_refresh: bool = False
 
 
+class AgentActionCreateRequest(BaseModel):
+    casper_fhr_id: str = Field("NA", description="Agent Casper FHR ID")
+    agent_name: str = Field(..., min_length=1, description="Agent Name")
+    region: str = Field("Unassigned")
+    cl: str = Field("Unassigned")
+    al: str = Field("Unassigned")
+    source_dc: str = Field("Unassigned")
+    dc: str = Field("")
+    action_type: str = Field(..., description="One of: trained, verbal_warning, written_warning, termination")
+    remark: str = Field("")
+    week_fwd_tasks: int = Field(0, ge=0)
+    week_rev_tasks: int = Field(0, ge=0)
+    week_imd_count: int = Field(0, ge=0)
+    week_pndwh_count: int = Field(0, ge=0)
+    week_delayed_3bd_count: int = Field(0, ge=0)
+    taken_by: Optional[str] = None
+
+
+def _compute_etag(request: Request, ingest_version: str) -> str:
+    sorted_q = "&".join(f"{k}={v}" for k, v in sorted(request.query_params.multi_items()) if k != "fresh")
+    raw = f"{ingest_version}|{request.url.path}|{sorted_q}".encode("utf-8")
+    return f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+
+
+def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
+    if not if_none_match:
+        return False
+    target = etag.strip().removeprefix("W/").strip('"')
+    for part in if_none_match.split(","):
+        tok = part.strip()
+        if tok == "*":
+            return True
+        if tok.removeprefix("W/").strip('"') == target:
+            return True
+    return False
+
+
+async def _check_etag_not_modified(
+    request: Request,
+    store: SupabaseStore,
+    fresh: bool,
+) -> Optional[Response]:
+    if fresh:
+        return None
+    if_none_match = request.headers.get("if-none-match")
+    if not if_none_match:
+        return None
+    ingest_ver = await _run_supabase_async(store.get_ingest_version)
+    etag = _compute_etag(request, ingest_ver)
+    if _etag_matches(if_none_match, etag):
+        return Response(
+            status_code=304,
+            headers={"ETag": etag, "Cache-Control": "private, max-age=3600"},
+        )
+    return None
+
+
+async def _cached_json_response(
+    request: Request,
+    payload: Dict[str, Any],
+    store: SupabaseStore,
+    fresh: bool,
+) -> Response:
+    if fresh:
+        return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
+    ingest_ver = payload.get("ingest_version") or await _run_supabase_async(store.get_ingest_version)
+    etag = _compute_etag(request, str(ingest_ver))
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(
+            status_code=304,
+            headers={"ETag": etag, "Cache-Control": "private, max-age=3600"},
+        )
+    return JSONResponse(
+        content=payload,
+        headers={"ETag": etag, "Cache-Control": "private, max-age=3600"},
+    )
+
+
 def _get_configured_supabase_store() -> SupabaseStore:
     store = get_supabase_store()
     if not store.is_configured():
@@ -90,6 +171,8 @@ def _run_supabase(fn, *args, **kwargs):
     """Execute a Supabase call and map upstream RuntimeError to HTTP 502."""
     try:
         return fn(*args, **kwargs)
+    except MissingTableError:
+        raise
     except RuntimeError as exc:
         log.warning(f"Supabase upstream error: {exc}")
         raise HTTPException(status_code=502, detail=str(exc))
@@ -490,13 +573,19 @@ async def get_l4d_baseline_from_db_route(
 
 @router.get("/e2e-task/dates")
 async def get_e2e_task_dates(
+    request: Request,
     limit: int = Query(60, ge=1, le=365),
     fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
+    not_mod = await _check_etag_not_modified(request, store, fresh)
+    if not_mod is not None:
+        return not_mod
     dates = await _run_supabase_async(store._with_fresh, fresh, store.list_ingested_dates, limit=limit)
-    return {"success": True, "count": len(dates), "dates": dates}
+    return await _cached_json_response(
+        request, {"success": True, "count": len(dates), "dates": dates}, store, fresh
+    )
 
 
 @router.get("/e2e-task/dc-view")
@@ -751,12 +840,16 @@ async def update_e2e_gsheet_url(
 
 @router.get("/e2e-task/filters")
 async def get_e2e_task_filters(
+    request: Request,
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
+    not_mod = await _check_etag_not_modified(request, store, fresh)
+    if not_mod is not None:
+        return not_mod
     filters_data = await _run_supabase_async(
         store._with_fresh,
         fresh,
@@ -764,11 +857,14 @@ async def get_e2e_task_filters(
         start_date=start_date,
         end_date=end_date,
     )
-    return {"success": True, **filters_data}
+    return await _cached_json_response(
+        request, {"success": True, **filters_data}, store, fresh
+    )
 
 
 @router.get("/e2e-task/period-ei-matrix")
 async def get_e2e_period_ei_matrix(
+    request: Request,
     anchor_date: Optional[str] = Query(None),
     include_agents: bool = Query(False),
     source_dc: Optional[str] = Query(None),
@@ -777,7 +873,10 @@ async def get_e2e_period_ei_matrix(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    return await _run_supabase_async(
+    not_mod = await _check_etag_not_modified(request, store, fresh)
+    if not_mod is not None:
+        return not_mod
+    payload = await _run_supabase_async(
         store._with_fresh,
         fresh,
         store.get_period_ei_matrix,
@@ -786,10 +885,12 @@ async def get_e2e_period_ei_matrix(
         source_dc=source_dc,
         dexter=dexter,
     )
+    return await _cached_json_response(request, payload, store, fresh)
 
 
 @router.get("/e2e-task/escalation-summary")
 async def get_e2e_escalation_summary(
+    request: Request,
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     region: Optional[str] = Query(None),
@@ -805,6 +906,9 @@ async def get_e2e_escalation_summary(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
+    not_mod = await _check_etag_not_modified(request, store, fresh)
+    if not_mod is not None:
+        return not_mod
     clean_filters = _clean_route_filters(
         {
             "region": region,
@@ -818,7 +922,7 @@ async def get_e2e_escalation_summary(
             "leg": leg,
         }
     )
-    return await _run_supabase_async(
+    payload = await _run_supabase_async(
         store._with_fresh,
         fresh,
         store.get_escalation_summary,
@@ -826,6 +930,7 @@ async def get_e2e_escalation_summary(
         end_date=end_date,
         filters=clean_filters,
     )
+    return await _cached_json_response(request, payload, store, fresh)
 
 
 @router.get("/e2e-task/escalation-matrix")
@@ -944,6 +1049,7 @@ async def get_e2e_top_agents(
 
 @router.get("/e2e-task/escalation-trend")
 async def get_e2e_escalation_trend(
+    request: Request,
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     region: Optional[str] = Query(None),
@@ -960,6 +1066,9 @@ async def get_e2e_escalation_trend(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
+    not_mod = await _check_etag_not_modified(request, store, fresh)
+    if not_mod is not None:
+        return not_mod
     clean_filters = _clean_route_filters(
         {
             "region": region,
@@ -973,7 +1082,7 @@ async def get_e2e_escalation_trend(
             "leg": leg,
         }
     )
-    return await _run_supabase_async(
+    payload = await _run_supabase_async(
         store._with_fresh,
         fresh,
         store.get_escalation_trend,
@@ -982,6 +1091,7 @@ async def get_e2e_escalation_trend(
         filters=clean_filters,
         include_cat3=include_cat3,
     )
+    return await _cached_json_response(request, payload, store, fresh)
 
 
 @router.get("/e2e-task/escalation-hub-weekly")
@@ -1406,6 +1516,7 @@ async def get_e2e_agent_tasks(
 
 @router.get("/e2e-task/agent-analytics")
 async def get_e2e_agent_analytics(
+    request: Request,
     granularity: str = Query("daily"),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
@@ -1423,6 +1534,9 @@ async def get_e2e_agent_analytics(
 ):
     """Return hierarchical Pan-India -> Region -> CL -> AL -> Source DC -> Dexter -> Agent analytics."""
     store = _get_configured_supabase_store()
+    not_mod = await _check_etag_not_modified(request, store, fresh)
+    if not_mod is not None:
+        return not_mod
     clean_filters = _clean_route_filters(
         {
             "region": region,
@@ -1436,7 +1550,7 @@ async def get_e2e_agent_analytics(
         }
     )
     try:
-        return await _run_supabase_async(
+        payload = await _run_supabase_async(
             store._with_fresh,
             fresh,
             store.get_agent_analytics,
@@ -1448,10 +1562,12 @@ async def get_e2e_agent_analytics(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    return await _cached_json_response(request, payload, store, fresh)
 
 
 @router.get("/e2e-task/category-3-detail")
 async def get_e2e_category_3_detail(
+    request: Request,
     category_3: str = Query(..., min_length=1),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
@@ -1466,6 +1582,9 @@ async def get_e2e_category_3_detail(
 ):
     """Return full hierarchical breakdown (Region/CL/AL/Source DC/Dexter/Agents/Tickets) for one Category 3."""
     store = _get_configured_supabase_store()
+    not_mod = await _check_etag_not_modified(request, store, fresh)
+    if not_mod is not None:
+        return not_mod
     clean_filters = _clean_route_filters(
         {
             "region": region,
@@ -1476,7 +1595,7 @@ async def get_e2e_category_3_detail(
         }
     )
     try:
-        return await _run_supabase_async(
+        payload = await _run_supabase_async(
             store._with_fresh,
             fresh,
             store.get_category_3_detail,
@@ -1486,6 +1605,59 @@ async def get_e2e_category_3_detail(
             filters=clean_filters,
             raw_limit=raw_limit,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return await _cached_json_response(request, payload, store, fresh)
+
+
+@router.get("/e2e-task/agent-actions/summary")
+async def get_e2e_agent_actions_summary(
+    source_dc: Optional[str] = Query(None),
+    dexter: Optional[str] = Query(None),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    """Return cached disciplinary action counts & latest action per agent."""
+    store = _get_configured_supabase_store()
+    return await _run_supabase_async(
+        store.get_agent_actions_summary,
+        source_dc=source_dc,
+        dexter=dexter,
+    )
+
+
+@router.get("/e2e-task/agent-actions")
+async def get_e2e_agent_action_timeline(
+    casper_fhr_id: str = Query("NA"),
+    agent_name: str = Query(..., min_length=1),
+    dc: Optional[str] = Query(None),
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    """Return newest-first disciplinary action timeline for one agent."""
+    store = _get_configured_supabase_store()
+    try:
+        return await _run_supabase_async(
+            store.get_agent_action_timeline,
+            casper_fhr_id=casper_fhr_id,
+            agent_name=agent_name,
+            dc=dc,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/e2e-task/agent-actions")
+async def create_e2e_agent_action(
+    payload: AgentActionCreateRequest,
+    x_api_key: Optional[str] = Depends(verify_api_key),
+):
+    """Create a disciplinary action for an agent (max count caps enforced; no strict sequence lock)."""
+    store = _get_configured_supabase_store()
+    try:
+        return await _run_supabase_async(store.create_agent_action, payload.model_dump())
+    except ActionCapExceededError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except MissingTableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

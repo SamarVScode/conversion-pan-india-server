@@ -459,9 +459,11 @@ def test_get_agent_detail_profile_with_ei_cat3_and_tracking_rows(monkeypatch):
     assert prof["agent"]["agent_name"] == "Aman"
     assert prof["agent"]["al"] == "AL_N"
     assert prof["summary"]["total_tasks"] == 3
-    assert prof["summary"]["fwd_task_per_1k"] == 4.0
-    assert prof["summary"]["rev_task_per_1k"] == 10.0
+    assert prof["summary"]["fwd_task_per_1k"] is None
+    assert prof["summary"]["rev_task_per_1k"] is None
+    assert prof["summary"]["total_ofd"] == 0
+    assert prof["summary"]["total_ofp"] == 0
     assert len(prof["by_category_3"]) == 2
     assert [r["final_tracking_no"] for r in prof["raw_rows"]] == ["MYSP1", "MYSR1"]
-    assert seen_d1_params
-    assert all(k != "dc" for k, _ in (seen_d1_params[0] or []))
+    # Individual agent profile must NOT scan d1_agent_view
+    assert seen_d1_params == []

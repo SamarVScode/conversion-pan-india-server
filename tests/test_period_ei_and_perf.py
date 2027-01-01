@@ -38,7 +38,7 @@ def test_paginated_get_skips_count_exact():
     assert all("count=exact" not in (h.get("Prefer") or "") for h in seen_headers)
 
 
-def test_period_ei_matrix_and_tracked_counts_with_agents():
+def test_period_ei_matrix_3_periods_tracked_counts_and_no_agent_d1():
     store = _make_store()
     store._session.request = MagicMock()
 
@@ -46,7 +46,7 @@ def test_period_ei_matrix_and_tracked_counts_with_agents():
         {"dc_code": "GRM-UBL", "source_dc": "GUR", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
         {"dc_code": "BLR-HSR", "source_dc": "BLR", "mensa_al": "AL2", "mensa_cl": "CL2", "zone": "South"},
     ]
-    # Anchor = 2026-12-26 (Saturday). Sun-Sat this_week = 2026-12-20..2026-12-26, prev_week = 2026-12-13..2026-12-19
+    # Anchor = 2026-12-26 (Saturday). Sun-Sat this_week = 2026-12-20..2026-12-26 (NO prev_week!)
     dex_rows = [
         {"report_date": "2026-12-26", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "ofd": 1000, "forward_task": 4, "ofp": 500, "reverse_task": 5},
         {"report_date": "2026-12-25", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "ofd": 1000, "forward_task": 2, "ofp": 500, "reverse_task": 3},
@@ -55,8 +55,9 @@ def test_period_ei_matrix_and_tracked_counts_with_agents():
     cat_rows = [
         {"report_date": "2026-12-26", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Incorrectly Marked Delivered", "task_count": 3},
         {"report_date": "2026-12-26", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Picked Up Not Delivered To WH", "task_count": 2},
+        {"report_date": "2026-12-26", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Delayed more than 3 Business days", "task_count": 4},
         {"report_date": "2026-12-25", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Incorrectly Marked Delivered", "task_count": 1},
-        {"report_date": "2026-12-18", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Picked up not delivered to WH", "task_count": 4},
+        {"report_date": "2026-12-25", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Delayed More Than 3 Business Days", "task_count": 2},
     ]
     at_rows = [
         {
@@ -67,24 +68,32 @@ def test_period_ei_matrix_and_tracked_counts_with_agents():
             "dc": "GRM-UBL",
             "forward_task": 2,
             "reverse_task": 1,
-            "cat3_counts": {"Incorrectly Marked Delivered": 2, "Picked Up Not Delivered To WH": 1},
+            "cat3_counts": {
+                "Incorrectly Marked Delivered": 2,
+                "Picked Up Not Delivered To WH": 1,
+                "Delayed more than 3 Business days": 3,
+            },
         },
     ]
-    d1_rows = [
-        {"report_date": "2026-12-26", "casper_fhr_id": "101", "agent_name": "Aman", "dc": "GRM-UBL", "ofd": 200, "ofp": 100},
-    ]
+
+    d1_calls = []
+    seen_cat_params = []
 
     def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "created_at": "2026-12-27T01:00:00Z", "status": "done"}])
         if url.endswith("/dc_mapping"):
             return _make_resp(mapping)
         if url.endswith("/e2e_dexter_task_per_1k"):
             return _make_resp(dex_rows)
         if url.endswith("/e2e_dexter_category_3"):
+            seen_cat_params.append(params)
             return _make_resp(cat_rows)
         if url.endswith("/e2e_agent_tasks"):
             return _make_resp(at_rows)
         if url.endswith("/d1_agent_view"):
-            return _make_resp(d1_rows)
+            d1_calls.append(params)
+            return _make_resp([{"report_date": "2026-12-26", "casper_fhr_id": "101", "agent_name": "Aman", "dc": "GRM-UBL", "ofd": 200, "ofp": 100}])
         return _make_resp([])
 
     store._session.request = fake_request
@@ -92,36 +101,55 @@ def test_period_ei_matrix_and_tracked_counts_with_agents():
     res = store.get_period_ei_matrix(anchor_date="2026-12-26", include_agents=True)
     assert res["success"] is True
     assert res["anchor_date"] == "2026-12-26"
+    assert res["ingest_version"] == "2026-12-26:2026-12-27T01:00:00Z"
+    assert set(res["periods"].keys()) == {"today", "yesterday", "this_week"}
+    assert "prev_week" not in res["periods"]
+    # MUST NOT scan d1_agent_view when include_agents=True
+    assert d1_calls == []
+    # Fallback category_3 ilike filter must include Delayed more than 3 Business days
+    assert any("Delayed more than 3 Business days" in str(v) for _, v in (seen_cat_params[0] or []))
+
     north = res["by_region"]["North"]
+    assert "prev_week" not in north
+    assert north["today"]["total"] == 9
     assert north["today"]["fwd_ei"] == 4.0
     assert north["today"]["rev_ei"] == 10.0
     assert north["today"]["imd_count"] == 3
     assert north["today"]["pndwh_count"] == 2
+    assert north["today"]["delayed_3bd_count"] == 4
+    assert north["yesterday"]["total"] == 5
     assert north["yesterday"]["fwd_ei"] == 2.0
     assert north["yesterday"]["imd_count"] == 1
+    assert north["yesterday"]["delayed_3bd_count"] == 2
+    assert north["this_week"]["total"] == 14
     assert north["this_week"]["fwd_ei"] == 3.0  # (4+2)/(1000+1000)*1000
     assert north["this_week"]["imd_count"] == 4
     assert north["this_week"]["pndwh_count"] == 2
-    assert north["prev_week"]["fwd_ei"] == 1.0
-    assert north["prev_week"]["pndwh_count"] == 4
+    assert north["this_week"]["delayed_3bd_count"] == 6
 
     assert res["by_cl"]["CL1"]["today"]["imd_count"] == 3
     assert res["by_al"]["AL1"]["today"]["pndwh_count"] == 2
-    assert res["by_source_dc"]["GUR"]["today"]["fwd_ei"] == 4.0
+    assert res["by_source_dc"]["GUR"]["today"]["delayed_3bd_count"] == 4
     assert res["by_dexter"]["GRM-UBL"]["today"]["rev_ei"] == 10.0
 
     assert "101||Aman" not in res["by_agent"]
     ag = res["by_agent"]["101||Aman||GRM-UBL"]
-    assert ag["today"]["fwd_ei"] == 10.0  # 2/200*1000
-    assert ag["today"]["rev_ei"] == 10.0  # 1/100*1000
-    assert ag["today"]["imd_count"] == 2
-    assert ag["today"]["pndwh_count"] == 1
+    assert set(ag["today"].keys()) == {"fwd", "rev", "total", "imd_count", "pndwh_count", "delayed_3bd_count"}
+    assert ag["today"] == {
+        "fwd": 2,
+        "rev": 1,
+        "total": 3,
+        "imd_count": 2,
+        "pndwh_count": 1,
+        "delayed_3bd_count": 3,
+    }
 
-    # Scoped hub fetch filters e2e_agent_tasks & d1_agent_view by hub/casper
+    # Scoped hub fetch filters e2e_agent_tasks by hub and still never touches d1_agent_view
     seen_agent_params = []
-    seen_d1_params = []
 
     def fake_scoped(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "created_at": "2026-12-27T01:00:00Z", "status": "done"}])
         if url.endswith("/dc_mapping"):
             return _make_resp(mapping)
         if url.endswith("/e2e_dexter_task_per_1k"):
@@ -132,15 +160,107 @@ def test_period_ei_matrix_and_tracked_counts_with_agents():
             seen_agent_params.append(params)
             return _make_resp(at_rows)
         if url.endswith("/d1_agent_view"):
-            seen_d1_params.append(params)
-            return _make_resp(d1_rows)
+            d1_calls.append(params)
+            return _make_resp([])
         return _make_resp([])
 
     store._session.request = fake_scoped
     scoped = store.get_period_ei_matrix(anchor_date="2026-12-26", include_agents=True, dexter="GRM-UBL")
-    assert scoped["by_agent"]["101||Aman||GRM-UBL"]["today"]["fwd_ei"] == 10.0
+    assert scoped["by_agent"]["101||Aman||GRM-UBL"]["today"]["total"] == 3
     assert any(k == "dc" and v == "eq.GRM-UBL" for k, v in (seen_agent_params[0] or []))
-    assert any(k == "casper_fhr_id" and "101" in v for k, v in (seen_d1_params[0] or []))
+    assert d1_calls == []
+
+
+def test_d1_agent_ofd_ofp_maps_cap_800_chunked_by_100():
+    store = _make_store()
+    seen_params = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        seen_params.append(params or [])
+        return _make_resp([])
+
+    store._session.request = fake_request
+    cids = [f"C{i:04d}" for i in range(250)]
+    store._load_d1_agent_ofd_ofp_maps(
+        start_date="2026-12-20",
+        end_date="2026-12-26",
+        casper_ids=cids,
+    )
+    # 250 IDs <= 800 must use chunked in.(...) queries of size 100 (3 chunks, NOT 1 full scan!)
+    assert len(seen_params) == 3
+    for p in seen_params:
+        assert any(k == "casper_fhr_id" and v.startswith("in.(") for k, v in p)
+
+
+def test_ingest_version_memo_and_auto_invalidation():
+    store = _make_store()
+    calls = {"runs": 0}
+    state = {"ts": "2026-12-27T01:00:00Z", "date": "2026-12-26"}
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            calls["runs"] += 1
+            return _make_resp([{"report_date": state["date"], "created_at": state["ts"], "status": "done"}])
+        return _make_resp([])
+
+    store._session.request = fake_request
+    v1 = store.get_ingest_version()
+    assert v1 == "2026-12-26:2026-12-27T01:00:00Z"
+    assert calls["runs"] == 1
+
+    # Memoized hit does NOT call Supabase again
+    v1_cached = store.get_ingest_version()
+    assert v1_cached == v1
+    assert calls["runs"] == 1
+
+    # Seed analytics cache entry
+    store._cache_set(("dummy_key",), {"ok": True})
+    assert store._cache_get(("dummy_key",))[0] is True
+
+    # Simulate new ingest version when memo expires / forced check
+    state["date"] = "2026-12-27"
+    state["ts"] = "2026-12-28T01:00:00Z"
+    v2 = store.get_ingest_version(force=True)
+    assert v2 == "2026-12-27:2026-12-28T01:00:00Z"
+    assert store._cache_get(("dummy_key",))[0] is False
+
+
+def test_http_etag_304_and_fresh_bypass(monkeypatch):
+    import requests
+    from fastapi.testclient import TestClient
+    from app import create_app
+    from config.settings import REQUIRED_API_KEY
+    from core.supabase_store import reset_shared_supabase_store
+
+    reset_shared_supabase_store()
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "test-service-key")
+
+    def fake_request(self, method, url, params=None, json=None, headers=None, timeout=30, **kw):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "created_at": "2026-12-27T01:00:00Z", "status": "done"}])
+        return _make_resp([])
+
+    monkeypatch.setattr(requests.Session, "request", fake_request)
+    client = TestClient(create_app())
+    headers = {"X-API-KEY": REQUIRED_API_KEY}
+
+    try:
+        r1 = client.get("/e2e-task/dates?limit=5", headers=headers)
+        assert r1.status_code == 200
+        etag = r1.headers.get("etag")
+        assert etag
+        assert r1.headers.get("cache-control") == "private, max-age=3600"
+
+        r2 = client.get("/e2e-task/dates?limit=5", headers={**headers, "If-None-Match": etag})
+        assert r2.status_code == 304
+        assert r2.headers.get("etag") == etag
+
+        r3 = client.get("/e2e-task/dates?limit=5&fresh=1", headers={**headers, "If-None-Match": etag})
+        assert r3.status_code == 200
+        assert r3.headers.get("cache-control") == "no-store"
+    finally:
+        reset_shared_supabase_store()
 
 
 def test_escalation_summary_and_fresh_cache_bypass():
