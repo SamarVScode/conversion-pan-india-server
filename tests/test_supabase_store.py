@@ -84,6 +84,8 @@ def test_settings_and_schema_files():
     assert "CREATE INDEX IF NOT EXISTS idx_fake_activations_audit_date_cat" in sql
     assert "CREATE INDEX IF NOT EXISTS idx_l4d_agent_cache_source_dc" in sql
     assert "CREATE INDEX IF NOT EXISTS idx_l4d_agent_cache_last_active_date" in sql
+    assert "CREATE INDEX IF NOT EXISTS idx_e2e_agent_tasks_date_total_id" in sql
+    assert "CREATE INDEX IF NOT EXISTS idx_e2e_agent_tasks_date_id" in sql
     assert "CREATE OR REPLACE FUNCTION get_l4d_baseline(p_days INT DEFAULT 15)" in sql
 
 

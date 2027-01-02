@@ -470,3 +470,328 @@ def test_warm_hot_snapshot_orders_cat3_newest_first():
     store._session.request = fake_request
     store.warm_hot_snapshot(days=14, force=True)
     assert cat_orders == ["report_date.desc,dexter.asc,category_3.asc"]
+
+
+def test_agent_analytics_lean_chunked_period_ei_and_ram_cache(monkeypatch):
+    import requests
+    from fastapi.testclient import TestClient
+    from app import create_app
+    from config.settings import REQUIRED_API_KEY
+    from core.supabase_store import reset_shared_supabase_store
+
+    store = _make_store()
+    calls = {"at": 0, "dex": 0}
+    seen_at_params = []
+
+    mapping = [
+        {"dc_code": "GRM-UBL", "source_dc": "GRM", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
+    ]
+    # Anchor = 2026-12-26 (Saturday). Sun-Sat this_week = 2026-12-20..2026-12-26, yesterday = 2026-12-25.
+    at_rows = [
+        # Agent A (Ankit): 2026-12-26 (1+0=1), 2026-12-21 (4+2=6) -> range total=1, this_week=7
+        {
+            "report_date": "2026-12-26",
+            "casper_fhr_id": "101",
+            "agent_name": "Ankit",
+            "source_dc": "GRM",
+            "dc": "GRM-UBL",
+            "forward_task": 1,
+            "reverse_task": 0,
+            "total_task": 1,
+            "cat3_counts": json.dumps({
+                "Incorrectly Marked Delivered": 1,
+                "Delayed more than 3 Business days": 2,
+            }),
+        },
+        {
+            "report_date": "2026-12-21",
+            "casper_fhr_id": "101",
+            "agent_name": "Ankit",
+            "source_dc": "GRM",
+            "dc": "GRM-UBL",
+            "forward_task": 4,
+            "reverse_task": 2,
+            "total_task": 6,
+            "cat3_counts": {
+                "Picked Up Not Delivered To WH": 1,
+                "Delayed more than 3 Business days": 3,
+            },
+        },
+        # Agent B (Bina): 2026-12-26 (3+2=5), 2026-12-25 (2+2=4) -> range total=5, this_week=9
+        {
+            "report_date": "2026-12-26",
+            "casper_fhr_id": "102",
+            "agent_name": "Bina",
+            "source_dc": "GRM",
+            "dc": "GRM-UBL",
+            "forward_task": 3,
+            "reverse_task": 2,
+            "total_task": 5,
+            "cat3_counts": {
+                "Incorrectly Marked Delivered": 2,
+                "Picked Up Not Delivered To WH": 1,
+            },
+        },
+        {
+            "report_date": "2026-12-25",
+            "casper_fhr_id": "102",
+            "agent_name": "Bina",
+            "source_dc": "GRM",
+            "dc": "GRM-UBL",
+            "forward_task": 2,
+            "reverse_task": 2,
+            "total_task": 4,
+            "cat3_counts": {
+                "Incorrectly Marked Delivered": 1,
+            },
+        },
+        # Agent C (Charu): 2026-12-26 (2+1=3) -> range total=3, this_week=3
+        {
+            "report_date": "2026-12-26",
+            "casper_fhr_id": "103",
+            "agent_name": "Charu",
+            "source_dc": "GRM",
+            "dc": "GRM-UBL",
+            "forward_task": 2,
+            "reverse_task": 1,
+            "total_task": 3,
+            "cat3_counts": {
+                "Delayed more than 3 Business days": 1,
+            },
+        },
+        # Agent D (Dev): ONLY on 2026-12-25 (not in requested range 2026-12-26..2026-12-26)
+        {
+            "report_date": "2026-12-25",
+            "casper_fhr_id": "104",
+            "agent_name": "Dev",
+            "source_dc": "GRM",
+            "dc": "GRM-UBL",
+            "forward_task": 10,
+            "reverse_task": 0,
+            "total_task": 10,
+            "cat3_counts": {"Incorrectly Marked Delivered": 10},
+        },
+    ]
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "created_at": "2026-12-27T01:00:00Z", "status": "done"}])
+        if url.endswith("/dc_mapping"):
+            return _make_resp(mapping)
+        if url.endswith("/dc_hierarchy"):
+            return _make_resp([{"source_dc": "GRM", "region": "North", "city": "Gurgaon", "al": "AL1", "cl": "CL1"}])
+        if url.endswith("/e2e_agent_tasks"):
+            calls["at"] += 1
+            seen_at_params.append(params or [])
+            return _make_resp(at_rows)
+        if url.endswith("/e2e_dexter_task_per_1k"):
+            calls["dex"] += 1
+            return _make_resp([])
+        return _make_resp([])
+
+    store._session.request = fake_request
+
+    # Page 2 (offset=1, limit=1) sorted by this_week_total desc -> Bina(9), [Ankit(7)], Charu(3)
+    res1 = store.get_agent_analytics(
+        start_date="2026-12-26",
+        end_date="2026-12-26",
+        lean=True,
+        include_period_ei=True,
+        anchor_date="2026-12-26",
+        offset=1,
+        limit=1,
+        sort_by="this_week_total",
+        sort_dir="desc",
+    )
+    assert res1["success"] is True
+    assert res1["total_count"] == 3
+    assert res1["offset"] == 1
+    assert res1["limit"] == 1
+    assert res1["has_more"] is True
+    assert res1["anchor_date"] == "2026-12-26"
+    assert res1["period_meta"] == {
+        "today": {"start": "2026-12-26", "end": "2026-12-26"},
+        "yesterday": {"start": "2026-12-25", "end": "2026-12-25"},
+        "this_week": {"start": "2026-12-20", "end": "2026-12-26"},
+    }
+    # Lean response omits heavy hierarchy collections and does not scan e2e_dexter_task_per_1k
+    assert res1["by_region"] == []
+    assert res1["by_cl"] == []
+    assert res1["by_al"] == []
+    assert res1["by_source_dc"] == []
+    assert res1["by_dexter"] == []
+    assert res1["by_category_3"] == []
+    assert res1["periods"] == []
+    assert res1["pan_india"] is None
+    assert calls["dex"] == 0
+    assert calls["at"] == 1
+    # Single scan fetched widened window 2026-12-20..2026-12-26
+    assert ("report_date", "gte.2026-12-20") in seen_at_params[0]
+    assert ("report_date", "lte.2026-12-26") in seen_at_params[0]
+
+    assert res1["summary"]["total_agents"] == 3
+    assert res1["summary"]["total_tasks"] == 9
+    assert res1["summary"]["imd_count"] == 3
+    assert res1["summary"]["pndwh_count"] == 1
+    assert res1["summary"]["delayed_3bd_count"] == 3
+
+    assert len(res1["agents"]) == 1
+    ag = res1["agents"][0]
+    assert ag["agent_name"] == "Ankit"
+    assert ag["total_task"] == 1
+    assert ag["imd_count"] == 1
+    assert ag["delayed_3bd_count"] == 2
+    for omitted in ("cat3_counts", "periods", "ofd", "ofp", "fwd_task_per_1k", "rev_task_per_1k"):
+        assert omitted not in ag
+    assert ag["period_ei"] == {
+        "today": {"fwd": 1, "rev": 0, "total": 1, "imd_count": 1, "pndwh_count": 0, "delayed_3bd_count": 2},
+        "yesterday": {"fwd": 0, "rev": 0, "total": 0, "imd_count": 0, "pndwh_count": 0, "delayed_3bd_count": 0},
+        "this_week": {"fwd": 5, "rev": 2, "total": 7, "imd_count": 1, "pndwh_count": 1, "delayed_3bd_count": 5},
+    }
+
+    # Re-sort and slice page from RAM cache -> MUST NOT hit Supabase again!
+    res2 = store.get_agent_analytics(
+        start_date="2026-12-26",
+        end_date="2026-12-26",
+        lean=True,
+        include_period_ei=True,
+        anchor_date="2026-12-26",
+        offset=0,
+        limit=2,
+        sort_by="delayed_3bd_count",
+        sort_dir="desc",
+    )
+    assert calls["at"] == 1
+    assert [a["agent_name"] for a in res2["agents"]] == ["Ankit", "Charu"]
+    assert res2["has_more"] is True
+
+    # Verify sort_by=agent_name asc & last page has_more=False
+    res3 = store.get_agent_analytics(
+        start_date="2026-12-26",
+        end_date="2026-12-26",
+        lean=True,
+        include_period_ei=True,
+        anchor_date="2026-12-26",
+        offset=2,
+        limit=2,
+        sort_by="agent_name",
+        sort_dir="asc",
+    )
+    assert calls["at"] == 1
+    assert [a["agent_name"] for a in res3["agents"]] == ["Charu"]
+    assert res3["has_more"] is False
+
+    # Verify FastAPI route wires all new query params cleanly
+    reset_shared_supabase_store()
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "test-service-key")
+    monkeypatch.setattr(
+        requests.Session,
+        "request",
+        lambda self, method, url, params=None, json=None, headers=None, timeout=30, **kw: fake_request(
+            method, url, params=params, json=json, headers=headers, timeout=timeout
+        ),
+    )
+    client = TestClient(create_app())
+    try:
+        resp = client.get(
+            "/e2e-task/agent-analytics?start_date=2026-12-26&end_date=2026-12-26&lean=true&include_period_ei=true&anchor_date=2026-12-26&offset=0&limit=1&sort_by=this_week_total&sort_dir=desc",
+            headers={"X-API-KEY": REQUIRED_API_KEY},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total_count"] == 3
+        assert body["offset"] == 0
+        assert body["limit"] == 1
+        assert body["has_more"] is True
+        assert body["agents"][0]["agent_name"] == "Bina"
+        assert body["agents"][0]["period_ei"]["this_week"]["total"] == 9
+    finally:
+        reset_shared_supabase_store()
+
+
+def test_build_top_agents_attaches_period_ei_and_fresh_preserves_code_maps():
+    store = _make_store()
+    mapping = [
+        {"dc_code": "DEL-HUB1", "source_dc": "GRM", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
+        {"dc_code": "GRM-UBL", "source_dc": "GRM", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
+    ]
+    at_rows = [
+        {
+            "report_date": "2026-12-26",
+            "casper_fhr_id": "501",
+            "agent_name": "Ravi",
+            "source_dc": "DEL",  # raw source_dc -> canonical GRM via DEL-HUB1
+            "dc": "DEL-HUB1",
+            "forward_task": 2,
+            "reverse_task": 1,
+            "total_task": 3,
+            "cat3_counts": json.dumps({
+                "Incorrectly Marked Delivered": 2,
+                "Delayed more than 3 Business days": 1,
+            }),
+        },
+        {
+            "report_date": "2026-12-25",
+            "casper_fhr_id": "501",
+            "agent_name": "Ravi",
+            "source_dc": "DEL",
+            "dc": "DEL-HUB1",
+            "forward_task": 1,
+            "reverse_task": 2,
+            "total_task": 3,
+            "cat3_counts": {
+                "Picked Up Not Delivered To WH": 2,
+            },
+        },
+    ]
+    seen_agent_params = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "created_at": "2026-12-27T01:00:00Z", "status": "done"}])
+        if url.endswith("/dc_mapping"):
+            return _make_resp(mapping)
+        if url.endswith("/dc_hierarchy"):
+            return _make_resp([{"source_dc": "GRM", "region": "North", "city": "Gurgaon", "al": "AL1", "cl": "CL1"}])
+        if url.endswith("/e2e_agent_tasks"):
+            seen_agent_params.append(params or [])
+            return _make_resp(at_rows)
+        return _make_resp([])
+
+    store._session.request = fake_request
+
+    top = store._build_top_agents(
+        start_date="2026-12-26",
+        end_date="2026-12-26",
+        dexter="DEL-HUB1",
+        anchor_date="2026-12-26",
+    )
+    assert len(top) == 1
+    assert top[0]["agent_name"] == "Ravi"
+    assert top[0]["total_task"] == 3
+    assert top[0]["imd_count"] == 2
+    assert top[0]["delayed_3bd_count"] == 1
+    assert top[0]["period_ei"] == {
+        "today": {"fwd": 2, "rev": 1, "total": 3, "imd_count": 2, "pndwh_count": 0, "delayed_3bd_count": 1},
+        "yesterday": {"fwd": 1, "rev": 2, "total": 3, "imd_count": 0, "pndwh_count": 2, "delayed_3bd_count": 0},
+        "this_week": {"fwd": 3, "rev": 3, "total": 6, "imd_count": 2, "pndwh_count": 2, "delayed_3bd_count": 1},
+    }
+
+    # fresh=1 MUST preserve _get_dc_mapping_code_maps() canonical remapping (DEL -> GRM)
+    # and parse JSON-string cat3_counts cleanly in get_agent_analytics.
+    fresh_aa = store._with_fresh(
+        True,
+        store.get_agent_analytics,
+        start_date="2026-12-26",
+        end_date="2026-12-26",
+        filters={"source_dc": "GRM"},
+    )
+    aa_params = dict(seen_agent_params[-1])
+    assert aa_params.get("dc") == "in.(DEL-HUB1,GRM-UBL)"
+    assert "source_dc" not in aa_params
+    assert fresh_aa["summary"]["total_agents"] == 1
+    assert fresh_aa["summary"]["imd_count"] == 2
+    assert fresh_aa["summary"]["delayed_3bd_count"] == 1
+    assert fresh_aa["agents"][0]["cat3_counts"]["Incorrectly Marked Delivered"] == 2
+    assert store._get_dc_mapping_code_maps()[2].get("del-hub1") == "GRM"

@@ -976,6 +976,7 @@ async def get_e2e_escalation_hub_detail(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     raw_limit: int = Query(500, ge=0, le=2000),
+    anchor_date: Optional[str] = Query(None),
     fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
@@ -989,6 +990,7 @@ async def get_e2e_escalation_hub_detail(
             start_date=start_date,
             end_date=end_date,
             raw_limit=raw_limit,
+            anchor_date=anchor_date,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1000,6 +1002,7 @@ async def get_e2e_source_dc_detail(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     raw_limit: int = Query(500, ge=0, le=2000),
+    anchor_date: Optional[str] = Query(None),
     fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
@@ -1013,6 +1016,7 @@ async def get_e2e_source_dc_detail(
             start_date=start_date,
             end_date=end_date,
             raw_limit=raw_limit,
+            anchor_date=anchor_date,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1025,6 +1029,7 @@ async def get_e2e_top_agents(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=500),
+    anchor_date: Optional[str] = Query(None),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
@@ -1036,6 +1041,7 @@ async def get_e2e_top_agents(
             dexter=dexter,
             source_dc=source_dc,
             limit=limit,
+            anchor_date=anchor_date,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1524,6 +1530,12 @@ async def get_e2e_agent_analytics(
     leg: Optional[str] = Query(None),
     q: Optional[str] = Query(None),
     limit: int = Query(15000, ge=1, le=50000),
+    offset: int = Query(0, ge=0),
+    sort_by: str = Query("total_task"),
+    sort_dir: str = Query("desc"),
+    include_period_ei: bool = Query(False),
+    anchor_date: Optional[str] = Query(None),
+    lean: bool = Query(False),
     fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
@@ -1554,6 +1566,12 @@ async def get_e2e_agent_analytics(
             granularity=granularity,
             filters=clean_filters,
             limit=limit,
+            offset=offset,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
+            include_period_ei=include_period_ei,
+            anchor_date=anchor_date,
+            lean=lean,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

@@ -305,6 +305,12 @@ CREATE INDEX IF NOT EXISTS idx_d1_agent_view_date_agent
 CREATE INDEX IF NOT EXISTS idx_e2e_agent_tasks_date_total
     ON e2e_agent_tasks (report_date, total_task DESC);
 
+CREATE INDEX IF NOT EXISTS idx_e2e_agent_tasks_date_total_id
+    ON e2e_agent_tasks (report_date ASC, total_task DESC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_e2e_agent_tasks_date_id
+    ON e2e_agent_tasks (report_date ASC, id ASC);
+
 -- =============================================================================
 -- Row Level Security (service_role key bypasses RLS automatically)
 -- =============================================================================
