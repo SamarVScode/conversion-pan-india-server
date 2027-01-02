@@ -277,38 +277,17 @@ CREATE INDEX IF NOT EXISTS idx_l4d_agent_cache_last_active_date
 
 CREATE TABLE IF NOT EXISTS agent_actions (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    casper_fhr_id TEXT NOT NULL DEFAULT 'NA',
-    agent_name TEXT NOT NULL,
-    region TEXT NOT NULL DEFAULT 'Unassigned',
-    cl TEXT NOT NULL DEFAULT 'Unassigned',
-    al TEXT NOT NULL DEFAULT 'Unassigned',
-    source_dc TEXT NOT NULL DEFAULT 'Unassigned',
-    dc TEXT NOT NULL DEFAULT '',
-    action_type TEXT NOT NULL CHECK (action_type IN ('trained', 'verbal_warning', 'written_warning', 'termination')),
-    action_step INT NOT NULL DEFAULT 1,
-    remark TEXT NOT NULL DEFAULT '',
+    casper_fhr_id TEXT NOT NULL,
+    fallback_name TEXT,
+    action_type SMALLINT NOT NULL CHECK (action_type IN (1, 2, 3, 4)),
+    action_step SMALLINT NOT NULL DEFAULT 1,
+    week_key DATE NOT NULL,
     action_date DATE NOT NULL,
-    week_key TEXT NOT NULL,
-    week_label TEXT NOT NULL,
-    week_fwd_tasks INT NOT NULL DEFAULT 0,
-    week_rev_tasks INT NOT NULL DEFAULT 0,
-    week_imd_count INT NOT NULL DEFAULT 0,
-    week_pndwh_count INT NOT NULL DEFAULT 0,
-    week_delayed_3bd_count INT NOT NULL DEFAULT 0,
-    week_fwd_ei NUMERIC(10, 2),
-    week_rev_ei NUMERIC(10, 2),
-    taken_by TEXT,
+    remark TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-
-CREATE INDEX IF NOT EXISTS idx_agent_actions_casper_name
-    ON agent_actions (casper_fhr_id, agent_name);
-
-CREATE INDEX IF NOT EXISTS idx_agent_actions_dc
-    ON agent_actions (source_dc, dc);
-
-CREATE INDEX IF NOT EXISTS idx_agent_actions_created
-    ON agent_actions (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_actions_casper ON agent_actions (casper_fhr_id);
+CREATE INDEX IF NOT EXISTS idx_agent_actions_created ON agent_actions (created_at DESC);
 
 -- Composite performance indexes
 CREATE INDEX IF NOT EXISTS idx_e2e_raw_data_date_dexter

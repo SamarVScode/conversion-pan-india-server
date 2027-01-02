@@ -6,6 +6,7 @@ persist and query conversion / E2E task reports in Supabase PostgreSQL.
 """
 
 import gc
+import json
 import logging
 import math
 import os
@@ -143,6 +144,20 @@ _REVERSE_CATEGORY_KEYS: Set[str] = {
 _IMD_CATEGORY_KEY = "incorrectly marked delivered"
 _PNDWH_CATEGORY_KEY = "picked up not delivered to wh"
 _DELAYED_3BD_CATEGORY_KEY = "delayed more than 3 business days"
+
+ACTION_TYPE_TO_CODE: Dict[str, int] = {
+    "trained": 1,
+    "verbal_warning": 2,
+    "written_warning": 3,
+    "termination": 4,
+}
+
+ACTION_CODE_TO_TYPE: Dict[int, str] = {
+    1: "trained",
+    2: "verbal_warning",
+    3: "written_warning",
+    4: "termination",
+}
 
 ACTION_CAPS: Dict[str, int] = {
     "trained": 1,
@@ -734,7 +749,7 @@ class SupabaseStore:
                         end_date=anchor_iso,
                         select_cols=cat3_select,
                     ),
-                    order="report_date.asc,dexter.asc,category_3.asc",
+                    order="report_date.desc,dexter.asc,category_3.asc",
                     limit=250000,
                     offset=0,
                 )
@@ -744,6 +759,21 @@ class SupabaseStore:
                 cat_rows = fut_cat.result()
                 fut_map.result()
                 fut_hier.result()
+
+            if len(cat_rows) >= 250000:
+                log.warning(
+                    "Hot snapshot e2e_dexter_category_3 hit limit=250000 (%s..%s); "
+                    "older dates may be truncated (newest dates preserved).",
+                    start_iso,
+                    anchor_iso,
+                )
+            if len(dex_rows) >= 200000:
+                log.warning(
+                    "Hot snapshot e2e_dexter_task_per_1k hit limit=200000 (%s..%s); "
+                    "some rows may be truncated.",
+                    start_iso,
+                    anchor_iso,
+                )
 
             dex_by_date: Dict[str, List[Dict[str, Any]]] = {}
             for r in dex_rows:
@@ -1907,9 +1937,11 @@ class SupabaseStore:
     def prune_expired_data(self, reference_date_iso: Any = None) -> Dict[str, Any]:
         """
         Delete records older than configured retention windows:
-        - e2e_raw_data: RAW_RETENTION_DAYS (default 10d)
+        - e2e_raw_data: strictly before the current Sun–Sat week's Sunday
+          (report_date < current_week_sunday)
         - d1_agent_view: AGENT_RETENTION_DAYS (default 30d)
         - summary tables + e2e_agent_tasks + e2e_ingest_runs: SUMMARY_RETENTION_DAYS (default 60d)
+        - agent_actions: NEVER pruned (permanent audit log)
         """
         self._require_configured()
         if reference_date_iso is not None:
@@ -1918,9 +1950,10 @@ class SupabaseStore:
                 raise ValueError(f"Invalid reference_date_iso: {reference_date_iso!r}")
             ref_date = date.fromisoformat(ref_iso)
         else:
-            ref_date = date.today()
+            ref_date = datetime.now(_IST_TZ).date()
 
-        raw_cutoff = (ref_date - timedelta(days=RAW_RETENTION_DAYS)).isoformat()
+        _, _, _, current_week_sunday, _ = self._sun_sat_week_info(ref_date)
+        raw_cutoff = current_week_sunday.isoformat()
         agent_cutoff = (ref_date - timedelta(days=AGENT_RETENTION_DAYS)).isoformat()
         summary_cutoff = (ref_date - timedelta(days=SUMMARY_RETENTION_DAYS)).isoformat()
 
@@ -3595,6 +3628,7 @@ class SupabaseStore:
                     "cat3_tasks": 0,
                     "imd_count": 0,
                     "pndwh_count": 0,
+                    "delayed_3bd_count": 0,
                 },
             )
 
@@ -3621,6 +3655,8 @@ class SupabaseStore:
                 day_b["imd_count"] += cnt
             elif cf == _PNDWH_CATEGORY_KEY:
                 day_b["pndwh_count"] += cnt
+            elif cf == _DELAYED_3BD_CATEGORY_KEY:
+                day_b["delayed_3bd_count"] += cnt
 
         daily_trend = []
         for d_iso in sorted(daily_buckets.keys()):
@@ -6489,10 +6525,17 @@ class SupabaseStore:
             return cached
 
         db_filters: Dict[str, Any] = {}
-        if "source_dc" in clean_filters:
-            db_filters["source_dc"] = clean_filters["source_dc"]
         if "dexter" in clean_filters:
             db_filters["dc"] = clean_filters["dexter"]
+        elif "source_dc" in clean_filters:
+            src_vals = self._parse_filter_values(clean_filters["source_dc"]) or set()
+            mapped_dexs: Set[str] = set()
+            for sv in src_vals:
+                mapped_dexs.update(self._get_canonical_dexters_for_source_dc(sv))
+            if mapped_dexs:
+                db_filters["dc"] = self._postgrest_in_expr(sorted(mapped_dexs))
+            else:
+                db_filters["source_dc"] = clean_filters["source_dc"]
         if "casper_fhr_id" in clean_filters:
             db_filters["casper_fhr_id"] = clean_filters["casper_fhr_id"]
 
@@ -7586,7 +7629,11 @@ class SupabaseStore:
             if dex_filter:
                 ag_db_filters["dc"] = f"eq.{dex_filter}"
             elif src_filter:
-                ag_db_filters["source_dc"] = f"eq.{src_filter}"
+                canonical_dexters = self._get_canonical_dexters_for_source_dc(src_filter)
+                if canonical_dexters:
+                    ag_db_filters["dc"] = self._postgrest_in_expr(canonical_dexters)
+                else:
+                    ag_db_filters["source_dc"] = f"eq.{src_filter}"
 
             at_rows = self._paginated_get(
                 "e2e_agent_tasks",
@@ -7619,6 +7666,11 @@ class SupabaseStore:
                 pnd_v = 0
                 d3b_v = 0
                 cc = r.get("cat3_counts")
+                if isinstance(cc, str):
+                    try:
+                        cc = json.loads(cc)
+                    except ValueError:
+                        cc = None
                 if isinstance(cc, dict):
                     for ck, cv in cc.items():
                         cf = _normalize_cat3_str(ck).casefold()
@@ -7660,15 +7712,69 @@ class SupabaseStore:
         )
 
     # ------------------------------------------------------------------
-    # Agent Disciplinary Actions CRUD
+    # Agent Disciplinary Actions CRUD (ultra-slim schema; permanent retention)
     # ------------------------------------------------------------------
 
+    _AGENT_ACTIONS_SELECT = (
+        "id,casper_fhr_id,fallback_name,action_type,action_step,"
+        "week_key,action_date,remark,created_at"
+    )
+
     @staticmethod
-    def _agent_action_key(casper_fhr_id: Any, agent_name: Any, dc: Any = "") -> str:
-        casper = _to_clean_str(casper_fhr_id) or "NA"
-        agent = _to_clean_str(agent_name) or ""
-        dc_val = _to_clean_str(dc) or ""
-        return f"{casper}||{agent}||{dc_val}"
+    def _agent_action_key(casper_fhr_id: Any, fallback_name: Any = "") -> str:
+        casper = (_to_clean_str(casper_fhr_id) or "").strip()
+        if not casper or casper.upper() == "NA":
+            name = (_to_clean_str(fallback_name) or "").strip().upper()
+            return f"NA||{name}"
+        return casper
+
+    @staticmethod
+    def _decode_action_type(value: Any) -> str:
+        if isinstance(value, bool):
+            return ""
+        if isinstance(value, int):
+            return ACTION_CODE_TO_TYPE.get(value, "")
+        text = (_to_clean_str(value) or "").strip().lower()
+        if text in ACTION_TYPE_TO_CODE:
+            return text
+        if text.isdigit():
+            return ACTION_CODE_TO_TYPE.get(int(text), "")
+        return ""
+
+    @staticmethod
+    def _week_label_from_week_key(week_key: Any) -> str:
+        iso = normalize_iso_date(week_key)
+        if not iso:
+            return ""
+        try:
+            sunday = date.fromisoformat(iso)
+        except ValueError:
+            return ""
+        saturday = sunday + timedelta(days=6)
+        return f"{sunday.strftime('%d %b')} \u2013 {saturday.strftime('%d %b')}"
+
+    @classmethod
+    def _serialize_agent_action_row(cls, row: Dict[str, Any]) -> Dict[str, Any]:
+        casper = (_to_clean_str(row.get("casper_fhr_id")) or "NA").strip()
+        if casper.upper() == "NA":
+            casper = "NA"
+        fallback_name = _to_clean_str(row.get("fallback_name")) or ""
+        action_type_str = cls._decode_action_type(row.get("action_type"))
+        week_key_iso = normalize_iso_date(row.get("week_key")) or (_to_clean_str(row.get("week_key")) or "")
+        action_date_iso = normalize_iso_date(row.get("action_date")) or (_to_clean_str(row.get("action_date")) or "")
+        serialized: Dict[str, Any] = {
+            "id": row.get("id"),
+            "casper_fhr_id": casper,
+            "agent_name": fallback_name,
+            "action_type": action_type_str,
+            "action_step": int(_to_clean_int(row.get("action_step")) or 1),
+            "week_key": week_key_iso,
+            "week_label": cls._week_label_from_week_key(week_key_iso),
+            "action_date": action_date_iso,
+            "remark": row.get("remark") if isinstance(row.get("remark"), str) else (_to_clean_str(row.get("remark")) or ""),
+            "created_at": row.get("created_at"),
+        }
+        return serialized
 
     @staticmethod
     def _empty_action_counts_by_type() -> Dict[str, int]:
@@ -7676,25 +7782,27 @@ class SupabaseStore:
 
     @classmethod
     def _ist_date_and_week(cls, now_dt: Optional[datetime] = None) -> Tuple[str, str, str]:
-        """Return IST `(action_date_iso, week_key, week_label)` for the Sun–Sat week containing today."""
+        """Return IST `(action_date_iso, week_sunday_iso, week_label)` for the Sun–Sat week containing today."""
         dt = now_dt.astimezone(_IST_TZ) if now_dt is not None else datetime.now(_IST_TZ)
         d_obj = dt.date()
-        week_key, _, _, sunday, saturday = cls._sun_sat_week_info(d_obj)
+        _, _, _, sunday, saturday = cls._sun_sat_week_info(d_obj)
         week_label = f"{sunday.strftime('%d %b')} \u2013 {saturday.strftime('%d %b')}"
-        return d_obj.isoformat(), week_key, week_label
+        return d_obj.isoformat(), sunday.isoformat(), week_label
 
     @classmethod
     def _summarize_action_rows(cls, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         counts_by_type = cls._empty_action_counts_by_type()
         for r in rows:
-            at = (_to_clean_str(r.get("action_type")) or "").lower()
+            at = cls._decode_action_type(r.get("action_type"))
             if at in counts_by_type:
                 counts_by_type[at] += 1
         latest = rows[0] if rows else None
+        previous = rows[1] if len(rows) > 1 else None
         return {
             "count": len(rows),
             "counts_by_type": counts_by_type,
             "latest": latest,
+            "previous": previous,
         }
 
     def get_agent_actions_summary(
@@ -7704,16 +7812,16 @@ class SupabaseStore:
     ) -> Dict[str, Any]:
         """
         Return a lightweight cached map of disciplinary actions keyed by
-        `"{casper_fhr_id}||{agent_name}||{dc}"`.
-        Gracefully returns `{"success": True, "by_agent": {}}` if the `agent_actions`
-        table has not been created yet.
+        `_agent_action_key(casper_fhr_id, fallback_name)` (`casper` for normal IDs,
+        `"NA||UPPER_NAME"` when Casper ID is empty/NA) so actions persist across DC moves.
+        Gracefully returns `{"success": True, "by_agent": {}, "table_missing": True}` if
+        the `agent_actions` table has not been created yet.
         """
+        del source_dc, dexter  # ultra-slim table has no DC columns; keep args for API compat
         if not self.is_configured():
             return {"success": True, "by_agent": {}}
 
-        src_filter = _to_clean_str(source_dc) or ""
-        dex_filter = _to_clean_str(dexter) or ""
-        cache_key = (src_filter, dex_filter)
+        cache_key = ("", "")
         if not self._is_cache_bypassed() and self._analytics_cache_ttl > 0:
             now = time.monotonic()
             with self._cache_lock:
@@ -7721,18 +7829,11 @@ class SupabaseStore:
                 if entry is not None and now < entry[0]:
                     return entry[1]
 
-        filters: Dict[str, Any] = {}
-        if dex_filter:
-            filters["dc"] = f"eq.{dex_filter}"
-        elif src_filter:
-            filters["source_dc"] = f"eq.{src_filter}"
-
         try:
             rows = self._paginated_get(
                 "agent_actions",
                 params=self._build_query_params(
-                    filters=filters or None,
-                    select_cols="id,casper_fhr_id,agent_name,source_dc,dc,action_type,action_step,action_date,week_key,week_label,remark,taken_by,created_at",
+                    select_cols=self._AGENT_ACTIONS_SELECT,
                 ),
                 order="created_at.desc,id.desc",
                 limit=50000,
@@ -7748,8 +7849,8 @@ class SupabaseStore:
 
         grouped: Dict[str, List[Dict[str, Any]]] = {}
         for r in rows:
-            k = self._agent_action_key(r.get("casper_fhr_id"), r.get("agent_name"), r.get("dc"))
-            grouped.setdefault(k, []).append(r)
+            k = self._agent_action_key(r.get("casper_fhr_id"), r.get("fallback_name") or "")
+            grouped.setdefault(k, []).append(self._serialize_agent_action_row(r))
 
         by_agent = {k: self._summarize_action_rows(v) for k, v in grouped.items()}
         result = {"success": True, "by_agent": by_agent}
@@ -7761,18 +7862,118 @@ class SupabaseStore:
                 )
         return result
 
+    def _fetch_weekly_task_counts_for_actions(
+        self,
+        casper: str,
+        agent_name: str,
+        week_keys: Sequence[str],
+    ) -> Dict[str, Dict[str, int]]:
+        """
+        Dynamically aggregate weekly `e2e_agent_tasks` counts for the min..max
+        Sun–Sat `week_key` span present in `week_keys`.
+        Safely returns `{}` if `e2e_agent_tasks` is unavailable or pruned (>60d).
+        """
+        valid_sundays: List[date] = []
+        for wk in week_keys:
+            iso = normalize_iso_date(wk)
+            if not iso:
+                continue
+            try:
+                valid_sundays.append(date.fromisoformat(iso))
+            except ValueError:
+                continue
+        if not valid_sundays:
+            return {}
+
+        span_start = min(valid_sundays).isoformat()
+        span_end = (max(valid_sundays) + timedelta(days=6)).isoformat()
+
+        task_filters: Dict[str, Any] = {}
+        if casper and casper.upper() != "NA":
+            task_filters["casper_fhr_id"] = f"eq.{casper}"
+        elif agent_name:
+            task_filters["agent_name"] = f"eq.{agent_name}"
+        else:
+            return {}
+
+        try:
+            task_rows = self._paginated_get(
+                "e2e_agent_tasks",
+                params=self._build_query_params(
+                    start_date=span_start,
+                    end_date=span_end,
+                    filters=task_filters,
+                    select_cols="report_date,forward_task,reverse_task,cat3_counts",
+                ),
+                order="report_date.asc",
+                limit=5000,
+                offset=0,
+            )
+        except Exception as exc:
+            log.warning(
+                "Unable to dynamically join e2e_agent_tasks weekly counts for agent_actions timeline: %s",
+                exc,
+            )
+            return {}
+
+        buckets: Dict[str, Dict[str, int]] = {}
+        for tr in task_rows:
+            r_iso = normalize_iso_date(tr.get("report_date"))
+            if not r_iso:
+                continue
+            try:
+                r_date = date.fromisoformat(r_iso)
+            except ValueError:
+                continue
+            _, _, _, sunday, _ = self._sun_sat_week_info(r_date)
+            wk_key = sunday.isoformat()
+            b = buckets.setdefault(
+                wk_key,
+                {
+                    "week_fwd_tasks": 0,
+                    "week_rev_tasks": 0,
+                    "week_imd_count": 0,
+                    "week_pndwh_count": 0,
+                    "week_delayed_3bd_count": 0,
+                },
+            )
+            b["week_fwd_tasks"] += max(0, _to_clean_int(tr.get("forward_task")) or 0)
+            b["week_rev_tasks"] += max(0, _to_clean_int(tr.get("reverse_task")) or 0)
+
+            raw_cat3 = tr.get("cat3_counts")
+            if isinstance(raw_cat3, str):
+                try:
+                    raw_cat3 = json.loads(raw_cat3)
+                except ValueError:
+                    raw_cat3 = None
+            if isinstance(raw_cat3, dict):
+                for cat_name, cnt in raw_cat3.items():
+                    c_int = _to_clean_int(cnt) or 0
+                    if c_int <= 0:
+                        continue
+                    cf = _normalize_cat3_str(cat_name).casefold()
+                    if cf == _IMD_CATEGORY_KEY:
+                        b["week_imd_count"] += c_int
+                    elif cf == _PNDWH_CATEGORY_KEY:
+                        b["week_pndwh_count"] += c_int
+                    elif cf == _DELAYED_3BD_CATEGORY_KEY:
+                        b["week_delayed_3bd_count"] += c_int
+        return buckets
+
     def get_agent_action_timeline(
         self,
         casper_fhr_id: Any,
-        agent_name: Any,
+        agent_name: Any = "",
         dc: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Return newest-first disciplinary action timeline for one agent."""
-        casper = _to_clean_str(casper_fhr_id) or "NA"
-        agent = _to_clean_str(agent_name)
-        if not agent:
-            raise ValueError("agent_name is required")
-        dc_val = _to_clean_str(dc)
+        """Return newest-first disciplinary action timeline for one agent with dynamic weekly task counts."""
+        del dc  # actions follow the agent across DCs
+        casper = (_to_clean_str(casper_fhr_id) or "NA").strip()
+        if casper.upper() == "NA":
+            casper = "NA"
+        agent = (_to_clean_str(agent_name) or "").strip()
+        if casper == "NA" and not agent:
+            raise ValueError("agent_name is required when casper_fhr_id is NA")
 
         if not self.is_configured():
             return {
@@ -7782,17 +7983,17 @@ class SupabaseStore:
                 "actions": [],
             }
 
-        filters: Dict[str, Any] = {
-            "casper_fhr_id": f"eq.{casper}",
-            "agent_name": f"eq.{agent}",
-        }
-        if dc_val is not None:
-            filters["dc"] = f"eq.{dc_val}"
+        filters: Dict[str, Any] = {"casper_fhr_id": f"eq.{casper}"}
+        if casper == "NA":
+            filters["fallback_name"] = f"eq.{agent}"
 
         try:
             rows = self._paginated_get(
                 "agent_actions",
-                params=self._build_query_params(filters=filters),
+                params=self._build_query_params(
+                    filters=filters,
+                    select_cols=self._AGENT_ACTIONS_SELECT,
+                ),
                 order="created_at.desc,id.desc",
                 limit=500,
                 offset=0,
@@ -7811,12 +8012,26 @@ class SupabaseStore:
                 }
             raise
 
-        summary = self._summarize_action_rows(rows)
+        serialized_rows = [self._serialize_agent_action_row(r) for r in rows]
+        weekly_counts = self._fetch_weekly_task_counts_for_actions(
+            casper=casper,
+            agent_name=agent,
+            week_keys=[a["week_key"] for a in serialized_rows if a.get("week_key")],
+        )
+        for act in serialized_rows:
+            wk_stats = weekly_counts.get(act.get("week_key") or "")
+            act["week_fwd_tasks"] = wk_stats["week_fwd_tasks"] if wk_stats else 0
+            act["week_rev_tasks"] = wk_stats["week_rev_tasks"] if wk_stats else 0
+            act["week_imd_count"] = wk_stats["week_imd_count"] if wk_stats else 0
+            act["week_pndwh_count"] = wk_stats["week_pndwh_count"] if wk_stats else 0
+            act["week_delayed_3bd_count"] = wk_stats["week_delayed_3bd_count"] if wk_stats else 0
+
+        summary = self._summarize_action_rows(serialized_rows)
         return {
             "success": True,
             "count": summary["count"],
             "counts_by_type": summary["counts_by_type"],
-            "actions": rows,
+            "actions": serialized_rows,
         }
 
     def create_agent_action(
@@ -7825,41 +8040,36 @@ class SupabaseStore:
         now_dt: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """
-        Persist a disciplinary action for an agent after validating `action_type` and
-        enforcing per-type maximum caps (`ACTION_CAPS`; no strict sequence lock).
-        Invalidates cached agent action summaries on success.
+        Persist an ultra-slim disciplinary action row (7 columns) after validating
+        `action_type` and enforcing per-type maximum caps (`ACTION_CAPS`; no strict
+        sequence lock). Invalidates cached agent action summaries on success.
         """
         self._require_configured()
         data = dict(payload or {})
-        action_type = (_to_clean_str(data.get("action_type")) or "").lower()
-        if action_type not in ACTION_CAPS:
+        action_type = self._decode_action_type(data.get("action_type"))
+        if action_type not in ACTION_TYPE_TO_CODE:
             valid = ", ".join(ACTION_CAPS.keys())
-            raise ValueError(f"Invalid action_type {action_type!r}; expected one of: {valid}")
+            raise ValueError(f"Invalid action_type {data.get('action_type')!r}; expected one of: {valid}")
 
-        agent_name = _to_clean_str(data.get("agent_name"))
-        if not agent_name:
-            raise ValueError("agent_name is required")
+        casper = (_to_clean_str(data.get("casper_fhr_id")) or "NA").strip()
+        if casper.upper() == "NA":
+            casper = "NA"
+        agent_name = (_to_clean_str(data.get("agent_name")) or "").strip()
+        if casper == "NA" and not agent_name:
+            raise ValueError("agent_name is required when casper_fhr_id is NA")
 
-        casper = _to_clean_str(data.get("casper_fhr_id")) or "NA"
-        dc_val = _to_clean_str(data.get("dc")) or ""
-        source_dc = _to_clean_str(data.get("source_dc")) or "Unassigned"
-        region = _to_clean_str(data.get("region")) or "Unassigned"
-        cl = _to_clean_str(data.get("cl")) or "Unassigned"
-        al = _to_clean_str(data.get("al")) or "Unassigned"
         remark = _to_clean_str(data.get("remark")) or ""
-        taken_by = _to_clean_str(data.get("taken_by"))
 
-        check_filters: Dict[str, Any] = {
-            "casper_fhr_id": f"eq.{casper}",
-            "agent_name": f"eq.{agent_name}",
-            "dc": f"eq.{dc_val}",
-        }
+        check_filters: Dict[str, Any] = {"casper_fhr_id": f"eq.{casper}"}
+        if casper == "NA":
+            check_filters["fallback_name"] = f"eq.{agent_name}"
+
         try:
             existing_rows = self._paginated_get(
                 "agent_actions",
                 params=self._build_query_params(
                     filters=check_filters,
-                    select_cols="id,action_type,action_step,action_date,week_key,week_label,remark,taken_by,created_at",
+                    select_cols=self._AGENT_ACTIONS_SELECT,
                 ),
                 order="created_at.desc,id.desc",
                 limit=500,
@@ -7873,39 +8083,26 @@ class SupabaseStore:
             raise
 
         existing_of_type = sum(
-            1
-            for r in existing_rows
-            if (_to_clean_str(r.get("action_type")) or "").lower() == action_type
+            1 for r in existing_rows if self._decode_action_type(r.get("action_type")) == action_type
         )
         max_cap = ACTION_CAPS[action_type]
         if existing_of_type >= max_cap:
+            label = agent_name or casper
             raise ActionCapExceededError(
-                f"Maximum cap ({max_cap}) reached for action '{action_type}' on agent '{agent_name}' ({casper})."
+                f"Maximum cap ({max_cap}) reached for action '{action_type}' on agent '{label}' ({casper})."
             )
 
-        action_date, week_key, week_label = self._ist_date_and_week(now_dt=now_dt)
+        action_date_iso, week_sunday_iso, _ = self._ist_date_and_week(now_dt=now_dt)
         action_step = existing_of_type + 1
 
         record: Dict[str, Any] = {
             "casper_fhr_id": casper,
-            "agent_name": agent_name,
-            "region": region,
-            "cl": cl,
-            "al": al,
-            "source_dc": source_dc,
-            "dc": dc_val,
-            "action_type": action_type,
+            "fallback_name": agent_name if casper == "NA" else None,
+            "action_type": ACTION_TYPE_TO_CODE[action_type],
             "action_step": action_step,
+            "week_key": week_sunday_iso,
+            "action_date": action_date_iso,
             "remark": remark,
-            "action_date": action_date,
-            "week_key": week_key,
-            "week_label": week_label,
-            "week_fwd_tasks": max(0, _to_clean_int(data.get("week_fwd_tasks")) or 0),
-            "week_rev_tasks": max(0, _to_clean_int(data.get("week_rev_tasks")) or 0),
-            "week_imd_count": max(0, _to_clean_int(data.get("week_imd_count")) or 0),
-            "week_pndwh_count": max(0, _to_clean_int(data.get("week_pndwh_count")) or 0),
-            "week_delayed_3bd_count": max(0, _to_clean_int(data.get("week_delayed_3bd_count")) or 0),
-            "taken_by": taken_by,
         }
 
         try:
@@ -7933,11 +8130,12 @@ class SupabaseStore:
 
         self.clear_agent_actions_cache()
 
-        updated_rows = [created_row] + list(existing_rows)
-        updated_summary = self._summarize_action_rows(updated_rows)
+        created_serialized = self._serialize_agent_action_row(created_row)
+        existing_serialized = [self._serialize_agent_action_row(r) for r in existing_rows]
+        updated_summary = self._summarize_action_rows([created_serialized] + existing_serialized)
         return {
             "success": True,
-            "action": created_row,
+            "action": created_serialized,
             "summary": updated_summary,
         }
 

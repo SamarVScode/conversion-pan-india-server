@@ -290,17 +290,23 @@ def test_ingest_run_prune_and_queries(monkeypatch):
     assert rec["raw_data_rows"] == 500
 
     prune_res = store.prune_expired_data("2026-12-16")
+    # 2026-12-16 is Wednesday; Sun-Sat week starts Sunday 2026-12-13
     assert prune_res["cutoffs"] == {
-        "raw": "2026-12-06",
+        "raw": "2026-12-13",
         "agent": "2026-11-16",
         "summary": "2026-10-17",
     }
     delete_calls = [c for c in captured if c[0] == "DELETE"]
     assert len(delete_calls) == 10  # raw + agent + 6 summary (incl e2e_agent_tasks) + ingest_runs + fake_activations_audit
+    raw_deletes = [c for c in delete_calls if c[1].endswith("/rest/v1/e2e_raw_data")]
+    assert len(raw_deletes) == 1
+    assert raw_deletes[0][2] == [("report_date", "lt.2026-12-13")]
     audit_deletes = [c for c in delete_calls if c[1].endswith("/rest/v1/fake_activations_audit")]
     assert len(audit_deletes) == 1
     assert audit_deletes[0][2] == [("snapshot_date", "lt.2026-10-17")]
     assert prune_res["deleted"]["fake_activations_audit"] == 3
+    # agent_actions is NEVER pruned
+    assert not any(c[1].endswith("/rest/v1/agent_actions") for c in delete_calls)
 
     raw_hits = store.query_raw_search(
         start_date="15-12-2026",

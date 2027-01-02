@@ -81,20 +81,9 @@ class L4DDashboardComputeRequest(BaseModel):
 
 class AgentActionCreateRequest(BaseModel):
     casper_fhr_id: str = Field("NA", description="Agent Casper FHR ID")
-    agent_name: str = Field(..., min_length=1, description="Agent Name")
-    region: str = Field("Unassigned")
-    cl: str = Field("Unassigned")
-    al: str = Field("Unassigned")
-    source_dc: str = Field("Unassigned")
-    dc: str = Field("")
+    agent_name: str = Field("", description="Agent Name (stored in fallback_name only when casper_fhr_id is NA)")
     action_type: str = Field(..., description="One of: trained, verbal_warning, written_warning, termination")
     remark: str = Field("")
-    week_fwd_tasks: int = Field(0, ge=0)
-    week_rev_tasks: int = Field(0, ge=0)
-    week_imd_count: int = Field(0, ge=0)
-    week_pndwh_count: int = Field(0, ge=0)
-    week_delayed_3bd_count: int = Field(0, ge=0)
-    taken_by: Optional[str] = None
 
 
 def _compute_etag(request: Request, ingest_version: str) -> str:
@@ -120,6 +109,7 @@ async def _check_etag_not_modified(
     request: Request,
     store: SupabaseStore,
     fresh: bool,
+    cache_control: str = "private, no-cache, must-revalidate",
 ) -> Optional[Response]:
     if fresh:
         return None
@@ -131,7 +121,7 @@ async def _check_etag_not_modified(
     if _etag_matches(if_none_match, etag):
         return Response(
             status_code=304,
-            headers={"ETag": etag, "Cache-Control": "private, max-age=3600"},
+            headers={"ETag": etag, "Cache-Control": cache_control},
         )
     return None
 
@@ -141,6 +131,7 @@ async def _cached_json_response(
     payload: Dict[str, Any],
     store: SupabaseStore,
     fresh: bool,
+    cache_control: str = "private, no-cache, must-revalidate",
 ) -> Response:
     if fresh:
         return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
@@ -149,11 +140,11 @@ async def _cached_json_response(
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return Response(
             status_code=304,
-            headers={"ETag": etag, "Cache-Control": "private, max-age=3600"},
+            headers={"ETag": etag, "Cache-Control": cache_control},
         )
     return JSONResponse(
         content=payload,
-        headers={"ETag": etag, "Cache-Control": "private, max-age=3600"},
+        headers={"ETag": etag, "Cache-Control": cache_control},
     )
 
 
@@ -579,12 +570,16 @@ async def get_e2e_task_dates(
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
-    not_mod = await _check_etag_not_modified(request, store, fresh)
+    not_mod = await _check_etag_not_modified(request, store, fresh, cache_control="no-cache")
     if not_mod is not None:
         return not_mod
     dates = await _run_supabase_async(store._with_fresh, fresh, store.list_ingested_dates, limit=limit)
     return await _cached_json_response(
-        request, {"success": True, "count": len(dates), "dates": dates}, store, fresh
+        request,
+        {"success": True, "count": len(dates), "dates": dates},
+        store,
+        fresh,
+        cache_control="no-cache",
     )
 
 
@@ -1628,7 +1623,7 @@ async def get_e2e_agent_actions_summary(
 @router.get("/e2e-task/agent-actions")
 async def get_e2e_agent_action_timeline(
     casper_fhr_id: str = Query("NA"),
-    agent_name: str = Query(..., min_length=1),
+    agent_name: str = Query(""),
     dc: Optional[str] = Query(None),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):

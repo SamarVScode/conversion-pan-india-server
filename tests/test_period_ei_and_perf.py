@@ -250,15 +250,31 @@ def test_http_etag_304_and_fresh_bypass(monkeypatch):
         assert r1.status_code == 200
         etag = r1.headers.get("etag")
         assert etag
-        assert r1.headers.get("cache-control") == "private, max-age=3600"
+        assert r1.headers.get("cache-control") == "no-cache"
 
         r2 = client.get("/e2e-task/dates?limit=5", headers={**headers, "If-None-Match": etag})
         assert r2.status_code == 304
         assert r2.headers.get("etag") == etag
+        assert r2.headers.get("cache-control") == "no-cache"
 
         r3 = client.get("/e2e-task/dates?limit=5&fresh=1", headers={**headers, "If-None-Match": etag})
         assert r3.status_code == 200
         assert r3.headers.get("cache-control") == "no-store"
+
+        # Daily endpoint retains ETag + 304 with private, no-cache, must-revalidate
+        d1 = client.get("/e2e-task/period-ei-matrix?anchor_date=2026-12-26", headers=headers)
+        assert d1.status_code == 200
+        d_etag = d1.headers.get("etag")
+        assert d_etag
+        assert d1.headers.get("cache-control") == "private, no-cache, must-revalidate"
+
+        d2 = client.get(
+            "/e2e-task/period-ei-matrix?anchor_date=2026-12-26",
+            headers={**headers, "If-None-Match": d_etag},
+        )
+        assert d2.status_code == 304
+        assert d2.headers.get("etag") == d_etag
+        assert d2.headers.get("cache-control") == "private, no-cache, must-revalidate"
     finally:
         reset_shared_supabase_store()
 
@@ -281,6 +297,7 @@ def test_escalation_summary_and_fresh_cache_bypass():
             return _make_resp([
                 {"report_date": "2026-12-26", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Incorrectly Marked Delivered", "task_count": 3},
                 {"report_date": "2026-12-26", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Picked Up Not Delivered To WH", "task_count": 2},
+                {"report_date": "2026-12-26", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Delayed more than 3 Business days", "task_count": 4},
             ])
         return _make_resp([])
 
@@ -297,6 +314,7 @@ def test_escalation_summary_and_fresh_cache_bypass():
     assert s1["by_dexter"][0]["pndwh_count"] == 2
     assert s1["daily_trend"][0]["imd_count"] == 3
     assert s1["daily_trend"][0]["pndwh_count"] == 2
+    assert s1["daily_trend"][0]["delayed_3bd_count"] == 4
     assert calls["dex"] == 1
 
     # Second call hits cache
@@ -347,3 +365,108 @@ def test_hot_snapshot_serves_summary_and_period_matrix_without_supabase():
     assert trend["summary"]["imd_count"] == 2
     assert trend["summary"]["pndwh_count"] == 1
     assert calls == {"dex": 1, "cat": 1}
+
+
+def test_source_dc_canonical_remapping_in_period_ei_and_agent_analytics():
+    store = _make_store()
+    # Hub DEL-HUB1 was remapped from raw source_dc "DEL" -> canonical "GRM"
+    mapping = [
+        {"dc_code": "DEL-HUB1", "source_dc": "GRM", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
+        {"dc_code": "GRM-UBL", "source_dc": "GRM", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
+    ]
+    at_rows = [
+        {
+            "report_date": "2026-12-26",
+            "casper_fhr_id": "301",
+            "agent_name": "Karan",
+            "source_dc": "DEL",  # stale raw source_dc before remapping
+            "dc": "DEL-HUB1",
+            "forward_task": 2,
+            "reverse_task": 1,
+            "total_task": 3,
+            "cat3_counts": json.dumps(
+                {
+                    "Incorrectly Marked Delivered": 1,
+                    "Delayed more than 3 Business days": 2,
+                }
+            ),
+        },
+        {
+            "report_date": "2026-12-26",
+            "casper_fhr_id": "302",
+            "agent_name": "Meera",
+            "source_dc": "DEL",
+            "dc": "DEL-HUB1",
+            "forward_task": 1,
+            "reverse_task": 0,
+            "total_task": 1,
+            "cat3_counts": "{not-valid-json",
+        },
+    ]
+    seen_agent_params = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "created_at": "2026-12-27T01:00:00Z", "status": "done"}])
+        if url.endswith("/dc_mapping"):
+            return _make_resp(mapping)
+        if url.endswith("/dc_hierarchy"):
+            return _make_resp([{"source_dc": "GRM", "region": "North", "city": "Gurgaon", "al": "AL1", "cl": "CL1"}])
+        if url.endswith("/e2e_agent_tasks"):
+            seen_agent_params.append(params or [])
+            return _make_resp(at_rows)
+        return _make_resp([])
+
+    store._session.request = fake_request
+
+    # 1. get_period_ei_matrix resolves source_dc=GRM -> dc=in.(DEL-HUB1,GRM-UBL)
+    #    and safely parses JSON string cat3_counts (ignoring malformed JSON)
+    pm = store.get_period_ei_matrix(anchor_date="2026-12-26", include_agents=True, source_dc="GRM")
+    p_first = dict(seen_agent_params[-1])
+    assert p_first.get("dc") == "in.(DEL-HUB1,GRM-UBL)"
+    assert "source_dc" not in p_first
+    assert pm["by_agent"]["301||Karan||DEL-HUB1"]["today"] == {
+        "fwd": 2,
+        "rev": 1,
+        "total": 3,
+        "imd_count": 1,
+        "pndwh_count": 0,
+        "delayed_3bd_count": 2,
+    }
+    assert pm["by_agent"]["302||Meera||DEL-HUB1"]["today"]["total"] == 1
+    assert pm["by_agent"]["302||Meera||DEL-HUB1"]["today"]["imd_count"] == 0
+
+    # Fallback to source_dc=eq.<src> when source_dc has no canonical children in dc_mapping
+    store.get_period_ei_matrix(anchor_date="2026-12-26", include_agents=True, source_dc="UNMAPPED")
+    p_fallback = dict(seen_agent_params[-1])
+    assert p_fallback.get("source_dc") == "eq.UNMAPPED"
+    assert "dc" not in p_fallback
+
+    # 2. get_agent_analytics resolves source_dc=GRM -> dc=in.(DEL-HUB1,GRM-UBL)
+    aa = store.get_agent_analytics(
+        start_date="2026-12-26",
+        end_date="2026-12-26",
+        filters={"source_dc": "GRM"},
+    )
+    aa_params = dict(seen_agent_params[-1])
+    assert aa_params.get("dc") == "in.(DEL-HUB1,GRM-UBL)"
+    assert "source_dc" not in aa_params
+    assert aa["summary"]["total_agents"] == 2
+    assert aa["summary"]["total_tasks"] == 4
+
+
+def test_warm_hot_snapshot_orders_cat3_newest_first():
+    store = _make_store()
+    cat_orders = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "status": "done"}])
+        if url.endswith("/e2e_dexter_category_3"):
+            cat_orders.append(dict(params or []).get("order"))
+            return _make_resp([])
+        return _make_resp([])
+
+    store._session.request = fake_request
+    store.warm_hot_snapshot(days=14, force=True)
+    assert cat_orders == ["report_date.desc,dexter.asc,category_3.asc"]
