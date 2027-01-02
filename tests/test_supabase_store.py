@@ -2016,7 +2016,7 @@ def test_escalation_trend_raw_search_upgrades_and_backlog(monkeypatch):
         "Disputing Pick Up Attempt",
     ]
     assert len(trend["cat3_daily_trend"]) == 2
-    assert dict(cat3_requests[-1])["order"] == "report_date.asc,dexter.asc,category_3.asc"
+    assert dict(cat3_requests[-1])["order"] == "report_date.asc,dexter.asc,category_3.asc,id.asc"
 
     trend_cat3 = store.get_escalation_trend(
         start_date="2026-12-07",

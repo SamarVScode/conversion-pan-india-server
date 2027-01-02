@@ -477,7 +477,7 @@ def test_warm_hot_snapshot_orders_cat3_newest_first():
 
     store._session.request = fake_request
     store.warm_hot_snapshot(days=14, force=True)
-    assert cat_orders == ["report_date.desc,dexter.asc,category_3.asc"]
+    assert cat_orders == ["report_date.desc,dexter.asc,category_3.asc,id.desc"]
 
 
 def test_warm_hot_snapshot_defaults_to_7_days_and_1d_prewarm():
@@ -1380,4 +1380,53 @@ def test_agent_period_ei_d1_ofd_ofp_scoped_no_double_count_no_ei():
     d1_calls.clear()
     store.warm_hot_snapshot(days=7, force=True)
     assert d1_calls == []
+
+
+def test_period_ei_matrix_uses_id_tiebreaker_in_order_params():
+    store = _make_store()
+    seen_orders = {}
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        table = url.rstrip("/").split("/")[-1]
+        order_vals = [v for k, v in (params or []) if k == "order"]
+        if order_vals:
+            seen_orders.setdefault(table, []).extend(order_vals)
+        if table == "e2e_ingest_runs":
+            return _make_resp([{"report_date": "2026-12-31", "created_at": "2027-01-01T01:00:00Z", "status": "done"}])
+        if table == "dc_mapping":
+            return _make_resp([])
+        return _make_resp([])
+
+    store._session.request = fake_request
+    res = store.get_period_ei_matrix(anchor_date="2026-12-31", include_agents=False)
+    assert res["success"] is True
+    assert seen_orders.get("e2e_dexter_task_per_1k"), "expected order param for e2e_dexter_task_per_1k"
+    assert seen_orders.get("e2e_dexter_category_3"), "expected order param for e2e_dexter_category_3"
+    for order_val in seen_orders["e2e_dexter_task_per_1k"]:
+        assert order_val.endswith("id.asc"), f"missing id.asc tiebreaker: {order_val}"
+    for order_val in seen_orders["e2e_dexter_category_3"]:
+        assert order_val.endswith("id.asc"), f"missing id.asc tiebreaker: {order_val}"
+
+
+def test_raw_search_agent_name_uses_case_insensitive_ilike_with_casper_id():
+    store = _make_store()
+    seen_params = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_raw_data"):
+            seen_params.append(params or [])
+        return _make_resp([])
+
+    store._session.request = fake_request
+    store._execute_raw_search(
+        start_date="2026-12-27",
+        end_date="2027-01-01",
+        filters={"casper_fhr_id": "100001000000", "agent_name": "John_Doe"},
+        limit=50,
+    )
+    assert len(seen_params) == 1
+    p = seen_params[0]
+    assert ("casper_fhr_id", "eq.100001000000") in p
+    assert ("agent_name", "ilike.John\\_Doe") in p
+
 

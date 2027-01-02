@@ -759,7 +759,7 @@ class SupabaseStore:
                         end_date=anchor_iso,
                         select_cols=dex_select,
                     ),
-                    order="report_date.asc,dexter.asc",
+                    order="report_date.asc,dexter.asc,id.asc",
                     limit=200000,
                     offset=0,
                 )
@@ -771,7 +771,7 @@ class SupabaseStore:
                         end_date=anchor_iso,
                         select_cols=cat3_select,
                     ),
-                    order="report_date.desc,dexter.asc,category_3.asc",
+                    order="report_date.desc,dexter.asc,category_3.asc,id.desc",
                     limit=250000,
                     offset=0,
                 )
@@ -1605,7 +1605,7 @@ class SupabaseStore:
         start_date: Any = None,
         end_date: Any = None,
         filters: Optional[Dict[str, Any]] = None,
-        order: str = "report_date.desc,total_task.desc",
+        order: str = "report_date.desc,total_task.desc,id.desc",
         limit: int = 5000,
         offset: int = 0,
     ) -> List[Dict[str, Any]]:
@@ -2358,6 +2358,41 @@ class SupabaseStore:
                         db_filters["category_3"] = f"ilike.{self._escape_ilike_literal(val)}"
                     else:
                         db_filters.pop("category_3", None)
+
+        # Case-insensitive exact matching for agent_name when eq./in./bare value(s) are passed
+        if "agent_name" in db_filters:
+            raw_agent = db_filters["agent_name"]
+            if isinstance(raw_agent, (list, tuple, set)):
+                vals = [str(v).strip() for v in raw_agent if v is not None and str(v).strip()]
+                db_filters.pop("agent_name", None)
+                if vals:
+                    if len(vals) == 1:
+                        db_filters["agent_name"] = f"ilike.{self._escape_ilike_literal(vals[0])}"
+                    else:
+                        extra_or_clauses.append(self._format_or_ilike_exact("agent_name", vals))
+            else:
+                agent_str = str(raw_agent).strip()
+                if agent_str.startswith("in.(") and agent_str.endswith(")"):
+                    vals_set = self._parse_filter_values(agent_str)
+                    db_filters.pop("agent_name", None)
+                    if vals_set:
+                        sorted_vals = sorted(vals_set)
+                        if len(sorted_vals) == 1:
+                            db_filters["agent_name"] = (
+                                f"ilike.{self._escape_ilike_literal(sorted_vals[0])}"
+                            )
+                        else:
+                            extra_or_clauses.append(
+                                self._format_or_ilike_exact("agent_name", sorted_vals)
+                            )
+                elif agent_str.startswith("eq.") or not any(
+                    agent_str.startswith(op) for op in _POSTGREST_OPS
+                ):
+                    val = agent_str[3:].strip() if agent_str.startswith("eq.") else agent_str
+                    if val:
+                        db_filters["agent_name"] = f"ilike.{self._escape_ilike_literal(val)}"
+                    else:
+                        db_filters.pop("agent_name", None)
 
         needs_al_cl_filter = al_allowed_cf is not None or cl_allowed_cf is not None
         by_dexter: Dict[str, Tuple[str, str]] = {}
@@ -3928,7 +3963,7 @@ class SupabaseStore:
                         filters=dexter_filters or None,
                         select_cols=dex_select,
                     ),
-                    order="report_date.asc,dexter.asc",
+                    order="report_date.asc,dexter.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -3941,7 +3976,7 @@ class SupabaseStore:
                         filters=cat3_filters or None,
                         select_cols=cat3_select,
                     ),
-                    order="report_date.asc,dexter.asc,category_3.asc",
+                    order="report_date.asc,dexter.asc,category_3.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -3956,7 +3991,7 @@ class SupabaseStore:
                     filters=dexter_filters or None,
                     select_cols=dex_select,
                 ),
-                order="report_date.asc,dexter.asc",
+                order="report_date.asc,dexter.asc,id.asc",
                 limit=100000,
                 offset=0,
             )
@@ -4050,7 +4085,7 @@ class SupabaseStore:
                     self._paginated_get,
                     "e2e_dexter_task_per_1k",
                     params=_date_params("region,source_dc,dexter,data_status"),
-                    order="report_date.asc,dexter.asc",
+                    order="report_date.asc,dexter.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -4058,7 +4093,7 @@ class SupabaseStore:
                     self._paginated_get,
                     "e2e_dexter_category_3",
                     params=_date_params("region,source_dc,dexter,category_3"),
-                    order="report_date.asc,dexter.asc,category_3.asc",
+                    order="report_date.asc,dexter.asc,category_3.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -4228,7 +4263,7 @@ class SupabaseStore:
                 params=self._build_query_params(
                     start_date=start_date, end_date=end_date, filters=task1k_filters
                 ),
-                order="report_date.asc,source_dc.asc",
+                order="report_date.asc,source_dc.asc,id.asc",
                 limit=100000,
                 offset=0,
             )
@@ -4678,7 +4713,7 @@ class SupabaseStore:
                         filters=cat3_filters or None,
                         select_cols=cat3_select,
                     ),
-                    order="report_date.asc,dexter.asc,category_3.asc",
+                    order="report_date.asc,dexter.asc,category_3.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -4691,7 +4726,7 @@ class SupabaseStore:
                         filters=dexter_filters or None,
                         select_cols="report_date,region,city,source_dc,dexter,data_status",
                     ),
-                    order="report_date.asc,dexter.asc",
+                    order="report_date.asc,dexter.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -4706,7 +4741,7 @@ class SupabaseStore:
                     filters=cat3_filters or None,
                     select_cols=cat3_select,
                 ),
-                order="report_date.asc,dexter.asc,category_3.asc",
+                order="report_date.asc,dexter.asc,category_3.asc,id.asc",
                 limit=100000,
                 offset=0,
             )
@@ -5560,7 +5595,7 @@ class SupabaseStore:
                         filters=eq_filter,
                         select_cols="report_date,region,city,source_dc,dexter,ofd,forward_task,ofp,reverse_task,data_status",
                     ),
-                    order="report_date.asc,dexter.asc",
+                    order="report_date.asc,dexter.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -5573,7 +5608,7 @@ class SupabaseStore:
                         filters=eq_filter,
                         select_cols="report_date,region,city,source_dc,dexter,category_3,task_count",
                     ),
-                    order="report_date.asc,dexter.asc,category_3.asc",
+                    order="report_date.asc,dexter.asc,category_3.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -5752,7 +5787,7 @@ class SupabaseStore:
                         filters=eq_filter,
                         select_cols="report_date,region,city,source_dc,dexter,ofd,forward_task,ofp,reverse_task,data_status",
                     ),
-                    order="report_date.asc,dexter.asc",
+                    order="report_date.asc,dexter.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -5765,7 +5800,7 @@ class SupabaseStore:
                         filters=eq_filter,
                         select_cols="report_date,region,city,source_dc,dexter,category_3,task_count",
                     ),
-                    order="report_date.asc,dexter.asc,category_3.asc",
+                    order="report_date.asc,dexter.asc,category_3.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -7961,7 +7996,7 @@ class SupabaseStore:
                     filters=at_filters,
                     select_cols="report_date,casper_fhr_id,agent_name,source_dc,dc,forward_task,reverse_task,total_task,cat3_counts",
                 ),
-                order="report_date.asc,dc.asc",
+                order="report_date.asc,dc.asc,id.asc",
                 limit=5000,
                 offset=0,
             )
@@ -8284,7 +8319,7 @@ class SupabaseStore:
                         end_date=fetch_end,
                         select_cols="report_date,region,source_dc,dexter,ofd,forward_task,ofp,reverse_task",
                     ),
-                    order="report_date.asc,dexter.asc",
+                    order="report_date.asc,dexter.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -8297,7 +8332,7 @@ class SupabaseStore:
                         ("report_date", f"lte.{fetch_end}"),
                         ("or", "(category_3.ilike.*Incorrectly Marked Delivered*,category_3.ilike.*Picked Up Not Delivered To WH*,category_3.ilike.*Delayed more than 3 Business days*)"),
                     ],
-                    order="report_date.asc,dexter.asc",
+                    order="report_date.asc,dexter.asc,id.asc",
                     limit=100000,
                     offset=0,
                 )
@@ -8666,7 +8701,7 @@ class SupabaseStore:
                     filters=task_filters,
                     select_cols="report_date,forward_task,reverse_task,cat3_counts",
                 ),
-                order="report_date.asc",
+                order="report_date.asc,id.asc",
                 limit=5000,
                 offset=0,
             )
