@@ -2503,7 +2503,7 @@ def test_escalation_hub_weekly_dimensions_and_wow_deltas(monkeypatch):
 
     store = SupabaseStore(url="https://demo.supabase.co", service_role_key="service-key")
     res = store.get_escalation_hub_weekly(
-        dimension="dexter", start_date="2026-12-07", end_date="2026-12-20"
+        dimension="dexter", start_date="2026-12-07", end_date="2026-12-20", mode="weekly"
     )
     assert res["success"] is True
     assert [w["week_key"] for w in res["weeks"]] == ["2026-W50", "2026-W51"]
@@ -2549,7 +2549,7 @@ def test_escalation_hub_weekly_dimensions_and_wow_deltas(monkeypatch):
 
     # AL rollup dimension
     res_al = store.get_escalation_hub_weekly(
-        dimension="al", start_date="2026-12-07", end_date="2026-12-20"
+        dimension="al", start_date="2026-12-07", end_date="2026-12-20", mode="weekly"
     )
     assert {r["entity"] for r in res_al["rows"]} == {"AL_A", "AL_B"}
     al_a = {r["entity"]: r for r in res_al["rows"]}["AL_A"]
@@ -2563,7 +2563,7 @@ def test_escalation_hub_weekly_dimensions_and_wow_deltas(monkeypatch):
     assert client.get("/e2e-task/escalation-hub-weekly").status_code == 403
     assert client.get("/e2e-task/escalation-hub-weekly?dimension=bad", headers=headers).status_code == 400
     r_ok = client.get(
-        "/e2e-task/escalation-hub-weekly?dimension=source_dc&start_date=2026-12-07&end_date=2026-12-20",
+        "/e2e-task/escalation-hub-weekly?dimension=source_dc&start_date=2026-12-07&end_date=2026-12-20&mode=weekly",
         headers=headers,
     )
     assert r_ok.status_code == 200

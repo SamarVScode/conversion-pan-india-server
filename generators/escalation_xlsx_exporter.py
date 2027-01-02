@@ -1189,7 +1189,7 @@ def build_escalation_xlsx(
     elif v == "weekly":
         wk_dim = dimension if dimension in ("dexter", "source_dc", "al", "cl") else "dexter"
         wk_data = store.get_escalation_hub_weekly(
-            dimension=wk_dim, start_date=start_date, end_date=end_date, filters=clean_filters
+            dimension=wk_dim, start_date=start_date, end_date=end_date, filters=clean_filters, mode="weekly"
         )
         if min_v > 0:
             wk_data = {
@@ -1463,7 +1463,9 @@ def build_escalation_xlsx(
             _add_hub_ledger_sheet(wb, "By_Hub_Dexter", hubs, sub_base)
             _add_cat3_sheet(wb, "Category_3", cats, sub_base)
             if int(ssum.get("dates_count") or 0) >= 8:
-                wk_data = store.get_escalation_hub_weekly(dimension="dexter", start_date=start_date, end_date=end_date, filters=clean_filters)
+                wk_data = store.get_escalation_hub_weekly(
+                    dimension="dexter", start_date=start_date, end_date=end_date, filters=clean_filters, mode="weekly"
+                )
                 _add_weekly_matrix_sheet(wb, "Weekly_Hubs", wk_data)
 
         elif v == "hierarchy":

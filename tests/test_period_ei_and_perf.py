@@ -1430,3 +1430,211 @@ def test_raw_search_agent_name_uses_case_insensitive_ilike_with_casper_id():
     assert ("agent_name", "ilike.John\\_Doe") in p
 
 
+def test_escalation_hub_daily_matrix_sun_sat_classifications_and_chips(monkeypatch):
+    import requests
+    from fastapi.testclient import TestClient
+    from app import create_app
+    from config.settings import REQUIRED_API_KEY
+    from core.supabase_store import reset_shared_supabase_store
+
+    store = _make_store()
+    calls = {"dex": 0}
+    mapping = [
+        {"dc_code": "H-CHRON", "source_dc": "GUR", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
+        {"dc_code": "H-NEW", "source_dc": "GUR", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
+        {"dc_code": "H-REC", "source_dc": "BLR", "mensa_al": "AL2", "mensa_cl": "CL2", "zone": "South"},
+        {"dc_code": "H-OK", "source_dc": "BLR", "mensa_al": "AL2", "mensa_cl": "CL2", "zone": "South"},
+        {"dc_code": "H-LOWVOL", "source_dc": "MAA", "mensa_al": "AL3", "mensa_cl": "CL3", "zone": "South"},
+    ]
+    # Anchor = 2027-01-01 (Fri) -> Sun-Sat week 2026-12-27..2027-01-02
+    # Ingested days: Sun 27, Mon 28, Wed 30, Fri 01 (Tue 29, Thu 31, Sat 02 have no data)
+    dex_rows = [
+        # H-CHRON: Sun 3.0 (B), Mon 4.0 (B), Fri 5.0 (B) -> chronic, worsening (+1.0), high_fwd
+        {"report_date": "2026-12-27", "region": "North", "source_dc": "GUR", "dexter": "H-CHRON", "ofd": 1000, "forward_task": 3, "ofp": 500, "reverse_task": 1, "data_status": "OK"},
+        {"report_date": "2026-12-28", "region": "North", "source_dc": "GUR", "dexter": "H-CHRON", "ofd": 1000, "forward_task": 4, "ofp": 500, "reverse_task": 1, "data_status": "OK"},
+        {"report_date": "2027-01-01", "region": "North", "source_dc": "GUR", "dexter": "H-CHRON", "ofd": 1000, "forward_task": 5, "ofp": 500, "reverse_task": 1, "data_status": "OK"},
+        # H-NEW: Mon 1.0 fwd / 6.0 rev (ok), Fri 3.0 fwd / 7.0 rev (B) -> new_breach, worsening (+2.0), total fwd EI = 2.0, total rev EI = 6.5 (high_rev)
+        {"report_date": "2026-12-28", "region": "North", "source_dc": "GUR", "dexter": "H-NEW", "ofd": 1000, "forward_task": 1, "ofp": 1000, "reverse_task": 6, "data_status": "OK"},
+        {"report_date": "2027-01-01", "region": "North", "source_dc": "GUR", "dexter": "H-NEW", "ofd": 1000, "forward_task": 3, "ofp": 1000, "reverse_task": 7, "data_status": "OK"},
+        # H-REC: Sun 4.0 (B), Wed 1.0 (ok) -> recovered, improving (-3.0), total fwd EI = 2.5 (high_fwd)
+        {"report_date": "2026-12-27", "region": "South", "source_dc": "BLR", "dexter": "H-REC", "ofd": 1000, "forward_task": 4, "ofp": 500, "reverse_task": 1, "data_status": "OK"},
+        {"report_date": "2026-12-30", "region": "South", "source_dc": "BLR", "dexter": "H-REC", "ofd": 1000, "forward_task": 1, "ofp": 500, "reverse_task": 1, "data_status": "OK"},
+        # H-OK: Mon 1.0 (ok), Fri 1.1 (ok) -> ok, stable (+0.1)
+        {"report_date": "2026-12-28", "region": "South", "source_dc": "BLR", "dexter": "H-OK", "ofd": 1000, "forward_task": 1, "ofp": 2000, "reverse_task": 2, "data_status": "OK"},
+        {"report_date": "2027-01-01", "region": "South", "source_dc": "BLR", "dexter": "H-OK", "ofd": 1000, "forward_task": 1, "ofp": 2000, "reverse_task": 2, "data_status": "OK"},
+        # H-LOWVOL: single day Fri, low OFD (100), high fwd EI (10.0) -> new_breach, single_day
+        {"report_date": "2027-01-01", "region": "South", "source_dc": "MAA", "dexter": "H-LOWVOL", "ofd": 100, "forward_task": 1, "ofp": 200, "reverse_task": 2, "data_status": "OK"},
+        # Out-of-week row (previous Saturday 2026-12-26) should be ignored even if returned
+        {"report_date": "2026-12-26", "region": "North", "source_dc": "GUR", "dexter": "H-OLD", "ofd": 5000, "forward_task": 50, "ofp": 5000, "reverse_task": 50, "data_status": "OK"},
+    ]
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2027-01-01", "status": "done"}])
+        if url.endswith("/dc_mapping"):
+            return _make_resp(mapping)
+        if url.endswith("/e2e_dexter_task_per_1k"):
+            calls["dex"] += 1
+            return _make_resp(dex_rows)
+        return _make_resp([])
+
+    store._session.request = fake_request
+
+    # Default anchor_date falls back to list_ingested_dates()[0]
+    res = store.get_escalation_hub_weekly(dimension="dexter")
+    assert res["success"] is True
+    assert res["mode"] == "daily"
+    assert res["anchor_date"] == "2027-01-01"
+    assert res["start_date"] == "2026-12-27"
+    assert res["end_date"] == "2027-01-01"
+    assert res["weeks"] == []
+    assert calls["dex"] == 1
+
+    # 7 ordered Sun..Sat days with exact metadata & has_data
+    assert len(res["days"]) == 7
+    assert [d["date"] for d in res["days"]] == [
+        "2026-12-27",
+        "2026-12-28",
+        "2026-12-29",
+        "2026-12-30",
+        "2026-12-31",
+        "2027-01-01",
+        "2027-01-02",
+    ]
+    assert [d["day_name"] for d in res["days"]] == ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    assert [d["short_label"] for d in res["days"]] == [
+        "Sun 27",
+        "Mon 28",
+        "Tue 29",
+        "Wed 30",
+        "Thu 31",
+        "Fri 01",
+        "Sat 02",
+    ]
+    assert [d["has_data"] for d in res["days"]] == [True, True, False, True, False, True, False]
+
+    # Out-of-week row excluded
+    by_hub = {r["entity"]: r for r in res["rows"]}
+    assert "H-OLD" not in by_hub
+
+    assert by_hub["H-CHRON"]["breach_status"] == "chronic"
+    assert by_hub["H-CHRON"]["breach_days"] == 3
+    assert by_hub["H-CHRON"]["active_days"] == 3
+    assert by_hub["H-CHRON"]["trend_dir"] == "worsening"
+    assert by_hub["H-CHRON"]["wow_fwd_delta"] == 1.0
+    assert by_hub["H-CHRON"]["days"]["2027-01-01"]["fwd_task_per_1k"] == 5.0
+    assert by_hub["H-CHRON"]["days"]["2027-01-01"]["fwd_breach"] is True
+
+    assert by_hub["H-NEW"]["breach_status"] == "new_breach"
+    assert by_hub["H-NEW"]["breach_days"] == 1
+    assert by_hub["H-NEW"]["trend_dir"] == "worsening"
+    assert by_hub["H-NEW"]["wow_fwd_delta"] == 2.0
+    assert by_hub["H-NEW"]["total_rev_ei"] == 6.5
+
+    assert by_hub["H-REC"]["breach_status"] == "recovered"
+    assert by_hub["H-REC"]["breach_days"] == 1
+    assert by_hub["H-REC"]["trend_dir"] == "improving"
+    assert by_hub["H-REC"]["wow_fwd_delta"] == -3.0
+
+    assert by_hub["H-OK"]["breach_status"] == "ok"
+    assert by_hub["H-OK"]["breach_days"] == 0
+    assert by_hub["H-OK"]["trend_dir"] == "stable"
+
+    assert by_hub["H-LOWVOL"]["breach_status"] == "new_breach"
+    assert by_hub["H-LOWVOL"]["active_days"] == 1
+    assert by_hub["H-LOWVOL"]["trend_dir"] == "single_day"
+
+    # Exact chip_counts across all 5 hubs
+    assert res["summary"]["chip_counts"] == {
+        "all": 5,
+        "chronic": 1,
+        "new_breach": 2,
+        "recovered": 1,
+        "worsening": 2,
+        "high_fwd": 3,  # H-CHRON (4.0), H-REC (2.5), H-LOWVOL (10.0)
+        "high_rev": 2,  # H-NEW (8.0), H-LOWVOL (10.0)
+    }
+
+    # min_vol + vol_metric="fwd_ei" excludes H-LOWVOL (total_ofd=100) BEFORE chip_counts,
+    # and breach_status="worsening" filters rows AFTER chip_counts (all cached!)
+    filt_fwd = store.get_escalation_hub_weekly(
+        dimension="dexter",
+        anchor_date="2027-01-01",
+        min_vol=500,
+        vol_metric="fwd_ei",
+        breach_status="worsening",
+    )
+    assert calls["dex"] == 1
+    assert [r["entity"] for r in filt_fwd["rows"]] == ["H-CHRON", "H-NEW"]
+    assert filt_fwd["total_count"] == 2
+    assert filt_fwd["summary"]["chip_counts"] == {
+        "all": 4,
+        "chronic": 1,
+        "new_breach": 1,
+        "recovered": 1,
+        "worsening": 2,
+        "high_fwd": 2,
+        "high_rev": 1,
+    }
+
+    # vol_metric="rev_ei" uses total_ofp (only H-OK has 4000 >= 3000)
+    filt_rev = store.get_escalation_hub_weekly(
+        dimension="dexter",
+        anchor_date="2027-01-01",
+        min_vol=3000,
+        vol_metric="rev_ei",
+    )
+    assert calls["dex"] == 1
+    assert [r["entity"] for r in filt_rev["rows"]] == ["H-OK"]
+    assert filt_rev["summary"]["chip_counts"]["all"] == 1
+
+    # vol_metric="max" uses max(total_ofd, total_ofp)
+    filt_max = store.get_escalation_hub_weekly(
+        dimension="dexter",
+        anchor_date="2027-01-01",
+        min_vol=2500,
+        vol_metric="max",
+    )
+    assert calls["dex"] == 1
+    assert {r["entity"] for r in filt_max["rows"]} == {"H-CHRON", "H-OK"}
+
+    # Route wires new query params and validates breach_status / mode
+    reset_shared_supabase_store()
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "test-service-key")
+    monkeypatch.setattr(
+        requests.Session,
+        "request",
+        lambda self, method, url, params=None, json=None, headers=None, timeout=30, **kw: fake_request(
+            method, url, params=params, json=json, headers=headers, timeout=timeout
+        ),
+    )
+    client = TestClient(create_app())
+    headers = {"X-API-KEY": REQUIRED_API_KEY}
+    try:
+        r_bad_status = client.get(
+            "/e2e-task/escalation-hub-weekly?breach_status=bogus", headers=headers
+        )
+        assert r_bad_status.status_code == 400
+
+        r_bad_mode = client.get(
+            "/e2e-task/escalation-hub-weekly?mode=yearly", headers=headers
+        )
+        assert r_bad_mode.status_code == 400
+
+        r_ok = client.get(
+            "/e2e-task/escalation-hub-weekly?dimension=dexter&anchor_date=2027-01-01&min_vol=500&vol_metric=fwd_ei&breach_status=recovered",
+            headers=headers,
+        )
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert body["mode"] == "daily"
+        assert len(body["days"]) == 7
+        assert [r["entity"] for r in body["rows"]] == ["H-REC"]
+        assert body["summary"]["chip_counts"]["recovered"] == 1
+        assert body["summary"]["chip_counts"]["all"] == 4
+    finally:
+        reset_shared_supabase_store()
+
+
+

@@ -1102,6 +1102,7 @@ async def get_e2e_escalation_hub_weekly(
     dimension: str = Query("dexter"),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
+    anchor_date: Optional[str] = Query(None),
     region: Optional[str] = Query(None),
     city: Optional[str] = Query(None),
     al: Optional[str] = Query(None),
@@ -1110,6 +1111,10 @@ async def get_e2e_escalation_hub_weekly(
     dexter: Optional[str] = Query(None),
     data_status: Optional[str] = Query(None),
     leg: Optional[str] = Query(None),
+    breach_status: Optional[str] = Query(None),
+    min_vol: int = Query(0, ge=0),
+    vol_metric: str = Query("fwd_ei"),
+    mode: str = Query("daily"),
     limit: Optional[int] = Query(None, ge=1, le=5000),
     offset: int = Query(0, ge=0),
     q: Optional[str] = Query(None),
@@ -1138,6 +1143,11 @@ async def get_e2e_escalation_hub_weekly(
             limit=limit,
             offset=offset,
             q=q,
+            anchor_date=anchor_date,
+            breach_status=breach_status,
+            min_vol=min_vol,
+            vol_metric=vol_metric,
+            mode=mode,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
