@@ -1635,12 +1635,14 @@ async def get_e2e_category_3_detail(
 
 @router.get("/e2e-task/agent-actions/summary")
 async def get_e2e_agent_actions_summary(
+    response: Response,
     source_dc: Optional[str] = Query(None),
     dexter: Optional[str] = Query(None),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     """Return cached disciplinary action counts & latest action per agent."""
     store = _get_configured_supabase_store()
+    response.headers["Cache-Control"] = "no-store"
     return await _run_supabase_async(
         store.get_agent_actions_summary,
         source_dc=source_dc,
@@ -1723,7 +1725,7 @@ async def cache_status_endpoint(x_api_key: Optional[str] = Depends(verify_api_ke
 
 @router.post("/cache/warm")
 async def cache_warm_endpoint(
-    days: Optional[int] = Query(None, ge=14, le=60),
+    days: Optional[int] = Query(None, ge=1, le=60),
     force: bool = Query(True),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):

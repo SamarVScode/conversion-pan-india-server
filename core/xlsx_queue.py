@@ -16,8 +16,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, Optional, Tuple
 
 
-_RESULT_TTL_SECONDS = 600.0  # keep finished blobs for 10 min max
-_MAX_COMPLETED_BLOBS = 10    # cap retained .xlsx payloads to stay RAM-safe
+_RESULT_TTL_SECONDS = 180.0  # keep finished blobs for 3 min max
+_MAX_COMPLETED_BLOBS = 3     # cap retained .xlsx payloads to stay RAM-safe
 
 
 @dataclass

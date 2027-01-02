@@ -13,7 +13,7 @@ import os
 import re
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
@@ -578,7 +578,9 @@ class SupabaseStore:
         self.timeout = timeout
         self._analytics_cache_ttl = max(0.0, float(analytics_cache_ttl))
         self._cache_lock = threading.RLock()
+        self._cache_epoch: int = 0
         self._analytics_cache: Dict[Tuple[Any, ...], Tuple[float, Any]] = {}
+        self._d1_period_maps_cache: OrderedDict[Tuple[Any, ...], Tuple[float, Any]] = OrderedDict()
         self._cache_local = threading.local()
         self._hot_snapshot_lock = threading.Lock()
         self._hot_snapshot: Optional[Dict[str, Any]] = None
@@ -606,11 +608,14 @@ class SupabaseStore:
     def clear_analytics_cache(self) -> None:
         """Clear the in-memory analytics cache and hot snapshot on this store instance."""
         with self._cache_lock:
+            self._cache_epoch += 1
             self._analytics_cache.clear()
             self._hot_snapshot = None
             self._ingest_version_checked_at = 0.0
             if hasattr(self, "_d1_agent_maps_cache"):
                 self._d1_agent_maps_cache.clear()
+            if hasattr(self, "_d1_period_maps_cache"):
+                self._d1_period_maps_cache.clear()
             if hasattr(self, "_agent_actions_summary_cache"):
                 self._agent_actions_summary_cache.clear()
             self._dc_mapping_code_maps_attr = None
@@ -620,7 +625,6 @@ class SupabaseStore:
         with self._cache_lock:
             if hasattr(self, "_agent_actions_summary_cache"):
                 self._agent_actions_summary_cache.clear()
-            self._dc_mapping_code_maps_attr = None
 
     def get_ingest_version(self, force: bool = False) -> str:
         """
@@ -639,7 +643,7 @@ class SupabaseStore:
                 and self._ingest_version is not None
                 and (now - self._ingest_version_checked_at) < _INGEST_VERSION_MEMO_SECONDS
             ):
-                return self._ingest_version
+                return f"{self._ingest_version}:e{self._cache_epoch}"
             prev_ver = self._ingest_version
 
         try:
@@ -654,7 +658,7 @@ class SupabaseStore:
             log.debug(f"get_ingest_version fallback (non-fatal): {exc}")
             with self._cache_lock:
                 self._ingest_version_checked_at = now
-                return self._ingest_version or "unknown"
+                return f"{self._ingest_version or 'unknown'}:e{self._cache_epoch}"
 
         if not rows:
             new_ver = "empty"
@@ -676,7 +680,7 @@ class SupabaseStore:
         with self._cache_lock:
             self._ingest_version = new_ver
             self._ingest_version_checked_at = time.monotonic()
-        return new_ver
+            return f"{new_ver}:e{self._cache_epoch}"
 
     def get_cache_status(self) -> Dict[str, Any]:
         """Lightweight diagnostics for the in-memory analytics cache & hot snapshot."""
@@ -744,7 +748,7 @@ class SupabaseStore:
             start_iso = (end_dt - timedelta(days=win_days - 1)).isoformat()
 
             dex_select = "report_date,region,city,source_dc,dexter,ofd,forward_task,ofp,reverse_task,data_status"
-            cat3_select = "report_date,region,city,source_dc,dexter,category_3,task_count"
+            cat3_select = "report_date,region,source_dc,dexter,category_3,task_count"
 
             with ThreadPoolExecutor(max_workers=4) as executor:
                 fut_dex = executor.submit(
@@ -897,12 +901,12 @@ class SupabaseStore:
             return value
         expires_at = time.monotonic() + eff_ttl
         with self._cache_lock:
-            if len(self._analytics_cache) > 160 and key not in self._analytics_cache:
+            if len(self._analytics_cache) > 64 and key not in self._analytics_cache:
                 now = time.monotonic()
                 expired_keys = [k for k, (exp, _) in self._analytics_cache.items() if now >= exp]
                 for ek in expired_keys:
                     self._analytics_cache.pop(ek, None)
-                if len(self._analytics_cache) > 160:
+                if len(self._analytics_cache) > 64:
                     oldest_key = min(self._analytics_cache.items(), key=lambda kv: kv[1][0])[0]
                     self._analytics_cache.pop(oldest_key, None)
             self._analytics_cache[key] = (expires_at, value)
@@ -1756,7 +1760,7 @@ class SupabaseStore:
             context="backfill_max_date",
         )
         latest_rows = (latest_r.json() or []) if latest_r.status_code == 200 else []
-        anchor_iso = normalize_iso_date(latest_rows[0]["report_date"]) if latest_rows else date.today().isoformat()
+        anchor_iso = normalize_iso_date(latest_rows[0]["report_date"]) if latest_rows else datetime.now(_IST_TZ).date().isoformat()
         cutoff_iso = (date.fromisoformat(anchor_iso) - timedelta(days=max(1, int(days)) - 1)).isoformat()
 
         older_marked_na = 0
@@ -2405,8 +2409,16 @@ class SupabaseStore:
                 elif 0 < len(matched_dexters) <= 150 and not matched_source_dcs:
                     db_filters["dexter"] = self._format_in_filter(sorted(matched_dexters))
 
+        raw_select_cols = (
+            "id,report_date,final_tracking_no,fwd_tracking_no,rev_tracking_no,"
+            "category_3,leg_flag,t_created_date,status_status,"
+            "region,city,al,cl,source_dc,dexter,agent_name,casper_fhr_id"
+        )
         params = self._build_query_params(
-            start_date=start_date, end_date=end_date, filters=db_filters or None
+            start_date=start_date,
+            end_date=end_date,
+            filters=db_filters or None,
+            select_cols=raw_select_cols,
         )
         for or_clause in extra_or_clauses:
             params.append(("or", or_clause))
@@ -2436,9 +2448,8 @@ class SupabaseStore:
 
         fetch_limit = max(limit + offset, _RAW_AL_CL_SCAN_CAP) if needs_al_cl_filter else limit
         fetch_offset = 0 if needs_al_cl_filter else offset
-        req_headers = (
-            {"Prefer": "count=exact"} if (include_total and not needs_al_cl_filter) else None
-        )
+        want_total = bool(include_total and not needs_al_cl_filter)
+        req_headers = {"Prefer": "count=exact"} if want_total else None
 
         rows, exact_total = self._paginated_get_with_total(
             "e2e_raw_data",
@@ -2447,6 +2458,7 @@ class SupabaseStore:
             limit=fetch_limit,
             offset=fetch_offset,
             extra_headers=req_headers,
+            include_total=want_total,
         )
         raw_fetched_len = len(rows)
 
@@ -2473,7 +2485,8 @@ class SupabaseStore:
             ]
 
         if needs_al_cl_filter:
-            rows = self._enrich_al_cl_rows(rows, by_dexter, by_source_dc)
+            dexter_to_src = self._get_dc_mapping_code_maps()[2]
+            rows = self._enrich_al_cl_rows(rows, by_dexter, by_source_dc, dexter_to_src)
             al_cl_filters = {
                 k: v
                 for k, v in (("al", al_allowed_cf), ("cl", cl_allowed_cf))
@@ -3860,7 +3873,7 @@ class SupabaseStore:
     ]:
         """Fetch, enrich, and cross-filter `e2e_dexter_task_per_1k` and `e2e_dexter_category_3`."""
         dexter_filter_keys = ("region", "city", "dexter", "data_status")
-        cat3_filter_keys = ("region", "city", "dexter")
+        cat3_filter_keys = ("region", "dexter")
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
         dexter_to_src = self._get_dc_mapping_code_maps()[2]
 
@@ -3885,7 +3898,7 @@ class SupabaseStore:
                 cat3_filters["source_dc"] = clean_filters["source_dc"]
 
         dex_select = "report_date,region,city,source_dc,dexter,ofd,forward_task,ofp,reverse_task,data_status"
-        cat3_select = "report_date,region,city,source_dc,dexter,category_3,task_count"
+        cat3_select = "report_date,region,source_dc,dexter,category_3,task_count"
 
         snap_hit = self._slice_hot_snapshot(start_date, end_date, need_cat3=need_cat3)
         if snap_hit is not None:
@@ -3961,6 +3974,8 @@ class SupabaseStore:
                 raw_cat3_rows, by_dexter, by_source_dc, clean_filters, leg_filter
             )
             cat3_rows = self._filter_rows_by_cf(cat3_rows, clean_filters, ("source_dc",))
+            if "city" in clean_filters:
+                cat3_rows = self._cross_filter_cat3_by_dexter(cat3_rows, dexter_rows)
             if "category_3" in clean_filters:
                 cat_pairs = {
                     (
@@ -4627,11 +4642,11 @@ class SupabaseStore:
         leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
         leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
 
-        cat3_filter_keys = ("region", "city", "source_dc", "dexter")
+        cat3_filter_keys = ("region", "source_dc", "dexter")
         cat3_filters = {k: clean_filters[k] for k in cat3_filter_keys if k in clean_filters}
 
-        cat3_select = "report_date,region,city,source_dc,dexter,category_3,task_count"
-        need_dex = "data_status" in clean_filters
+        cat3_select = "report_date,region,source_dc,dexter,category_3,task_count"
+        need_dex = ("data_status" in clean_filters) or ("city" in clean_filters) or (dim == "dexter")
         dex_filter_keys = ("region", "city", "source_dc", "dexter", "data_status")
         dexter_filters = {k: clean_filters[k] for k in dex_filter_keys if k in clean_filters}
 
@@ -4698,13 +4713,25 @@ class SupabaseStore:
             dexter_rows = []
 
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
+        dexter_to_src = self._get_dc_mapping_code_maps()[2]
         cat3_rows = self._prepare_cat3_rows(
             raw_cat3_rows, by_dexter, by_source_dc, clean_filters, leg_filter
         )
 
-        if "data_status" in clean_filters:
+        city_by_dex: Dict[str, str] = {}
+        hier_by_src: Dict[str, Dict[str, str]] = {}
+        if need_dex:
+            for dr in dexter_rows:
+                dx_l = (_to_clean_str(dr.get("dexter")) or "").lower()
+                ct_v = _to_clean_str(dr.get("city"))
+                if dx_l and ct_v and dx_l not in city_by_dex:
+                    city_by_dex[dx_l] = ct_v
+        if dim == "dexter":
+            hier_by_src = self._load_dc_hierarchy_map()
+
+        if "data_status" in clean_filters or "city" in clean_filters:
             dexter_rows = self._filter_rows_by_cf(
-                self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc),
+                self._enrich_al_cl_rows(dexter_rows, by_dexter, by_source_dc, dexter_to_src),
                 clean_filters,
                 ("al", "cl"),
             )
@@ -4724,7 +4751,15 @@ class SupabaseStore:
             al = _to_clean_str(r.get("al")) or "Unassigned"
             src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
             dex = _to_clean_str(r.get("dexter")) or "Unassigned"
-            city = _to_clean_str(r.get("city")) or ""
+            city = (
+                _to_clean_str(r.get("city"))
+                or city_by_dex.get(dex.lower())
+                or (
+                    (hier_by_src.get(src_dc.lower()) or hier_by_src.get(normalize_dc_code(src_dc).lower()) or {}).get("city", "")
+                    if hier_by_src
+                    else ""
+                )
+            )
 
             if dim == "region":
                 entity = reg
@@ -4872,42 +4907,16 @@ class SupabaseStore:
 
         d1_rows: List[Dict[str, Any]] = []
         used_full_range = False
+        query_specs: List[Tuple[str, List[str], int]] = []
         if clean_cids and len(clean_cids) <= 800:
-            chunk_size = 100
-            for idx in range(0, len(clean_cids), chunk_size):
-                chunk = clean_cids[idx : idx + chunk_size]
-                d1_rows.extend(
-                    self._paginated_get(
-                        "d1_agent_view",
-                        params=self._build_query_params(
-                            start_date=start_date,
-                            end_date=end_date,
-                            filters={"casper_fhr_id": self._postgrest_in_expr(chunk)},
-                            select_cols=select_cols,
-                        ),
-                        order="report_date.asc,id.asc",
-                        limit=50000,
-                        offset=0,
-                    )
-                )
+            for idx in range(0, len(clean_cids), 100):
+                query_specs.append(("casper_fhr_id", clean_cids[idx : idx + 100], 50000))
+            if clean_names and len(clean_names) <= 150:
+                for idx in range(0, len(clean_names), 50):
+                    query_specs.append(("agent_name", clean_names[idx : idx + 50], 20000))
         elif is_scoped_names_only:
-            chunk_size = 50
-            for idx in range(0, len(clean_names), chunk_size):
-                chunk = clean_names[idx : idx + chunk_size]
-                d1_rows.extend(
-                    self._paginated_get(
-                        "d1_agent_view",
-                        params=self._build_query_params(
-                            start_date=start_date,
-                            end_date=end_date,
-                            filters={"agent_name": self._postgrest_in_expr(chunk)},
-                            select_cols=select_cols,
-                        ),
-                        order="report_date.asc,id.asc",
-                        limit=20000,
-                        offset=0,
-                    )
-                )
+            for idx in range(0, len(clean_names), 50):
+                query_specs.append(("agent_name", clean_names[idx : idx + 50], 20000))
         else:
             used_full_range = True
             d1_rows = self._paginated_get(
@@ -4922,25 +4931,28 @@ class SupabaseStore:
                 offset=0,
             )
 
-        if clean_names and not used_full_range and clean_cids and len(clean_cids) <= 800:
-            if len(clean_names) <= 150:
-                chunk_size = 50
-                for idx in range(0, len(clean_names), chunk_size):
-                    chunk = clean_names[idx : idx + chunk_size]
-                    d1_rows.extend(
-                        self._paginated_get(
-                            "d1_agent_view",
-                            params=self._build_query_params(
-                                start_date=start_date,
-                                end_date=end_date,
-                                filters={"agent_name": self._postgrest_in_expr(chunk)},
-                                select_cols=select_cols,
-                            ),
-                            order="report_date.asc,id.asc",
-                            limit=20000,
-                            offset=0,
-                        )
-                    )
+        if query_specs:
+            def _fetch_d1_chunk(spec: Tuple[str, List[str], int]) -> List[Dict[str, Any]]:
+                col_name, chunk_vals, chunk_limit = spec
+                return self._paginated_get(
+                    "d1_agent_view",
+                    params=self._build_query_params(
+                        start_date=start_date,
+                        end_date=end_date,
+                        filters={col_name: self._postgrest_in_expr(chunk_vals)},
+                        select_cols=select_cols,
+                    ),
+                    order="report_date.asc,id.asc",
+                    limit=chunk_limit,
+                    offset=0,
+                )
+
+            if len(query_specs) == 1:
+                d1_rows.extend(_fetch_d1_chunk(query_specs[0]))
+            else:
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    for batch in executor.map(_fetch_d1_chunk, query_specs):
+                        d1_rows.extend(batch)
 
         seen_keys: Set[Tuple[str, str, str, str]] = set()
         for r in d1_rows:
@@ -5131,7 +5143,19 @@ class SupabaseStore:
             tuple(clean_cids),
             tuple(na_names),
         )
-        hit, cached_maps = self._cache_get(maps_cache_key) if can_cache_maps else (False, None)
+        hit = False
+        cached_maps = None
+        if can_cache_maps and self._analytics_cache_ttl > 0 and not self._is_cache_bypassed():
+            now_m = time.monotonic()
+            with self._cache_lock:
+                entry = self._d1_period_maps_cache.get(maps_cache_key)
+                if entry is not None:
+                    exp, val = entry
+                    if now_m < exp:
+                        self._d1_period_maps_cache.move_to_end(maps_cache_key)
+                        hit, cached_maps = True, val
+                    else:
+                        self._d1_period_maps_cache.pop(maps_cache_key, None)
         if hit and cached_maps is not None:
             by_cid_dc, by_cid, by_name_dc = cached_maps
         else:
@@ -5166,8 +5190,13 @@ class SupabaseStore:
                     merged_cid.update(m2)
                     merged_name_dc.update(m3)
                 maps = (merged_cid_dc, merged_cid, merged_name_dc)
-            if can_cache_maps:
-                self._cache_set(maps_cache_key, maps)
+            if can_cache_maps and self._analytics_cache_ttl > 0:
+                exp = time.monotonic() + self._analytics_cache_ttl
+                with self._cache_lock:
+                    self._d1_period_maps_cache[maps_cache_key] = (exp, maps)
+                    self._d1_period_maps_cache.move_to_end(maps_cache_key)
+                    while len(self._d1_period_maps_cache) > 12:
+                        self._d1_period_maps_cache.popitem(last=False)
             by_cid_dc, by_cid, by_name_dc = maps
 
         period_dates = sorted(
@@ -5987,6 +6016,14 @@ class SupabaseStore:
                 acc[1] += ofp_r
 
         # Aggregate matched Category 3 counts across every hierarchy level
+        city_by_dex: Dict[str, str] = {}
+        for dr in dex_rows:
+            dx_l = (_to_clean_str(dr.get("dexter")) or "").lower()
+            ct_v = _to_clean_str(dr.get("city"))
+            if dx_l and ct_v and dx_l not in city_by_dex:
+                city_by_dex[dx_l] = ct_v
+        hier_by_src = self._load_dc_hierarchy_map()
+
         reg_b: Dict[str, Dict[str, Any]] = {}
         cl_b: Dict[str, Dict[str, Any]] = {}
         al_b: Dict[str, Dict[str, Any]] = {}
@@ -6005,7 +6042,11 @@ class SupabaseStore:
             al_k = _to_clean_str(r.get("al")) or "Unassigned"
             dc_k = _to_clean_str(r.get("source_dc")) or "Unassigned"
             dx_k = _to_clean_str(r.get("dexter")) or dc_k
-            city_k = _to_clean_str(r.get("city")) or ""
+            city_k = (
+                _to_clean_str(r.get("city"))
+                or city_by_dex.get(dx_k.lower())
+                or (hier_by_src.get(dc_k.lower()) or hier_by_src.get(normalize_dc_code(dc_k).lower()) or {}).get("city", "")
+            )
             dt_k = normalize_iso_date(r.get("report_date")) or ""
 
             rb = reg_b.setdefault(rg_k, {"region": rg_k, "task_count": 0, "_cls": set(), "_als": set(), "_dcs": set(), "_dexters": set()})
@@ -6714,7 +6755,8 @@ class SupabaseStore:
         )
 
         by_dexter, by_source_dc = self._load_dc_mapping_al_cl()
-        enriched = self._enrich_al_cl_rows(raw_rows, by_dexter, by_source_dc)
+        dexter_to_src = self._get_dc_mapping_code_maps()[2]
+        enriched = self._enrich_al_cl_rows(raw_rows, by_dexter, by_source_dc, dexter_to_src)
         filtered = self._filter_rows_by_cf(
             enriched, clean_filters, ("al", "cl", "category_3")
         )
@@ -7081,7 +7123,7 @@ class SupabaseStore:
             is_lean,
             want_daily,
         )
-        hit, base_data = self._cache_get(base_cache_key)
+        hit, base_data = (False, None) if want_daily else self._cache_get(base_cache_key)
         if not hit:
             period_defs: Dict[str, Tuple[str, str]] = {}
             fetch_start: Any = start_date
@@ -7128,6 +7170,7 @@ class SupabaseStore:
 
             # Build region / city / al / cl lookups consistently with Summary views
             by_dexter_cf, by_source_dc_cf = self._load_dc_mapping_al_cl()
+            dexter_to_src = self._get_dc_mapping_code_maps()[2]
             zone_by_dex: Dict[str, str] = {}
             zone_by_src: Dict[str, str] = {}
             for m in mapping_rows:
@@ -7246,8 +7289,10 @@ class SupabaseStore:
                 d_iso = normalize_iso_date(r.get("report_date"))
                 if not d_iso:
                     continue
-                src_dc = _to_clean_str(r.get("source_dc")) or "Unassigned"
-                dc_v = _to_clean_str(r.get("dc")) or src_dc
+                raw_src_dc = _to_clean_str(r.get("source_dc"))
+                dc_v = _to_clean_str(r.get("dc")) or raw_src_dc or "Unassigned"
+                canon_src = dexter_to_src.get(dc_v.lower()) if dc_v else None
+                src_dc = canon_src or raw_src_dc or "Unassigned"
                 casper = _to_clean_str(r.get("casper_fhr_id")) or "NA"
                 agent = _to_clean_str(r.get("agent_name"))
                 if not agent or agent.upper() == "NA":
@@ -7780,7 +7825,8 @@ class SupabaseStore:
                 "anchor_date": anchor_iso,
                 "daily_rows": daily_rows_out if want_daily else None,
             }
-            self._cache_set(base_cache_key, base_data)
+            if not want_daily:
+                self._cache_set(base_cache_key, base_data)
 
         agents_all = base_data["agents_all"]
         agents_sorted = self._sort_agent_analytics_rows(agents_all, norm_sort_by, norm_sort_dir)

@@ -101,7 +101,7 @@ def test_period_ei_matrix_3_periods_tracked_counts_and_no_agent_d1():
     res = store.get_period_ei_matrix(anchor_date="2026-12-26", include_agents=True)
     assert res["success"] is True
     assert res["anchor_date"] == "2026-12-26"
-    assert res["ingest_version"] == "2026-12-26:2026-12-27T01:00:00Z"
+    assert res["ingest_version"] == "2026-12-26:2026-12-27T01:00:00Z:e0"
     assert set(res["periods"].keys()) == {"today", "yesterday", "this_week"}
     assert "prev_week" not in res["periods"]
     # MUST NOT scan d1_agent_view when include_agents=True
@@ -205,7 +205,7 @@ def test_ingest_version_memo_and_auto_invalidation():
 
     store._session.request = fake_request
     v1 = store.get_ingest_version()
-    assert v1 == "2026-12-26:2026-12-27T01:00:00Z"
+    assert v1 == "2026-12-26:2026-12-27T01:00:00Z:e0"
     assert calls["runs"] == 1
 
     # Memoized hit does NOT call Supabase again
@@ -221,8 +221,17 @@ def test_ingest_version_memo_and_auto_invalidation():
     state["date"] = "2026-12-27"
     state["ts"] = "2026-12-28T01:00:00Z"
     v2 = store.get_ingest_version(force=True)
-    assert v2 == "2026-12-27:2026-12-28T01:00:00Z"
+    assert v2.startswith("2026-12-27:2026-12-28T01:00:00Z:e")
+    assert v2 != v1
     assert store._cache_get(("dummy_key",))[0] is False
+
+    # clear_analytics_cache() bumps _cache_epoch even when DB timestamp is unchanged
+    epoch_before = store._cache_epoch
+    store.clear_analytics_cache()
+    assert store._cache_epoch == epoch_before + 1
+    v3 = store.get_ingest_version()
+    assert v3 == f"2026-12-27:2026-12-28T01:00:00Z:e{store._cache_epoch}"
+    assert v3 != v2
 
 
 def test_http_etag_304_and_fresh_bypass(monkeypatch):

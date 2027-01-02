@@ -28,7 +28,11 @@ from core.logger import (
     print_job_error,
     log_job_message,
 )
-from core.supabase_store import SupabaseStore, clear_shared_analytics_cache
+from core.supabase_store import (
+    SupabaseStore,
+    clear_shared_analytics_cache,
+    get_supabase_store,
+)
 from generators import (
     generate_conversion_report,
     extract_report_date_from_agent_view,
@@ -44,6 +48,16 @@ log = logging.getLogger("conversion_report_server.jobs")
 active_jobs: Dict[str, Dict[str, Any]] = {}
 conversion_semaphore = threading.Semaphore(MAX_CONCURRENT_JOBS)
 _jobs_lock = threading.Lock()
+
+
+def _spawn_hot_snapshot_warm() -> None:
+    def _warm() -> None:
+        try:
+            get_supabase_store().warm_hot_snapshot()
+        except Exception as warm_err:
+            log.warning(f"Post-ingest hot snapshot warm failed (non-fatal): {warm_err}")
+
+    threading.Thread(target=_warm, name="hot-snapshot-warm", daemon=True).start()
 
 
 def _job_meta_path(job_id: str) -> Path:
@@ -301,7 +315,7 @@ def background_report_job(job_id: str, file_id: str, output_path: Path) -> None:
         if report_date:
             try:
                 conv_iso = SupabaseStore.normalize_iso_date(report_date)
-                conv_store = SupabaseStore()
+                conv_store = get_supabase_store()
                 if conv_iso and conv_store.is_configured():
                     from generators.e2e_task_generator import _load_conversion_views, _resolve_prefix
                     conv_prefix = _resolve_prefix(job.get("sub_type") or "sameday")
@@ -802,7 +816,7 @@ def background_e2e_task_job(
                 pass
         report_date_iso = SupabaseStore.normalize_iso_date(report_date)
 
-        store = SupabaseStore()
+        store = get_supabase_store()
         table_sink = None
         dc_hierarchy_fallback: Optional[Dict[str, Tuple[str, ...]]] = None
         dc_view_fallback = None
@@ -972,6 +986,7 @@ def background_e2e_task_job(
                     job["supabase_counts"] = supabase_counts
                     job["supabase_dates"] = persisted_dates
                     clear_shared_analytics_cache()
+                    _spawn_hot_snapshot_warm()
                     log_job_message(
                         job_id,
                         f"Supabase sync saved ({', '.join(persisted_dates)}): {supabase_counts}",
