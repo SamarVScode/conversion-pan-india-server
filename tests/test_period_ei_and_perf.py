@@ -472,6 +472,50 @@ def test_warm_hot_snapshot_orders_cat3_newest_first():
     assert cat_orders == ["report_date.desc,dexter.asc,category_3.asc"]
 
 
+def test_warm_hot_snapshot_defaults_to_7_days_and_1d_prewarm():
+    from config.settings import HOT_SNAPSHOT_DAYS
+
+    assert HOT_SNAPSHOT_DAYS == 7
+
+    store = _make_store()
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "status": "done"}])
+        return _make_resp([])
+
+    store._session.request = fake_request
+
+    matrix_calls = []
+    summary_calls = []
+    orig_matrix = store.get_period_ei_matrix
+    orig_summary = store.get_escalation_summary
+
+    def spy_matrix(*args, **kwargs):
+        matrix_calls.append(kwargs)
+        return orig_matrix(*args, **kwargs)
+
+    def spy_summary(*args, **kwargs):
+        summary_calls.append(kwargs)
+        return orig_summary(*args, **kwargs)
+
+    store.get_period_ei_matrix = spy_matrix
+    store.get_escalation_summary = spy_summary
+
+    status = store.warm_hot_snapshot(force=True)
+    assert status["snapshot_start_date"] == "2026-12-20"
+    assert status["snapshot_end_date"] == "2026-12-26"
+    assert matrix_calls == [{"anchor_date": "2026-12-26", "include_agents": False}]
+    assert summary_calls == [
+        {"start_date": "2026-12-26", "end_date": "2026-12-26", "compact": True}
+    ]
+
+    # Explicit days override is respected without clamping to 14
+    override_status = store.warm_hot_snapshot(days=3, force=True)
+    assert override_status["snapshot_start_date"] == "2026-12-24"
+    assert override_status["snapshot_end_date"] == "2026-12-26"
+
+
 def test_agent_analytics_lean_chunked_period_ei_and_ram_cache(monkeypatch):
     import requests
     from fastapi.testclient import TestClient

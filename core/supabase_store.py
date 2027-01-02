@@ -716,7 +716,7 @@ class SupabaseStore:
         if not self.is_configured() or self._analytics_cache_ttl <= 0:
             return {"warm": False, "reason": "unconfigured_or_disabled"}
 
-        win_days = max(14, int(days if days is not None else HOT_SNAPSHOT_DAYS))
+        win_days = max(1, int(days if days is not None else HOT_SNAPSHOT_DAYS))
         now = time.monotonic()
         with self._cache_lock:
             snap = self._hot_snapshot
@@ -824,14 +824,10 @@ class SupabaseStore:
                 f"Hot snapshot warm ({start_iso}..{anchor_iso}): "
                 f"dexter={len(dex_rows)}, cat3={len(cat_rows)} in {elapsed}s"
             )
-            # Pre-compute the two hottest default views so the very first browser load is <20ms
+            # Pre-compute Overview's default 1D views so the very first browser load is <20ms
             try:
                 self.get_period_ei_matrix(anchor_date=anchor_iso, include_agents=False)
-                diff_to_sun = (end_dt.weekday() + 1) % 7
-                wk_sun = (end_dt - timedelta(days=diff_to_sun)).isoformat()
-                wk_sat = (end_dt - timedelta(days=diff_to_sun) + timedelta(days=6)).isoformat()
-                self.get_escalation_summary(start_date=wk_sun, end_date=wk_sat)
-                self.get_escalation_summary(start_date=anchor_iso, end_date=anchor_iso)
+                self.get_escalation_summary(start_date=anchor_iso, end_date=anchor_iso, compact=True)
             except Exception as exc:
                 log.warning(f"Hot snapshot post-warm failed (non-fatal): {exc}")
             return {"warm": True, "reused": False, "elapsed_seconds": elapsed, **self.get_cache_status()}
