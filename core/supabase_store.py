@@ -4843,10 +4843,18 @@ class SupabaseStore:
                 if c and c.strip() and c.strip().upper() != "NA"
             }
         )
+        clean_names = sorted(
+            {
+                n.strip()
+                for n in (agent_names or [])
+                if n and n.strip() and n.strip().upper() != "NA"
+            }
+        )
+        is_scoped_names_only = (not clean_cids) and bool(clean_names) and len(clean_names) <= 150
 
         # Reuse cached full-range map when available (turns 3–8s HTTPS scans into <5ms hits)
         full_cache_key = (s_iso, e_iso)
-        if s_iso and e_iso and (not clean_cids or len(clean_cids) > 800):
+        if s_iso and e_iso and (not clean_cids or len(clean_cids) > 800) and not is_scoped_names_only:
             with self._cache_lock:
                 cache = getattr(self, "_d1_agent_maps_cache", None)
                 if cache is not None:
@@ -4882,6 +4890,24 @@ class SupabaseStore:
                         offset=0,
                     )
                 )
+        elif is_scoped_names_only:
+            chunk_size = 50
+            for idx in range(0, len(clean_names), chunk_size):
+                chunk = clean_names[idx : idx + chunk_size]
+                d1_rows.extend(
+                    self._paginated_get(
+                        "d1_agent_view",
+                        params=self._build_query_params(
+                            start_date=start_date,
+                            end_date=end_date,
+                            filters={"agent_name": self._postgrest_in_expr(chunk)},
+                            select_cols=select_cols,
+                        ),
+                        order="report_date.asc,id.asc",
+                        limit=20000,
+                        offset=0,
+                    )
+                )
         else:
             used_full_range = True
             d1_rows = self._paginated_get(
@@ -4896,9 +4922,8 @@ class SupabaseStore:
                 offset=0,
             )
 
-        if agent_names and not used_full_range and clean_cids and len(clean_cids) <= 800:
-            clean_names = sorted({n.strip() for n in agent_names if n and n.strip() and n.strip().upper() != "NA"})
-            if clean_names and len(clean_names) <= 150:
+        if clean_names and not used_full_range and clean_cids and len(clean_cids) <= 800:
+            if len(clean_names) <= 150:
                 chunk_size = 50
                 for idx in range(0, len(clean_names), chunk_size):
                     chunk = clean_names[idx : idx + chunk_size]
@@ -5036,6 +5061,200 @@ class SupabaseStore:
         }
         return period_defs, min(this_sun, yest_dt).isoformat(), anchor_iso
 
+    def _enrich_agents_period_ofd_ofp(
+        self,
+        agents: List[Dict[str, Any]],
+        anchor_iso: str,
+        period_defs: Dict[str, Tuple[str, str]],
+        p_start: str,
+        p_end: str,
+        dc_field: str = "dexter",
+        clone: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """
+        Attach scoped raw `ofd` and `ofp` counts from `d1_agent_view` to each returned
+        agent's `period_ei` cells (`today`, `yesterday`, `this_week`).
+
+        NEVER computes or attaches individual agent `fwd_ei` or `rev_ei`.
+        NEVER scans the full `d1_agent_view` table: queries are strictly scoped to the
+        unique non-`NA` `casper_fhr_id`s (and `agent_name`s for `NA` rows) of `agents`.
+        """
+        if not agents:
+            return agents
+
+        target_agents: List[Dict[str, Any]] = []
+        for ag in agents:
+            ag_copy = dict(ag) if clone else ag
+            raw_pei = ag.get("period_ei") if isinstance(ag.get("period_ei"), dict) else {}
+            new_pei: Dict[str, Dict[str, Any]] = {}
+            for pk in period_defs:
+                src_cell = raw_pei.get(pk) if isinstance(raw_pei.get(pk), dict) else {}
+                cell = dict(src_cell) if clone else src_cell
+                cell.pop("fwd_ei", None)
+                cell.pop("rev_ei", None)
+                cell["ofd"] = 0
+                cell["ofp"] = 0
+                new_pei[pk] = cell
+            ag_copy["period_ei"] = new_pei
+            target_agents.append(ag_copy)
+
+        if not self.is_configured():
+            return target_agents
+
+        clean_cids = sorted(
+            {
+                cid
+                for cid in ((_to_clean_str(ag.get("casper_fhr_id")) or "") for ag in target_agents)
+                if cid and cid.upper() != "NA"
+            }
+        )
+        na_names = sorted(
+            {
+                nm
+                for nm in (
+                    (_to_clean_str(ag.get("agent_name")) or "")
+                    for ag in target_agents
+                    if (_to_clean_str(ag.get("casper_fhr_id")) or "NA").upper() == "NA"
+                )
+                if nm and nm.upper() != "NA"
+            }
+        )
+        if not clean_cids and not na_names:
+            return target_agents
+
+        can_cache_maps = len(clean_cids) <= 800 and len(na_names) <= 150
+        maps_cache_key = (
+            "_d1_period_ofd_ofp",
+            anchor_iso,
+            p_start,
+            p_end,
+            tuple(clean_cids),
+            tuple(na_names),
+        )
+        hit, cached_maps = self._cache_get(maps_cache_key) if can_cache_maps else (False, None)
+        if hit and cached_maps is not None:
+            by_cid_dc, by_cid, by_name_dc = cached_maps
+        else:
+            if len(clean_cids) <= 800 and len(na_names) <= 150:
+                maps = self._load_d1_agent_ofd_ofp_maps(
+                    start_date=p_start,
+                    end_date=p_end,
+                    casper_ids=clean_cids,
+                    agent_names=na_names or None,
+                )
+            else:
+                merged_cid_dc: Dict[Tuple[str, str, str], Tuple[int, int]] = {}
+                merged_cid: Dict[Tuple[str, str], Tuple[int, int]] = {}
+                merged_name_dc: Dict[Tuple[str, str, str], Tuple[int, int]] = {}
+                for i in range(0, len(clean_cids), 500):
+                    m1, m2, m3 = self._load_d1_agent_ofd_ofp_maps(
+                        start_date=p_start,
+                        end_date=p_end,
+                        casper_ids=clean_cids[i : i + 500],
+                    )
+                    merged_cid_dc.update(m1)
+                    merged_cid.update(m2)
+                    merged_name_dc.update(m3)
+                for i in range(0, len(na_names), 150):
+                    m1, m2, m3 = self._load_d1_agent_ofd_ofp_maps(
+                        start_date=p_start,
+                        end_date=p_end,
+                        casper_ids=[],
+                        agent_names=na_names[i : i + 150],
+                    )
+                    merged_cid_dc.update(m1)
+                    merged_cid.update(m2)
+                    merged_name_dc.update(m3)
+                maps = (merged_cid_dc, merged_cid, merged_name_dc)
+            if can_cache_maps:
+                self._cache_set(maps_cache_key, maps)
+            by_cid_dc, by_cid, by_name_dc = maps
+
+        period_dates = sorted(
+            {
+                k[0]
+                for mp in (by_cid_dc, by_cid, by_name_dc)
+                for k in mp.keys()
+                if p_start <= k[0] <= p_end
+            }
+        )
+        if not period_dates:
+            return target_agents
+
+        date_pks = {
+            d_iso: [pk for pk, (ps, pe) in period_defs.items() if ps <= d_iso <= pe]
+            for d_iso in period_dates
+        }
+        claimed_cid_dc: Set[Tuple[str, str, str]] = set()
+        claimed_cid: Set[Tuple[str, str]] = set()
+        claimed_name_dc: Set[Tuple[str, str, str]] = set()
+        exact_matched: Set[Tuple[str, int]] = set()
+
+        # Pass 1: exact (d_iso, casper_fhr_id, dc.lower()) matches first
+        for d_iso in period_dates:
+            pks = date_pks[d_iso]
+            if not pks:
+                continue
+            for idx, ag in enumerate(target_agents):
+                cid = (_to_clean_str(ag.get("casper_fhr_id")) or "").strip()
+                if not cid or cid.upper() == "NA":
+                    continue
+                dc_val = (_to_clean_str(ag.get(dc_field)) or "").strip()
+                if (d_iso, cid, dc_val.lower()) not in by_cid_dc:
+                    continue
+                nm = (_to_clean_str(ag.get("agent_name")) or "").strip()
+                ofd_v, ofp_v = self._match_agent_day_ofd_ofp(
+                    d_iso,
+                    cid,
+                    nm,
+                    dc_val,
+                    by_cid_dc,
+                    by_cid,
+                    by_name_dc,
+                    claimed_cid_dc,
+                    claimed_cid,
+                    claimed_name_dc,
+                )
+                exact_matched.add((d_iso, idx))
+                if ofd_v or ofp_v:
+                    p_ei = ag["period_ei"]
+                    for pk in pks:
+                        cell = p_ei[pk]
+                        cell["ofd"] += int(ofd_v)
+                        cell["ofp"] += int(ofp_v)
+
+        # Pass 2: fallback (d_iso, casper_fhr_id) and (d_iso, agent_name.lower(), dc.lower())
+        for d_iso in period_dates:
+            pks = date_pks[d_iso]
+            if not pks:
+                continue
+            for idx, ag in enumerate(target_agents):
+                if (d_iso, idx) in exact_matched:
+                    continue
+                cid = (_to_clean_str(ag.get("casper_fhr_id")) or "").strip()
+                nm = (_to_clean_str(ag.get("agent_name")) or "").strip()
+                dc_val = (_to_clean_str(ag.get(dc_field)) or "").strip()
+                ofd_v, ofp_v = self._match_agent_day_ofd_ofp(
+                    d_iso,
+                    cid,
+                    nm,
+                    dc_val,
+                    by_cid_dc,
+                    by_cid,
+                    by_name_dc,
+                    claimed_cid_dc,
+                    claimed_cid,
+                    claimed_name_dc,
+                )
+                if ofd_v or ofp_v:
+                    p_ei = ag["period_ei"]
+                    for pk in pks:
+                        cell = p_ei[pk]
+                        cell["ofd"] += int(ofd_v)
+                        cell["ofp"] += int(ofp_v)
+
+        return target_agents
+
     def _build_top_agents(
         self,
         start_date: Any = None,
@@ -5091,6 +5310,8 @@ class SupabaseStore:
 
         def _empty_pcell() -> Dict[str, int]:
             return {
+                "ofd": 0,
+                "ofp": 0,
                 "fwd": 0,
                 "rev": 0,
                 "total": 0,
@@ -5214,6 +5435,15 @@ class SupabaseStore:
                     "period_ei": p_ei,
                 }
             )
+        out = self._enrich_agents_period_ofd_ofp(
+            out,
+            anchor_iso=anchor_iso,
+            period_defs=period_defs,
+            p_start=p_start,
+            p_end=p_end,
+            dc_field="dexter",
+            clone=False,
+        )
         return self._cache_set(cache_key, out)
 
     def get_escalation_hub_detail(
@@ -6922,6 +7152,8 @@ class SupabaseStore:
 
             def _empty_pcell() -> Dict[str, int]:
                 return {
+                    "ofd": 0,
+                    "ofp": 0,
                     "fwd": 0,
                     "rev": 0,
                     "total": 0,
@@ -7555,6 +7787,17 @@ class SupabaseStore:
         total_count = len(agents_sorted)
         agents_out = agents_sorted[safe_offset : safe_offset + safe_limit]
         has_more = (safe_offset + len(agents_out)) < total_count
+        if want_period_ei and anchor_iso and agents_out:
+            period_defs_out, p_start_out, p_end_out = self._period_defs_for_anchor(anchor_iso)
+            agents_out = self._enrich_agents_period_ofd_ofp(
+                agents_out,
+                anchor_iso=anchor_iso,
+                period_defs=period_defs_out,
+                p_start=p_start_out,
+                p_end=p_end_out,
+                dc_field="dc",
+                clone=True,
+            )
 
         payload_out: Dict[str, Any] = {
             "success": True,

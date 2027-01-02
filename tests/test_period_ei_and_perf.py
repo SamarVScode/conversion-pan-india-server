@@ -278,7 +278,6 @@ def test_http_etag_304_and_fresh_bypass(monkeypatch):
     finally:
         reset_shared_supabase_store()
 
-
 def test_escalation_summary_and_fresh_cache_bypass():
     store = _make_store()
     calls = {"dex": 0}
@@ -688,9 +687,9 @@ def test_agent_analytics_lean_chunked_period_ei_and_ram_cache(monkeypatch):
     for omitted in ("cat3_counts", "periods", "ofd", "ofp", "fwd_task_per_1k", "rev_task_per_1k"):
         assert omitted not in ag
     assert ag["period_ei"] == {
-        "today": {"fwd": 1, "rev": 0, "total": 1, "imd_count": 1, "pndwh_count": 0, "delayed_3bd_count": 2},
-        "yesterday": {"fwd": 0, "rev": 0, "total": 0, "imd_count": 0, "pndwh_count": 0, "delayed_3bd_count": 0},
-        "this_week": {"fwd": 5, "rev": 2, "total": 7, "imd_count": 1, "pndwh_count": 1, "delayed_3bd_count": 5},
+        "today": {"ofd": 0, "ofp": 0, "fwd": 1, "rev": 0, "total": 1, "imd_count": 1, "pndwh_count": 0, "delayed_3bd_count": 2},
+        "yesterday": {"ofd": 0, "ofp": 0, "fwd": 0, "rev": 0, "total": 0, "imd_count": 0, "pndwh_count": 0, "delayed_3bd_count": 0},
+        "this_week": {"ofd": 0, "ofp": 0, "fwd": 5, "rev": 2, "total": 7, "imd_count": 1, "pndwh_count": 1, "delayed_3bd_count": 5},
     }
 
     # Re-sort and slice page from RAM cache -> MUST NOT hit Supabase again!
@@ -752,7 +751,6 @@ def test_agent_analytics_lean_chunked_period_ei_and_ram_cache(monkeypatch):
         assert body["agents"][0]["period_ei"]["this_week"]["total"] == 9
     finally:
         reset_shared_supabase_store()
-
 
 def test_build_top_agents_attaches_period_ei_and_fresh_preserves_code_maps():
     store = _make_store()
@@ -817,9 +815,9 @@ def test_build_top_agents_attaches_period_ei_and_fresh_preserves_code_maps():
     assert top[0]["imd_count"] == 2
     assert top[0]["delayed_3bd_count"] == 1
     assert top[0]["period_ei"] == {
-        "today": {"fwd": 2, "rev": 1, "total": 3, "imd_count": 2, "pndwh_count": 0, "delayed_3bd_count": 1},
-        "yesterday": {"fwd": 1, "rev": 2, "total": 3, "imd_count": 0, "pndwh_count": 2, "delayed_3bd_count": 0},
-        "this_week": {"fwd": 3, "rev": 3, "total": 6, "imd_count": 2, "pndwh_count": 2, "delayed_3bd_count": 1},
+        "today": {"ofd": 0, "ofp": 0, "fwd": 2, "rev": 1, "total": 3, "imd_count": 2, "pndwh_count": 0, "delayed_3bd_count": 1},
+        "yesterday": {"ofd": 0, "ofp": 0, "fwd": 1, "rev": 2, "total": 3, "imd_count": 0, "pndwh_count": 2, "delayed_3bd_count": 0},
+        "this_week": {"ofd": 0, "ofp": 0, "fwd": 3, "rev": 3, "total": 6, "imd_count": 2, "pndwh_count": 2, "delayed_3bd_count": 1},
     }
 
     # fresh=1 MUST preserve _get_dc_mapping_code_maps() canonical remapping (DEL -> GRM)
@@ -950,7 +948,6 @@ def test_escalation_hub_weekly_chunked_search_and_ram_cache(monkeypatch):
     finally:
         reset_shared_supabase_store()
 
-
 def test_category_3_detail_lean_top_agents_capped_50_with_period_ei(monkeypatch):
     import requests
     from fastapi.testclient import TestClient
@@ -1072,7 +1069,6 @@ def test_category_3_detail_lean_top_agents_capped_50_with_period_ei(monkeypatch)
     finally:
         reset_shared_supabase_store()
 
-
 def test_escalation_summary_compact_trims_zero_noise_and_keeps_required_fields(monkeypatch):
     import requests
     from fastapi.testclient import TestClient
@@ -1170,3 +1166,209 @@ def test_escalation_summary_compact_trims_zero_noise_and_keeps_required_fields(m
         assert d_map["GRM-UBL"]["imd_count"] == 2
     finally:
         reset_shared_supabase_store()
+
+
+def test_agent_period_ei_d1_ofd_ofp_scoped_no_double_count_no_ei():
+    store = _make_store()
+    mapping = [
+        {"dc_code": "GRM-UBL", "source_dc": "GRM", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
+    ]
+    # Anchor = 2026-12-26 (Saturday). Sun-Sat this_week = 2026-12-20..2026-12-26, yesterday = 2026-12-25.
+    at_rows = [
+        # Agent 1 (101, Aman): TWO task rows on 2026-12-26 (must NOT double-count d1_agent_view!)
+        {
+            "report_date": "2026-12-26",
+            "casper_fhr_id": "101",
+            "agent_name": "Aman",
+            "source_dc": "GRM",
+            "dc": "GRM-UBL",
+            "forward_task": 3,
+            "reverse_task": 1,
+            "total_task": 4,
+            "cat3_counts": {"Incorrectly Marked Delivered": 2},
+        },
+        {
+            "report_date": "2026-12-26",
+            "casper_fhr_id": "101",
+            "agent_name": "Aman",
+            "source_dc": "GRM",
+            "dc": "GRM-UBL",
+            "forward_task": 2,
+            "reverse_task": 1,
+            "total_task": 3,
+            "cat3_counts": {"Picked Up Not Delivered To WH": 1},
+        },
+        # Agent 2 (NA, Ramesh): NA casper_fhr_id matched by agent_name + dc
+        {
+            "report_date": "2026-12-26",
+            "casper_fhr_id": "NA",
+            "agent_name": "Ramesh",
+            "source_dc": "GRM",
+            "dc": "GRM-UBL",
+            "forward_task": 5,
+            "reverse_task": 0,
+            "total_task": 5,
+            "cat3_counts": {"Incorrectly Marked Delivered": 3},
+        },
+        # Agent 3 (103, Excluded): lower task count, must NOT be queried when limit=2
+        {
+            "report_date": "2026-12-26",
+            "casper_fhr_id": "103",
+            "agent_name": "Excluded",
+            "source_dc": "GRM",
+            "dc": "GRM-UBL",
+            "forward_task": 1,
+            "reverse_task": 0,
+            "total_task": 1,
+            "cat3_counts": {"Incorrectly Marked Delivered": 1},
+        },
+    ]
+    d1_rows = [
+        # Duplicate row for Aman on 2026-12-26 must be deduped inside _load_d1_agent_ofd_ofp_maps
+        {"report_date": "2026-12-26", "casper_fhr_id": "101", "agent_name": "Aman", "dc": "GRM-UBL", "ofd": 120, "ofp": 25},
+        {"report_date": "2026-12-26", "casper_fhr_id": "101", "agent_name": "Aman", "dc": "GRM-UBL", "ofd": 120, "ofp": 25},
+        # Aman delivered yesterday even with 0 escalation tasks -> included in yesterday & this_week
+        {"report_date": "2026-12-25", "casper_fhr_id": "101", "agent_name": "Aman", "dc": "GRM-UBL", "ofd": 80, "ofp": 15},
+        # Aman delivered earlier this week (Mon 2026-12-21)
+        {"report_date": "2026-12-21", "casper_fhr_id": "101", "agent_name": "Aman", "dc": "GRM-UBL", "ofd": 200, "ofp": 40},
+        # NA agent Ramesh matched by name+dc on today
+        {"report_date": "2026-12-26", "casper_fhr_id": "NA", "agent_name": "Ramesh", "dc": "GRM-UBL", "ofd": 90, "ofp": 10},
+        # Excluded agent 103
+        {"report_date": "2026-12-26", "casper_fhr_id": "103", "agent_name": "Excluded", "dc": "GRM-UBL", "ofd": 999, "ofp": 999},
+    ]
+    d1_calls = []
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "created_at": "2026-12-27T01:00:00Z", "status": "done"}])
+        if url.endswith("/dc_mapping"):
+            return _make_resp(mapping)
+        if url.endswith("/dc_hierarchy"):
+            return _make_resp([{"source_dc": "GRM", "region": "North", "city": "Gurgaon", "al": "AL1", "cl": "CL1"}])
+        if url.endswith("/e2e_agent_tasks"):
+            return _make_resp(at_rows)
+        if url.endswith("/d1_agent_view"):
+            d1_calls.append(dict(params or []))
+            return _make_resp(d1_rows)
+        return _make_resp([])
+
+    store._session.request = fake_request
+
+    # 1. get_agent_analytics sliced to top 2 agents -> ONLY cid=101 and agent_name=Ramesh queried (NOT 103!)
+    res = store.get_agent_analytics(
+        start_date="2026-12-26",
+        end_date="2026-12-26",
+        lean=True,
+        include_period_ei=True,
+        anchor_date="2026-12-26",
+        offset=0,
+        limit=2,
+        sort_by="total_task",
+        sort_dir="desc",
+    )
+    assert [a["agent_name"] for a in res["agents"]] == ["Aman", "Ramesh"]
+    assert len(d1_calls) == 2
+    cid_queries = [p.get("casper_fhr_id") for p in d1_calls if "casper_fhr_id" in p]
+    name_queries = [p.get("agent_name") for p in d1_calls if "agent_name" in p]
+    assert cid_queries == ["in.(101)"]
+    assert name_queries == ["in.(Ramesh)"]
+    for p in d1_calls:
+        assert p.get("report_date") in (None, "gte.2026-12-20", "lte.2026-12-26")
+
+    aman = res["agents"][0]
+    assert aman["period_ei"] == {
+        "today": {"ofd": 120, "ofp": 25, "fwd": 5, "rev": 2, "total": 7, "imd_count": 2, "pndwh_count": 1, "delayed_3bd_count": 0},
+        "yesterday": {"ofd": 80, "ofp": 15, "fwd": 0, "rev": 0, "total": 0, "imd_count": 0, "pndwh_count": 0, "delayed_3bd_count": 0},
+        "this_week": {"ofd": 400, "ofp": 80, "fwd": 5, "rev": 2, "total": 7, "imd_count": 2, "pndwh_count": 1, "delayed_3bd_count": 0},
+    }
+    ramesh = res["agents"][1]
+    assert ramesh["period_ei"]["today"]["ofd"] == 90
+    assert ramesh["period_ei"]["today"]["ofp"] == 10
+    assert ramesh["period_ei"]["yesterday"]["ofd"] == 0
+    assert ramesh["period_ei"]["yesterday"]["ofp"] == 0
+    assert ramesh["period_ei"]["this_week"]["ofd"] == 90
+    assert ramesh["period_ei"]["this_week"]["ofp"] == 10
+
+    # STRICT: No individual agent EI anywhere!
+    for ag in res["agents"]:
+        assert ag.get("fwd_task_per_1k") is None
+        assert ag.get("rev_task_per_1k") is None
+        for pk in ("today", "yesterday", "this_week"):
+            cell = ag["period_ei"][pk]
+            assert isinstance(cell["ofd"], int)
+            assert isinstance(cell["ofp"], int)
+            assert "fwd_ei" not in cell
+            assert "rev_ei" not in cell
+
+    # Repeat same page -> hits bounded RAM cache (no new d1_agent_view calls!)
+    store.get_agent_analytics(
+        start_date="2026-12-26",
+        end_date="2026-12-26",
+        lean=True,
+        include_period_ei=True,
+        anchor_date="2026-12-26",
+        offset=0,
+        limit=2,
+        sort_by="total_task",
+        sort_dir="desc",
+    )
+    assert len(d1_calls) == 2
+
+    # Cached base_data["agents_all"] must NOT have been mutated in place
+    base_hit = next(
+        v[1] for k, v in store._analytics_cache.items() if k[0] == "get_agent_analytics_base"
+    )
+    for raw_ag in base_hit["agents_all"]:
+        for pk in ("today", "yesterday", "this_week"):
+            assert raw_ag["period_ei"][pk]["ofd"] == 0
+            assert raw_ag["period_ei"][pk]["ofp"] == 0
+
+    # 2. _build_top_agents also enriches ONLY the returned slice and never emits EI
+    d1_calls.clear()
+    store.clear_analytics_cache()
+    top = store._build_top_agents(
+        start_date="2026-12-26",
+        end_date="2026-12-26",
+        dexter="GRM-UBL",
+        limit=1,
+        anchor_date="2026-12-26",
+    )
+    assert len(top) == 1
+    assert top[0]["agent_name"] == "Aman"
+    assert len(d1_calls) == 1
+    assert d1_calls[0].get("casper_fhr_id") == "in.(101)"
+    assert top[0]["period_ei"]["today"]["ofd"] == 120
+    assert top[0]["period_ei"]["yesterday"]["ofd"] == 80
+    assert top[0]["period_ei"]["this_week"]["ofd"] == 400
+    assert top[0]["period_ei"]["this_week"]["ofp"] == 80
+    assert top[0]["fwd_task_per_1k"] is None
+    assert top[0]["rev_task_per_1k"] is None
+    for pk in ("today", "yesterday", "this_week"):
+        assert "fwd_ei" not in top[0]["period_ei"][pk]
+        assert "rev_ei" not in top[0]["period_ei"][pk]
+
+    # 3. NA-only page must scope by agent_name=in.(...) — NEVER full-table scan!
+    d1_calls.clear()
+    store.clear_analytics_cache()
+    na_only_res = store.get_agent_analytics(
+        start_date="2026-12-26",
+        end_date="2026-12-26",
+        lean=True,
+        include_period_ei=True,
+        anchor_date="2026-12-26",
+        filters={"q": "Ramesh"},
+        offset=0,
+        limit=10,
+    )
+    assert [a["agent_name"] for a in na_only_res["agents"]] == ["Ramesh"]
+    assert len(d1_calls) == 1
+    assert "casper_fhr_id" not in d1_calls[0]
+    assert d1_calls[0].get("agent_name") == "in.(Ramesh)"
+    assert na_only_res["agents"][0]["period_ei"]["today"]["ofd"] == 90
+    assert na_only_res["agents"][0]["period_ei"]["today"]["ofp"] == 10
+
+    # 4. warm_hot_snapshot must NOT touch d1_agent_view
+    d1_calls.clear()
+    store.warm_hot_snapshot(days=7, force=True)
+    assert d1_calls == []
+
