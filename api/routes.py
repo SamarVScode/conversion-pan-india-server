@@ -897,6 +897,7 @@ async def get_e2e_escalation_summary(
     data_status: Optional[str] = Query(None),
     category_3: Optional[str] = Query(None),
     leg: Optional[str] = Query(None),
+    compact: bool = Query(False),
     fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
@@ -924,6 +925,7 @@ async def get_e2e_escalation_summary(
         start_date=start_date,
         end_date=end_date,
         filters=clean_filters,
+        compact=compact,
     )
     return await _cached_json_response(request, payload, store, fresh)
 
@@ -1108,6 +1110,9 @@ async def get_e2e_escalation_hub_weekly(
     dexter: Optional[str] = Query(None),
     data_status: Optional[str] = Query(None),
     leg: Optional[str] = Query(None),
+    limit: Optional[int] = Query(None, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
+    q: Optional[str] = Query(None),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
     store = _get_configured_supabase_store()
@@ -1130,6 +1135,9 @@ async def get_e2e_escalation_hub_weekly(
             start_date=start_date,
             end_date=end_date,
             filters=clean_filters,
+            limit=limit,
+            offset=offset,
+            q=q,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1590,6 +1598,7 @@ async def get_e2e_category_3_detail(
     source_dc: Optional[str] = Query(None),
     dexter: Optional[str] = Query(None),
     raw_limit: int = Query(500, ge=0, le=2000),
+    anchor_date: Optional[str] = Query(None),
     fresh: bool = Query(False),
     x_api_key: Optional[str] = Depends(verify_api_key),
 ):
@@ -1617,6 +1626,7 @@ async def get_e2e_category_3_detail(
             end_date=end_date,
             filters=clean_filters,
             raw_limit=raw_limit,
+            anchor_date=anchor_date,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

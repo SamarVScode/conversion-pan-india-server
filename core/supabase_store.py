@@ -4113,6 +4113,7 @@ class SupabaseStore:
         start_date: Any = None,
         end_date: Any = None,
         filters: Optional[Dict[str, Any]] = None,
+        compact: bool = False,
     ) -> Dict[str, Any]:
         """
         Aggregate `e2e_task_per_1k`, `e2e_dexter_task_per_1k`, and
@@ -4120,7 +4121,47 @@ class SupabaseStore:
         `summary`, `by_region`, `by_cl`, `by_al`, `by_source_dc`, `by_dexter`,
         `by_category_3`, `daily_trend`, `weekly_trend`, `monthly_trend`,
         `region_daily_trend`, and `cat3_daily_trend` (strictly excluding `DELAYED_DELIVERY`).
+
+        When `compact=True`, `by_dexter` rows omit redundant fields (`city`, and
+        zero-valued `imd_count`, `pndwh_count`, `top_category_count`) while keeping
+        every row and required summary/filter field.
         """
+        def _compact_response(payload: Dict[str, Any]) -> Dict[str, Any]:
+            if not compact:
+                return payload
+            slim_dexter: List[Dict[str, Any]] = []
+            for r in payload.get("by_dexter", []):
+                fwd_ei = r.get("fwd_task_per_1k")
+                rev_ei = r.get("rev_task_per_1k")
+                row: Dict[str, Any] = {
+                    "region": r.get("region", ""),
+                    "cl": r.get("cl", ""),
+                    "al": r.get("al", ""),
+                    "source_dc": r.get("source_dc", ""),
+                    "dexter": r.get("dexter", ""),
+                    "data_status": r.get("data_status", ""),
+                    "is_parent_dc": bool(r.get("is_parent_dc")),
+                    "ofd": r.get("ofd", 0),
+                    "forward_task": r.get("forward_task", 0),
+                    "ofp": r.get("ofp", 0),
+                    "reverse_task": r.get("reverse_task", 0),
+                    "fwd_task_per_1k": round(fwd_ei, 2) if isinstance(fwd_ei, float) else fwd_ei,
+                    "rev_task_per_1k": round(rev_ei, 2) if isinstance(rev_ei, float) else rev_ei,
+                    "total_tasks": r.get("total_tasks", 0),
+                    "top_category_3": r.get("top_category_3", ""),
+                }
+                imd_v = r.get("imd_count") or 0
+                if imd_v:
+                    row["imd_count"] = imd_v
+                pndwh_v = r.get("pndwh_count") or 0
+                if pndwh_v:
+                    row["pndwh_count"] = pndwh_v
+                top_cnt_v = r.get("top_category_count") or 0
+                if top_cnt_v:
+                    row["top_category_count"] = top_cnt_v
+                slim_dexter.append(row)
+            return {**payload, "by_dexter": slim_dexter}
+
         empty_summary = self._empty_escalation_summary_kpis()
         if not self.is_configured():
             return {
@@ -4150,7 +4191,7 @@ class SupabaseStore:
         )
         hit, cached = self._cache_get(cache_key)
         if hit:
-            return cached
+            return _compact_response(cached)
         leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
         leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
 
@@ -4525,7 +4566,7 @@ class SupabaseStore:
         monthly_trend = self._build_monthly_trend(daily_trend, kpi_source_rows, dexter_rows)
         cat3_daily_trend = self._build_cat3_daily_trend(daily_trend, cat3_rows, by_category_3)
 
-        return self._cache_set(
+        full_payload = self._cache_set(
             cache_key,
             {
                 "success": True,
@@ -4543,6 +4584,7 @@ class SupabaseStore:
                 "cat3_daily_trend": cat3_daily_trend,
             },
         )
+        return _compact_response(full_payload)
 
     def get_escalation_matrix(
         self,
@@ -5598,10 +5640,11 @@ class SupabaseStore:
         end_date: Any = None,
         filters: Optional[Dict[str, Any]] = None,
         raw_limit: int = 500,
+        anchor_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Detailed Category 3 profile across Pan-India, Region, CL, AL, Source DC (hub-wise),
-        Dexter, individual Agents (with OFD/OFP), daily trend, and recent tickets.
+        Dexter, individual Agents (top 50 with inline `period_ei`), daily trend, and recent tickets.
         """
         cat_clean = _normalize_cat3_str(category_3)
         if not cat_clean:
@@ -5610,6 +5653,7 @@ class SupabaseStore:
         cat_cf = cat_clean.casefold()
         leg_val = _resolve_category3_leg(cat_clean)
         is_delayed = _is_delayed_category3(cat_clean)
+        a_iso = normalize_iso_date(anchor_date) if anchor_date else None
         empty_resp: Dict[str, Any] = {
             "success": False,
             "category_3": cat_clean,
@@ -5653,6 +5697,7 @@ class SupabaseStore:
             e_iso,
             self._cache_filters_key(clean_filters),
             int(raw_limit),
+            a_iso,
         )
         hit, cached = self._cache_get(cache_key)
         if hit:
@@ -5812,39 +5857,48 @@ class SupabaseStore:
                 }
             )
 
-        # Agent breakdown for this Category 3 (reuses already-fetched dex_rows to avoid double-scanning!)
+        # Agent breakdown for this Category 3 (lean top 50 with inline period_ei; reuses preloaded dex_rows)
         agent_filters = {**dex_vol_filters, "category_3": cat_clean}
         agent_data = self.get_agent_analytics(
             start_date=start_date,
             end_date=end_date,
             granularity="daily",
             filters=agent_filters,
-            limit=500,
+            limit=50,
+            offset=0,
+            include_period_ei=True,
+            anchor_date=a_iso,
+            lean=True,
             _preloaded_dex_rows=dex_rows,
         )
-        ag_total = sum(a.get("total_task", 0) for a in agent_data.get("agents", [])) or cat_total
+        ag_total = (
+            int((agent_data.get("summary") or {}).get("total_tasks") or 0)
+            or sum(a.get("total_task", 0) for a in agent_data.get("agents", []))
+            or cat_total
+        )
         top_agents = []
         for idx, ag in enumerate(agent_data.get("agents", []), start=1):
             tot_a = int(ag.get("total_task") or 0)
-            top_agents.append(
-                {
-                    "rank": idx,
-                    "casper_fhr_id": ag.get("casper_fhr_id") or "NA",
-                    "agent_name": ag.get("agent_name") or "Unknown",
-                    "source_dc": ag.get("source_dc") or "",
-                    "dexter": ag.get("dc") or "",
-                    "ofd": int(ag.get("ofd") or 0),
-                    "ofp": int(ag.get("ofp") or 0),
-                    "forward_task": int(ag.get("forward_task") or 0),
-                    "fwd_task_per_1k": ag.get("fwd_task_per_1k"),
-                    "reverse_task": int(ag.get("reverse_task") or 0),
-                    "rev_task_per_1k": ag.get("rev_task_per_1k"),
-                    "total_task": tot_a,
-                    "share_pct": round((tot_a / ag_total) * 100.0, 2) if ag_total > 0 else 0.0,
-                    "top_category_3": cat_clean,
-                    "top_category_count": tot_a,
-                }
-            )
+            ag_item: Dict[str, Any] = {
+                "rank": idx,
+                "casper_fhr_id": ag.get("casper_fhr_id") or "NA",
+                "agent_name": ag.get("agent_name") or "Unknown",
+                "source_dc": ag.get("source_dc") or "",
+                "dexter": ag.get("dc") or "",
+                "ofd": int(ag.get("ofd") or 0),
+                "ofp": int(ag.get("ofp") or 0),
+                "forward_task": int(ag.get("forward_task") or 0),
+                "fwd_task_per_1k": ag.get("fwd_task_per_1k"),
+                "reverse_task": int(ag.get("reverse_task") or 0),
+                "rev_task_per_1k": ag.get("rev_task_per_1k"),
+                "total_task": tot_a,
+                "share_pct": round((tot_a / ag_total) * 100.0, 2) if ag_total > 0 else 0.0,
+                "top_category_3": cat_clean,
+                "top_category_count": tot_a,
+            }
+            if ag.get("period_ei") is not None:
+                ag_item["period_ei"] = ag["period_ei"]
+            top_agents.append(ag_item)
 
         # Recent raw tickets for this Category 3 (push source_dc/dexter filters into PostgREST)
         if int(raw_limit) > 0:
@@ -5891,7 +5945,11 @@ class SupabaseStore:
             "al_count": len(by_al),
             "source_dc_count": len(by_source_dc),
             "dexter_count": len(by_dexter),
-            "agent_count": int((agent_data.get("summary") or {}).get("total_unique_agents") or len(top_agents)),
+            "agent_count": int(
+                agent_data.get("total_count")
+                or (agent_data.get("summary") or {}).get("total_unique_agents")
+                or len(top_agents)
+            ),
             "dates_count": len(daily_trend),
         }
 
@@ -6002,11 +6060,17 @@ class SupabaseStore:
         filters: Optional[Dict[str, Any]] = None,
         fwd_threshold: float = 2.49,
         rev_threshold: float = 6.1,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        q: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Build Sun–Sat weekly weighted EI breakdown per entity (`dexter`, `source_dc`,
         `al`, or `cl`) from `e2e_dexter_task_per_1k`, including breach-week counts,
         WoW EI deltas, and partial-week day counts (`days_count` / `calendar_days`).
+
+        Caches the full sorted rows in RAM before applying optional `q` search and
+        `offset`/`limit` slicing so page flips and search take < 15 ms.
         """
         valid_dims = ("dexter", "source_dc", "al", "cl")
         dim = (dimension or "dexter").strip().lower()
@@ -6014,6 +6078,10 @@ class SupabaseStore:
             raise ValueError(
                 f"Unsupported weekly dimension {dimension!r}; expected one of {valid_dims}"
             )
+
+        safe_offset = max(0, int(offset or 0))
+        safe_limit = max(1, min(int(limit), 50000)) if limit is not None else None
+        q_norm = (_to_clean_str(q) or "").casefold()
 
         clean_filters = self._clean_filters_dict(filters)
         if not self.is_configured():
@@ -6024,6 +6092,41 @@ class SupabaseStore:
                 "weeks": [],
                 "summary": self._empty_escalation_summary_kpis(),
                 "rows": [],
+                "total_count": 0,
+                "offset": safe_offset,
+                "limit": safe_limit,
+                "has_more": False,
+            }
+
+        def _slice_weekly(base_payload: Dict[str, Any]) -> Dict[str, Any]:
+            all_rows = base_payload["rows"]
+            if q_norm:
+                matched = [
+                    r
+                    for r in all_rows
+                    if q_norm
+                    in f"{r.get('entity') or ''} {r.get('region') or ''} {r.get('al') or ''} {r.get('cl') or ''} {r.get('source_dc') or ''} {r.get('dexter') or ''}".casefold()
+                ]
+            else:
+                matched = all_rows
+            total_count = len(matched)
+            if safe_limit is not None:
+                page_rows = matched[safe_offset : safe_offset + safe_limit]
+                has_more = (safe_offset + len(page_rows)) < total_count
+            else:
+                page_rows = matched[safe_offset:] if safe_offset > 0 else matched
+                has_more = False
+            return {
+                "success": True,
+                "dimension": dim,
+                "filters": clean_filters,
+                "weeks": base_payload["weeks"],
+                "summary": base_payload["summary"],
+                "rows": page_rows,
+                "total_count": total_count,
+                "offset": safe_offset,
+                "limit": safe_limit,
+                "has_more": has_more,
             }
 
         s_iso = normalize_iso_date(start_date) if start_date is not None else None
@@ -6039,7 +6142,7 @@ class SupabaseStore:
         )
         hit, cached = self._cache_get(cache_key)
         if hit:
-            return cached
+            return _slice_weekly(cached)
 
         leg_raw = (_to_clean_str(clean_filters.get("leg")) or "").upper()
         leg_filter = leg_raw if leg_raw in ("FORWARD", "REVERSE") else None
@@ -6287,7 +6390,7 @@ class SupabaseStore:
         rows.sort(key=lambda x: (-x["breach_weeks"], -x["total_tasks"], x["entity"]))
         summary = self._build_kpi_summary(dexter_rows, dexter_rows, [], leg_filter)
 
-        return self._cache_set(
+        base_payload = self._cache_set(
             cache_key,
             {
                 "success": True,
@@ -6298,6 +6401,7 @@ class SupabaseStore:
                 "rows": rows,
             },
         )
+        return _slice_weekly(base_payload)
 
     _CLOSED_STATUS_KEYS: Set[str] = {"closed", "resolved"}
     _REOPENED_STATUS_KEYS: Set[str] = {"re-opened", "reopened", "re-open", "reopen"}

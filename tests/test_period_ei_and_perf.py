@@ -795,3 +795,334 @@ def test_build_top_agents_attaches_period_ei_and_fresh_preserves_code_maps():
     assert fresh_aa["summary"]["delayed_3bd_count"] == 1
     assert fresh_aa["agents"][0]["cat3_counts"]["Incorrectly Marked Delivered"] == 2
     assert store._get_dc_mapping_code_maps()[2].get("del-hub1") == "GRM"
+
+
+def test_escalation_hub_weekly_chunked_search_and_ram_cache(monkeypatch):
+    import requests
+    from fastapi.testclient import TestClient
+    from app import create_app
+    from config.settings import REQUIRED_API_KEY
+    from core.supabase_store import reset_shared_supabase_store
+
+    store = _make_store()
+    calls = {"dex": 0}
+    mapping = [
+        {"dc_code": "GRM-UBL", "source_dc": "GUR", "mensa_al": "AL_NORTH", "mensa_cl": "CL1", "zone": "North"},
+        {"dc_code": "DEL-HUB", "source_dc": "DEL", "mensa_al": "AL_NORTH", "mensa_cl": "CL1", "zone": "North"},
+        {"dc_code": "BLR-HSR", "source_dc": "BLR", "mensa_al": "AL_SOUTH", "mensa_cl": "CL2", "zone": "South"},
+        {"dc_code": "MAA-OMR", "source_dc": "MAA", "mensa_al": "AL_SOUTH", "mensa_cl": "CL2", "zone": "South"},
+    ]
+    dex_rows = [
+        {"report_date": "2026-12-26", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "ofd": 1000, "forward_task": 5, "ofp": 500, "reverse_task": 2, "data_status": "OK"},
+        {"report_date": "2026-12-26", "region": "North", "source_dc": "DEL", "dexter": "DEL-HUB", "ofd": 1000, "forward_task": 4, "ofp": 500, "reverse_task": 1, "data_status": "OK"},
+        {"report_date": "2026-12-26", "region": "South", "source_dc": "BLR", "dexter": "BLR-HSR", "ofd": 1000, "forward_task": 1, "ofp": 500, "reverse_task": 4, "data_status": "OK"},
+        {"report_date": "2026-12-26", "region": "South", "source_dc": "MAA", "dexter": "MAA-OMR", "ofd": 1000, "forward_task": 2, "ofp": 500, "reverse_task": 0, "data_status": "OK"},
+    ]
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/dc_mapping"):
+            return _make_resp(mapping)
+        if url.endswith("/e2e_dexter_task_per_1k"):
+            calls["dex"] += 1
+            return _make_resp(dex_rows)
+        return _make_resp([])
+
+    store._session.request = fake_request
+
+    # Default limit=None returns all 4 rows for backwards compatibility
+    full = store.get_escalation_hub_weekly(dimension="dexter", start_date="2026-12-26", end_date="2026-12-26")
+    assert calls["dex"] == 1
+    assert full["total_count"] == 4
+    assert full["offset"] == 0
+    assert full["limit"] is None
+    assert full["has_more"] is False
+    assert len(full["rows"]) == 4
+
+    # Page 1 (limit=2, offset=0) reuses RAM cache
+    p1 = store.get_escalation_hub_weekly(dimension="dexter", start_date="2026-12-26", end_date="2026-12-26", limit=2, offset=0)
+    assert calls["dex"] == 1
+    assert p1["total_count"] == 4
+    assert p1["offset"] == 0
+    assert p1["limit"] == 2
+    assert p1["has_more"] is True
+    assert len(p1["rows"]) == 2
+
+    # Page 2 (limit=2, offset=2) reuses RAM cache
+    p2 = store.get_escalation_hub_weekly(dimension="dexter", start_date="2026-12-26", end_date="2026-12-26", limit=2, offset=2)
+    assert calls["dex"] == 1
+    assert p2["total_count"] == 4
+    assert p2["offset"] == 2
+    assert p2["limit"] == 2
+    assert p2["has_more"] is False
+    assert len(p2["rows"]) == 2
+    assert {r["entity"] for r in p1["rows"]} | {r["entity"] for r in p2["rows"]} == {
+        "GRM-UBL",
+        "DEL-HUB",
+        "BLR-HSR",
+        "MAA-OMR",
+    }
+
+    # Case-insensitive search across region/al/cl/source_dc/dexter/entity reuses RAM cache
+    q_al = store.get_escalation_hub_weekly(
+        dimension="dexter", start_date="2026-12-26", end_date="2026-12-26", q="al_south", limit=1, offset=0
+    )
+    assert calls["dex"] == 1
+    assert q_al["total_count"] == 2
+    assert q_al["has_more"] is True
+    assert len(q_al["rows"]) == 1
+
+    q_src = store.get_escalation_hub_weekly(
+        dimension="dexter", start_date="2026-12-26", end_date="2026-12-26", q="gur"
+    )
+    assert calls["dex"] == 1
+    assert [r["entity"] for r in q_src["rows"]] == ["GRM-UBL"]
+    assert q_src["total_count"] == 1
+    assert q_src["has_more"] is False
+
+    # FastAPI route wires limit, offset, q
+    reset_shared_supabase_store()
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "test-service-key")
+    monkeypatch.setattr(
+        requests.Session,
+        "request",
+        lambda self, method, url, params=None, json=None, headers=None, timeout=30, **kw: fake_request(
+            method, url, params=params, json=json, headers=headers, timeout=timeout
+        ),
+    )
+    client = TestClient(create_app())
+    try:
+        resp = client.get(
+            "/e2e-task/escalation-hub-weekly?dimension=dexter&start_date=2026-12-26&end_date=2026-12-26&limit=1&offset=1&q=north",
+            headers={"X-API-KEY": REQUIRED_API_KEY},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total_count"] == 2
+        assert body["offset"] == 1
+        assert body["limit"] == 1
+        assert body["has_more"] is False
+        assert len(body["rows"]) == 1
+    finally:
+        reset_shared_supabase_store()
+
+
+def test_category_3_detail_lean_top_agents_capped_50_with_period_ei(monkeypatch):
+    import requests
+    from fastapi.testclient import TestClient
+    from app import create_app
+    from config.settings import REQUIRED_API_KEY
+    from core.supabase_store import reset_shared_supabase_store
+
+    store = _make_store()
+    mapping = [
+        {"dc_code": "GRM-UBL", "source_dc": "GUR", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
+    ]
+    dex_rows = [
+        {"report_date": "2026-12-26", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "ofd": 2000, "forward_task": 65, "ofp": 500, "reverse_task": 0},
+    ]
+    cat_rows = [
+        {"report_date": "2026-12-26", "region": "North", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Incorrectly Marked Delivered", "task_count": 65},
+    ]
+    # 60 unique agents in range + yesterday activity for Agent 001
+    at_rows = [
+        {
+            "report_date": "2026-12-26",
+            "casper_fhr_id": f"A{i:03d}",
+            "agent_name": f"Agent {i:03d}",
+            "source_dc": "GUR",
+            "dc": "GRM-UBL",
+            "forward_task": 100 - i,
+            "reverse_task": 0,
+            "total_task": 100 - i,
+            "cat3_counts": {"Incorrectly Marked Delivered": 100 - i},
+        }
+        for i in range(60)
+    ]
+    at_rows.append(
+        {
+            "report_date": "2026-12-25",
+            "casper_fhr_id": "A000",
+            "agent_name": "Agent 000",
+            "source_dc": "GUR",
+            "dc": "GRM-UBL",
+            "forward_task": 3,
+            "reverse_task": 1,
+            "total_task": 4,
+            "cat3_counts": {"Incorrectly Marked Delivered": 2},
+        }
+    )
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "created_at": "2026-12-27T01:00:00Z", "status": "done"}])
+        if url.endswith("/dc_mapping"):
+            return _make_resp(mapping)
+        if url.endswith("/dc_hierarchy"):
+            return _make_resp([{"source_dc": "GUR", "region": "North", "city": "Gurgaon", "al": "AL1", "cl": "CL1"}])
+        if url.endswith("/e2e_dexter_task_per_1k"):
+            return _make_resp(dex_rows)
+        if url.endswith("/e2e_dexter_category_3"):
+            return _make_resp(cat_rows)
+        if url.endswith("/e2e_agent_tasks"):
+            return _make_resp(at_rows)
+        return _make_resp([])
+
+    store._session.request = fake_request
+
+    orig_aa = store.get_agent_analytics
+    aa_kwargs = []
+
+    def spy_aa(*args, **kwargs):
+        aa_kwargs.append(kwargs)
+        return orig_aa(*args, **kwargs)
+
+    store.get_agent_analytics = spy_aa
+
+    res = store.get_category_3_detail(
+        category_3="Incorrectly Marked Delivered",
+        start_date="2026-12-26",
+        end_date="2026-12-26",
+        raw_limit=0,
+        anchor_date="2026-12-26",
+    )
+    assert res["success"] is True
+    assert len(aa_kwargs) == 1
+    assert aa_kwargs[0]["lean"] is True
+    assert aa_kwargs[0]["include_period_ei"] is True
+    assert aa_kwargs[0]["limit"] == 50
+    assert aa_kwargs[0]["offset"] == 0
+    assert aa_kwargs[0]["anchor_date"] == "2026-12-26"
+    assert aa_kwargs[0]["_preloaded_dex_rows"] is not None
+
+    assert len(res["top_agents"]) == 50
+    assert res["summary"]["agent_count"] == 60
+    top0 = res["top_agents"][0]
+    assert top0["casper_fhr_id"] == "A000"
+    assert top0["period_ei"]["today"]["fwd"] == 100
+    assert top0["period_ei"]["yesterday"]["total"] == 4
+    assert top0["period_ei"]["this_week"]["imd_count"] == 102
+
+    # Route wires optional anchor_date
+    reset_shared_supabase_store()
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "test-service-key")
+    monkeypatch.setattr(
+        requests.Session,
+        "request",
+        lambda self, method, url, params=None, json=None, headers=None, timeout=30, **kw: fake_request(
+            method, url, params=params, json=json, headers=headers, timeout=timeout
+        ),
+    )
+    client = TestClient(create_app())
+    try:
+        resp = client.get(
+            "/e2e-task/category-3-detail?category_3=Incorrectly%20Marked%20Delivered&start_date=2026-12-26&end_date=2026-12-26&raw_limit=0&anchor_date=2026-12-26",
+            headers={"X-API-KEY": REQUIRED_API_KEY},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body["top_agents"]) == 50
+        assert body["summary"]["agent_count"] == 60
+        assert body["top_agents"][0]["period_ei"]["yesterday"]["total"] == 4
+    finally:
+        reset_shared_supabase_store()
+
+
+def test_escalation_summary_compact_trims_zero_noise_and_keeps_required_fields(monkeypatch):
+    import requests
+    from fastapi.testclient import TestClient
+    from app import create_app
+    from config.settings import REQUIRED_API_KEY
+    from core.supabase_store import reset_shared_supabase_store
+
+    store = _make_store()
+    calls = {"dex": 0}
+    mapping = [
+        {"dc_code": "GRM-UBL", "source_dc": "GUR", "mensa_al": "AL1", "mensa_cl": "CL1", "zone": "North"},
+        {"dc_code": "DEL-HUB", "source_dc": "DEL", "mensa_al": "AL2", "mensa_cl": "CL2", "zone": "North"},
+    ]
+    dex_rows = [
+        {"report_date": "2026-12-26", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-UBL", "ofd": 300, "forward_task": 1, "ofp": 150, "reverse_task": 1, "data_status": "OK"},
+        {"report_date": "2026-12-26", "region": "North", "city": "Delhi", "source_dc": "DEL", "dexter": "DEL-HUB", "ofd": 700, "forward_task": 0, "ofp": 300, "reverse_task": 0, "data_status": "OK"},
+    ]
+    cat_rows = [
+        {"report_date": "2026-12-26", "region": "North", "city": "Gurgaon", "source_dc": "GUR", "dexter": "GRM-UBL", "category_3": "Incorrectly Marked Delivered", "task_count": 2},
+    ]
+
+    def fake_request(method, url, params=None, json=None, headers=None, timeout=30):
+        if url.endswith("/e2e_ingest_runs"):
+            return _make_resp([{"report_date": "2026-12-26", "created_at": "2026-12-27T01:00:00Z", "status": "done"}])
+        if url.endswith("/dc_mapping"):
+            return _make_resp(mapping)
+        if url.endswith("/e2e_dexter_task_per_1k"):
+            calls["dex"] += 1
+            return _make_resp(dex_rows)
+        if url.endswith("/e2e_dexter_category_3"):
+            return _make_resp(cat_rows)
+        return _make_resp([])
+
+    store._session.request = fake_request
+
+    full = store.get_escalation_summary(start_date="2026-12-26", end_date="2026-12-26")
+    assert calls["dex"] == 1
+    assert "city" in full["by_dexter"][0]
+    assert "pndwh_count" in full["by_dexter"][0]
+    assert "imd_count" in full["by_dexter"][1]
+
+    # compact=True reuses cached full payload without hitting Supabase again
+    slim = store.get_escalation_summary(start_date="2026-12-26", end_date="2026-12-26", compact=True)
+    assert calls["dex"] == 1
+    assert len(slim["by_dexter"]) == 2
+
+    required_fields = {
+        "region", "cl", "al", "source_dc", "dexter", "data_status", "is_parent_dc",
+        "ofd", "forward_task", "ofp", "reverse_task", "fwd_task_per_1k", "rev_task_per_1k",
+        "total_tasks", "top_category_3",
+    }
+    by_dex = {r["dexter"]: r for r in slim["by_dexter"]}
+    r_grm = by_dex["GRM-UBL"]
+    r_del = by_dex["DEL-HUB"]
+
+    assert required_fields.issubset(r_grm.keys())
+    assert required_fields.issubset(r_del.keys())
+    assert "city" not in r_grm
+    assert "city" not in r_del
+    assert r_grm["imd_count"] == 2
+    assert r_grm["top_category_count"] == 2
+    assert "pndwh_count" not in r_grm  # omitted when 0
+    assert "imd_count" not in r_del  # omitted when 0
+    assert "pndwh_count" not in r_del  # omitted when 0
+    assert "top_category_count" not in r_del  # omitted when 0
+    assert r_grm["fwd_task_per_1k"] == 3.33
+    assert r_grm["rev_task_per_1k"] == 6.67
+
+    # Full cached payload must NOT have been mutated
+    assert "city" in full["by_dexter"][0]
+    assert "pndwh_count" in full["by_dexter"][0]
+
+    # FastAPI route wires compact query param
+    reset_shared_supabase_store()
+    monkeypatch.setattr("core.supabase_store.SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr("core.supabase_store.SUPABASE_SERVICE_ROLE_KEY", "test-service-key")
+    monkeypatch.setattr(
+        requests.Session,
+        "request",
+        lambda self, method, url, params=None, json=None, headers=None, timeout=30, **kw: fake_request(
+            method, url, params=params, json=json, headers=headers, timeout=timeout
+        ),
+    )
+    client = TestClient(create_app())
+    try:
+        resp = client.get(
+            "/e2e-task/escalation-summary?start_date=2026-12-26&end_date=2026-12-26&compact=true",
+            headers={"X-API-KEY": REQUIRED_API_KEY},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        d_map = {r["dexter"]: r for r in body["by_dexter"]}
+        assert "city" not in d_map["DEL-HUB"]
+        assert "imd_count" not in d_map["DEL-HUB"]
+        assert d_map["GRM-UBL"]["imd_count"] == 2
+    finally:
+        reset_shared_supabase_store()
